@@ -187,9 +187,11 @@ def build_or_load_zip_bf16_banks_direct(
 ) -> tuple[ExpertBanks, dict[str, list[torch.Tensor]] | None]:
     """Stream-encode BF16 safetensors directly to 2-Blob ZipFloat cache (ONLY ~8 GiB RAM during encode!)
     and load ONLY the compressed pinned banks (supports Q38 H=2560,I=640 and Q36 H=2048,I=512).
+    Set ``FREETOKEN_Q38_ZIP_BF16_CACHE_DIR=memory`` (or ``none``/``off``) to encode directly into
+    pinned HostBanks with zero disk cache writes (ideal for disk-constrained hosts).
     """
-    cdir = _cache_dir(model_path)
-    meta_path = cdir / "meta.json"
+    cache_env = os.getenv("FREETOKEN_Q38_ZIP_BF16_CACHE_DIR", _DEFAULT_CACHE_DIR).strip().lower()
+    in_memory_only = cache_env in ("memory", "none", "off", "ram")
     t0 = time.perf_counter()
 
     if hidden_size == 2048 and inter_size == 512:
@@ -200,6 +202,92 @@ def build_or_load_zip_bf16_banks_direct(
         dn_stride = _DEFAULT_DN_STRIDE
     exp_gu_bytes = num_experts * gu_stride
     exp_dn_bytes = num_experts * dn_stride
+
+    if in_memory_only:
+        ext = load_zip_mega_ext()
+        idx_path = os.path.join(model_path, "model.safetensors.index.json")
+        wmap = json.load(open(idx_path, encoding="utf-8"))["weight_map"]
+        comp_gib = num_layers * num_experts * (gu_stride + dn_stride) / (2**30)
+        logger.info_rank0(
+            f"ZipFloat-Primary BF16 In-Memory Stream: encoding {num_layers}x{num_experts} experts directly "
+            f"to {comp_gib:.1f} GiB pinned RAM (0 B disk cache)..."
+        )
+        gpu_gu_in = torch.empty((2 * inter_size, hidden_size), dtype=torch.bfloat16, device=device)
+        gpu_dn_in = torch.empty((hidden_size, inter_size), dtype=torch.bfloat16, device=device)
+        gpu_gu_blob = torch.empty((gu_stride,), dtype=torch.uint8, device=device)
+        gpu_dn_blob = torch.empty((dn_stride,), dtype=torch.uint8, device=device)
+        zf_gu_layers = [None] * num_layers  # type: ignore[list-item]
+        zf_dn_layers = [None] * num_layers  # type: ignore[list-item]
+        max_gu_used = 0
+        max_dn_used = 0
+        for lid in range(num_layers):
+            k_gu = f"model.language_model.layers.{lid}.mlp.experts.gate_up_proj"
+            k_dn = f"model.language_model.layers.{lid}.mlp.experts.down_proj"
+            with safetensors.safe_open(os.path.join(model_path, wmap[k_gu]), framework="pt", device="cpu") as f:
+                g_raw = f.get_tensor(k_gu)
+            with safetensors.safe_open(os.path.join(model_path, wmap[k_dn]), framework="pt", device="cpu") as f:
+                d_raw = f.get_tensor(k_dn)
+            gb = HostBank((num_experts, gu_stride), torch.uint8)
+            db = HostBank((num_experts, dn_stride), torch.uint8)
+            g_t = gb.tensor
+            d_t = db.tensor
+            for e in range(num_experts):
+                gpu_gu_in.copy_(g_raw[e], non_blocking=False)
+                gpu_gu_blob.zero_()
+                u_g = _pack_expert_to_blob(ext, gpu_gu_in, True, gpu_gu_blob, hidden_size, inter_size)
+                if u_g > max_gu_used:
+                    max_gu_used = u_g
+                g_t[e].copy_(gpu_gu_blob, non_blocking=False)
+
+                gpu_dn_in.copy_(d_raw[e], non_blocking=False)
+                gpu_dn_blob.zero_()
+                u_d = _pack_expert_to_blob(ext, gpu_dn_in, False, gpu_dn_blob, hidden_size, inter_size)
+                if u_d > max_dn_used:
+                    max_dn_used = u_d
+                d_t[e].copy_(gpu_dn_blob, non_blocking=False)
+            del g_raw, d_raw
+            gb.pin()
+            db.pin()
+            zf_gu_layers[lid] = gb.tensor
+            zf_dn_layers[lid] = db.tensor
+            if (lid + 1) % 8 == 0 or lid == num_layers - 1:
+                logger.info_rank0(
+                    f"  ZipFloat BF16 in-memory encoded {lid + 1}/{num_layers} layers in "
+                    f"{time.perf_counter() - t0:.1f}s (max_gu={max_gu_used/2**20:.3f}/{gu_stride/2**20:.3f} MiB, "
+                    f"max_dn={max_dn_used/2**20:.3f}/{dn_stride/2**20:.3f} MiB)"
+                )
+        del gpu_gu_in, gpu_dn_in, gpu_gu_blob, gpu_dn_blob
+        gc.collect()
+        torch.cuda.empty_cache()
+        raw_for_cpu = (
+            _open_safetensors_raw_cpu_mmap(model_path, num_layers, num_experts, hidden_size, inter_size)
+            if keep_raw_for_cpu
+            else None
+        )
+        raw_bytes_tot = num_layers * num_experts * (3 * hidden_size * inter_size) * 2
+        comp_bytes_tot = num_layers * num_experts * (gu_stride + dn_stride)
+        logger.info_rank0(
+            f"ZipFloat-Primary BF16 MoE ready in {time.perf_counter() - t0:.1f}s (in-memory, 0 B disk): "
+            f"{raw_bytes_tot/2**30:.1f} -> {comp_bytes_tot/2**30:.1f} GiB "
+            f"({raw_bytes_tot/comp_bytes_tot:.3f}x lossless, +{(raw_bytes_tot/comp_bytes_tot - 1)*100:.1f}% GPU slots!)"
+        )
+        return (
+            ExpertBanks(
+                quant_format="bf16",
+                sources={"gate_up": zf_gu_layers, "down": zf_dn_layers},
+                gate_up_alpha=None,
+                down_alpha=None,
+                layer_residency=None,
+                kind=None,
+                kernel=None,
+                layout=None,
+                layer_tags=None,
+            ),
+            raw_for_cpu,
+        )
+
+    cdir = _cache_dir(model_path)
+    meta_path = cdir / "meta.json"
 
     if meta_path.exists():
         try:
@@ -292,10 +380,11 @@ def build_or_load_zip_bf16_banks_direct(
         gc.collect()
         torch.cuda.empty_cache()
 
-    # Load ONLY the 162 GiB compressed 2-blob banks into pinned HostBanks (pin-after-fill!)
+    # Load ONLY the compressed 2-blob banks into pinned HostBanks (pin-after-fill!)
     t_load0 = time.perf_counter()
+    comp_gib = num_layers * num_experts * (gu_stride + dn_stride) / (2**30)
     logger.info_rank0(
-        f"ZipFloat-Primary BF16 MoE: loading 162 GiB cached 2-blob banks from {cdir} "
+        f"ZipFloat-Primary BF16 MoE: loading {comp_gib:.1f} GiB cached 2-blob banks from {cdir} "
         f"(gu={gu_stride/2**20:.3f} MiB, dn={dn_stride/2**20:.3f} MiB)..."
     )
     zf_gu_layers: list[torch.Tensor] = [None] * num_layers  # type: ignore[list-item]

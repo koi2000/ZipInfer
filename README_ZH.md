@@ -50,6 +50,15 @@
   - 精度上在 `WikiText-2` / `GPQA-Diamond` / `MMLU-Pro` / `GSM8K` 全部 4 个前沿模型上取得最低 248K 全词表 $D_{\text{KL}}$（比 `MSD-W8A16` 低 `1.25×–1.56×`、官方 `FP8` 低 `1.56×–5.53×`、官方 `NVFP4` 低 `8.45×–36.75×`，`Qwen4-35B` `GSM8K` CoT **`93.75%`** 高出官方 FP8 **`+6.25 pp`**）。
   - 在线 P+D 上比 `DuetServe` 避免 32-SM 悬崖（27B S5 P99 `89 vs 219 ms`；`Qwen4-35B` 中位 TPOT `66.9 vs 114.9 ms`），比 `Bullet` 快 `1.86×` TTFT，比 `Sarathi` 在 MoE 上快 **`6.1×–6.5×`** TTFT。
 
+- **低显存（12 / 16 / 24 GiB）与受限内存（64 / 192 GiB）实测兼容**：
+  - **64 GiB 内存极限压缩**：52 GiB `Qwen3.8-27B` 峰值主机内存（`VmHWM`）从 FreeToken 的 `89.99 GiB` 降至 **`41.75 GiB`（节省 `-48.2 GiB`）**；67 GiB `Qwen3.6-35B` 降至 **`49.34 GiB`**（FreeToken `66.45 GiB` 爆内存）；106 GiB `Qwen4-35B` 降至 **`57.88 GiB`**（Hybrid 40T 仅 `53.90 GiB`），三款 27B–106B 全精度 BF16 模型全部稳健落入 **64 GiB 内存**！
+  - **12 GiB 显存反超 24 GiB 基线**：在 12 GiB / 16 GiB 显存档位下，FreeToken 在 `Qwen3.8-27B`（10/12 项 OOM）和 `Qwen4-35B`（12G/16G 启动即 `OOM_INIT`）大面积崩溃；ZipInfer **12/12 全部零 OOM 稳定运行**且 100% 比特精确一致——**12 GiB ZipInfer 在三款模型上全面超越 24 GiB FreeToken**（`Qwen4-35B` 4K `B=4` 达 `35.90` vs `34.63 tok/s`，256K TTFT 加速 **`3.60×`**；16 GiB 开启 MTP 的 27B 达 **`12.00 tok/s`**，24 GiB 达 **`15.31 tok/s`**）。
+  - **336 GiB 零磁盘流式压缩**：`Qwen3.8-Flash-Next`（336 GiB BF16）通过 `FREETOKEN_Q38_ZIP_BF16_CACHE_DIR=memory` 直接流式编码至 **`169.98 GiB` 主机内存（0 B 额外磁盘占用）** + 零缓冲 AVX2 40T 混合解码，单卡 24 GiB 下 4K–64K 达 **`25.48–37.12 tok/s`**（其余引擎全部 OOM/崩溃）。
+
+<p align="center">
+  <img src="docs/figures/fig9_low_vram_and_ram_compat.png" width="98%" alt="ZipInfer 低显存（12/16/24 GiB）与受限内存实测兼容对比"/>
+</p>
+
 完整数据表格与图表见英文主页 [`README.md`](README.md)。
 
 ---
@@ -105,7 +114,7 @@ CUDA_VISIBLE_DEVICES="" python tests/test_zipinfer_profile_cpu.py
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 系统架构与 CUDA/Python 源码映射
 - [`docs/MODEL_CONVERSION.md`](docs/MODEL_CONVERSION.md) — `OS-ZipFloat` 字节布局与模型转换手册
 - [`docs/ENV_REFERENCE.md`](docs/ENV_REFERENCE.md) — 完整环境变量与 Python API 文档
-- [`docs/EXPERIMENT_PLAN.md`](docs/EXPERIMENT_PLAN.md) — **下一步 GPU 实验计划**（低显存 12/16 GiB、受限内存 32/64 GiB、全栈单卡协同评测与 GPU 转换一致性验证）
+- [`docs/EXPERIMENT_PLAN.md`](docs/EXPERIMENT_PLAN.md) — **E1–E4 全阶段 GPU 实测报告（已完成）**（低显存 12/16/24 GiB、受限内存 64/192 GiB、全栈单卡协同评测与 GPU 转换一致性验证）
 - [`benchmarks/zipinfer/README.md`](benchmarks/zipinfer/README.md) — 全套参数化实验复现脚本
 
 ## 开源协议

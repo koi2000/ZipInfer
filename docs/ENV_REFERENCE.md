@@ -16,6 +16,7 @@ All `ZipInfer` acceleration modules are **strictly opt-in** (default OFF; `FREET
 | `FREETOKEN_ZIPMP_STREAM_LOAD` | `0` | `0`, `1` | Enables zero-peak **Streaming Compressed Residency** (loads dense layers on CPU, stream-encodes into VRAM `OS-ZipFloat`, and frees host BF16 immediately). |
 | `FREETOKEN_ZIPMP_SWAP` | `0` | `0`, `1` | Enables compressed `OS-ZipFloat` host-pinned layer swapping with double-buffered async H2D overlap inside `DenseLayerSwapper`. |
 | `FREETOKEN_DENSE_STAGE_LAYERS` | `""` | e.g. `last:40`, `24-63` | Selects which decoder layers are host-staged (auto-sized for 12/16/24 GiB VRAM by `zipinfer_launch.py`). |
+| `FREETOKEN_ZIPMP_CACHE_WEIGHTS` | `auto` | `auto`, `0`, `1` | Controls caching of unpacked FP16/packed weights on uncompressed dense linears (`auto` uses transient 0.02 ms packing whenever free VRAM is tight to prevent OOM). |
 | `FREETOKEN_ZIPMP_GREEN_PD` | `""` | e.g. `80:48`, `64:64` | Optional CUDA 13.2 Green Context SM split (`S_P:S_D`) for single-GPU P/D co-execution. |
 
 ---
@@ -25,8 +26,8 @@ All `ZipInfer` acceleration modules are **strictly opt-in** (default OFF; `FREET
 | Variable | Default | Values | Description |
 | :--- | :--- | :--- | :--- |
 | `FREETOKEN_Q38_ZIP_BF16_MOE` | `0` | `0`, `1` | Enables single-copy 2-Blob `OS-ZipFloat` BF16 MoE expert banks (`+40%` GPU slot capacity, `-29%` PCIe H2D traffic, register-fused decode). |
-| `FREETOKEN_Q38_ZIP_BF16_CACHE_DIR` | `~/.cache/freetoken/zf_bf16_cache` | Directory path | Persistent disk cache directory for 2-Blob `OS-ZipFloat` MoE expert banks (pre-populated via `scripts/convert_to_zipfloat.py --mode moe`). |
-| `FREETOKEN_Q38_ZIP_DENSE` | `0` | `0`, `1` | Enables `OS-ZipFloat` compression for QSA/MoE dense attention, shared-MLP, and head projections. |
+| `FREETOKEN_Q38_ZIP_BF16_CACHE_DIR` | `~/.cache/freetoken/zf_bf16_cache` | Directory path or `memory` | Persistent disk cache directory for 2-Blob `OS-ZipFloat` MoE expert banks. Set to `memory` (`none`/`off`) to stream-encode directly into pinned RAM with **0 B disk usage**. |
+| `FREETOKEN_Q38_ZIP_DENSE` | `0` | `0`, `1` | Enables `OS-ZipFloat` compression for QSA/MoE dense attention, shared-MLP, and head projections before MoE/KV sizing (`+1.2–2.3 GiB` VRAM freed). |
 | `FREETOKEN_Q38_ZIP_KV` | `0` | `0`, `auto`, `vram_zip`, `host_zip` | Selects lossless tiered `ZipQSAKVCache` (`auto` invokes `SolvePlanner` at startup). |
 | `FREETOKEN_Q38_TC_PAGEMAX` | `0` | `0`, `1` | Enables two-stage Tensor-Core-exact `PageMax` sparse indexer scoring (`0` TC mismatches, `32–64 MiB` scratch). |
 | `FREETOKEN_Q38_LAYER_FIRST_PREFILL` | `0` | `0`, `1` | Enables layer-first transient-KV prefill (streams offloaded MoE experts once per layer). |

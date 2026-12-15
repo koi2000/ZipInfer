@@ -257,6 +257,21 @@ def zipmp_linear_from_zf(
     return zipmp_linear_packed(x, pw, bias, mode="dualspw", peel_frac=peel_frac)
 
 
+def _should_cache_uncompressed_weight(w: torch.Tensor) -> bool:
+    """Avoid duplicating uncompressed resident BF16 weights into VRAM under tight memory budgets.
+    Transient ``zipscale_pack_bf16(w)`` runs at ~1 TB/s (~0.02 ms per 16 MiB layer) and frees immediately."""
+    raw = os.getenv("FREETOKEN_ZIPMP_CACHE_WEIGHTS", "auto").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in _TRUE:
+        return True
+    try:
+        free_bytes = int(torch.cuda.mem_get_info(w.device)[0])
+        return free_bytes > max(4 * (1 << 30), int(w.nbytes) * 24)
+    except Exception:
+        return False
+
+
 def zipmp_apply_layer(layer: Any, x: torch.Tensor) -> torch.Tensor | None:
     """Drop-in hook for FreeToken `TorchLinearKernel.apply` (opt-in via FREETOKEN_ZIPMP=1).
     Returns None to fall back to standard F.linear if shape/dtype/M is ineligible."""
@@ -278,8 +293,9 @@ def zipmp_apply_layer(layer: Any, x: torch.Tensor) -> torch.Tensor | None:
         zs_cached = getattr(layer, "_zipscale_cache", None)
         if zs_cached is None or getattr(layer, "_zipscale_cache_key", None) != zs_key:
             zs_cached = zipscale_pack_bf16(w)
-            layer._zipscale_cache = zs_cached
-            layer._zipscale_cache_key = zs_key
+            if _should_cache_uncompressed_weight(w):
+                layer._zipscale_cache = zs_cached
+                layer._zipscale_cache_key = zs_key
         return zipscale_linear_packed(x, zs_cached[0], zs_cached[1], getattr(layer, "bias", None))
     if mode == "msd_w8a16":
         from .msd_baseline import msd_quantize_1pass, msd_w8a16_linear
@@ -287,8 +303,9 @@ def zipmp_apply_layer(layer: Any, x: torch.Tensor) -> torch.Tensor | None:
         msd_cached = getattr(layer, "_msd_cache", None)
         if msd_cached is None or getattr(layer, "_msd_cache_key", None) != msd_key:
             msd_cached = msd_quantize_1pass(w)
-            layer._msd_cache = msd_cached
-            layer._msd_cache_key = msd_key
+            if _should_cache_uncompressed_weight(w):
+                layer._msd_cache = msd_cached
+                layer._msd_cache_key = msd_key
         return msd_w8a16_linear(x, msd_cached[0], msd_cached[1], getattr(layer, "bias", None))
 
     gs = 256 if (mode in ("dualspw_g256", "exact") and (K % 256 == 0)) else 0
@@ -297,8 +314,9 @@ def zipmp_apply_layer(layer: Any, x: torch.Tensor) -> torch.Tensor | None:
     pw: ZipMPPackedWeight | None = getattr(layer, "_zipmp_cache", None)
     if pw is None or getattr(layer, "_zipmp_cache_key", None) != cache_key:
         pw = pack_bf16_weight(w, group_size=gs, include_dense=want_dense, keep_raw_ref=True)
-        layer._zipmp_cache = pw
-        layer._zipmp_cache_key = cache_key
+        if _should_cache_uncompressed_weight(w):
+            layer._zipmp_cache = pw
+            layer._zipmp_cache_key = cache_key
 
     return zipmp_linear_packed(x, pw, getattr(layer, "bias", None), mode=mode)
 

@@ -115,6 +115,9 @@ def main() -> None:
         return
 
     full_env = os.environ.copy()
+    if os.path.isdir("/usr/local/cuda-13.2/bin"):
+        full_env["CUDA_HOME"] = "/usr/local/cuda-13.2"
+        full_env["PATH"] = "/usr/local/cuda-13.2/bin:" + full_env.get("PATH", "")
     full_env.update(plan.env)
     os.execvpe(cmd[0], cmd, full_env)
 

@@ -38,7 +38,10 @@ _EXT = None
 
 
 def zip_mega_q38_enabled() -> bool:
-    return os.getenv("FREETOKEN_Q38_ZIP_MEGA", "").strip().lower() in _TRUE
+    return (
+        os.getenv("FREETOKEN_Q38_ZIP_MEGA", "").strip().lower() in _TRUE
+        or os.getenv("FREETOKEN_Q38_ZIP_DENSE", "").strip().lower() in _TRUE
+    )
 
 
 def decode_overlap_enabled() -> bool:

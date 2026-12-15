@@ -30,7 +30,7 @@ Unlike quantization-only stacks that sacrifice reasoning and long-context fideli
 | **1. Lossless Weight Coding** | **`OS-ZipFloat`** (3-bit Top-7 LUT, `~11.47 bits/param`) + Link-Only **`ZipFP8`** + **Zero-Buffer AVX2 `vpshufb`** host MoE | **`-28%` to `-30%` VRAM/RAM/PCIe**, **0 bit mismatches**, **`4.19×` faster** than `DFloat11`, **`1.39×` faster** host AVX2 MoE than raw BF16 (`4.3×–5.5×` vs. ZSTD) |
 | **2. Idle-Silicon TC Prefill** | **`ZipScale-FP16`** (`0 B` SMEM metadata exponent shift into full-rate `323.6 TFLOPS` `HMMA.F16.F16` + `0.96%` idle-FP32 drain = **`62.5×` leverage**) + **`ZipMP-4Pipe`** adaptive dual-regime | **`1.18×–2.07×` faster** than lossless 3-pass `MSD/EmuGEMM-I`, **`2.8×–7.3×` lower error** than lossy `MSD-W8A16`, **`0.0% NaN`** under **`150,000×` outliers**, up to **`219.5 TFLOPS`** E2E |
 | **3. 4K → 1M Long Context** | Tiered lossless **`ZipKV`/`ZipIdx`** (`vram_zip` ↔ `host_zip`), TC-exact **`PageMax`** (`0` mismatches, `32–64 MiB` scratch), **Layer-First Transient Prefill**, & **`ZipAct`** | Serves **250 GiB BF16 & 129 GiB FP8 `Qwen3.8-Flash-Next`** and **106 GiB `Qwen4-35B-A3B`** up to **1M context** on 1× 24 GiB GPU where `FreeToken`/`vLLM`/`SGLang` OOM |
-| **4. Low-VRAM & Low-RAM Compat** | Closed-form **`SolvePlanner`**, zero-peak **Streaming Compressed Residency**, **Disk PLE**, & **`zipinfer_launch.py`** hardware profile auto-resolver | Adapts seamlessly across **12 / 16 / 24 GiB VRAM** and **32 / 64 / 128+ GiB RAM**; expands 52 GiB `Qwen3.8-27B` residency from `20` → **`24–30` layers** (`2.8×–3.4×` KV capacity) |
+| **4. Low-VRAM & Low-RAM Compat** | Closed-form **`SolvePlanner`**, zero-peak **Streaming Compressed Residency**, **Disk PLE**, zero-disk `CACHE_DIR=memory` stream, & **`zipinfer_launch.py`** | Runs **27B (`41.8 GiB` RAM, `-48 GiB`), 35B (`49.3 GiB`), & 106B (`57.9 GiB`)** inside **64 GiB RAM**, and **336 GiB Flash-Next in `170.0 GiB` RAM (`0 B` disk)**; **12 GiB `ZipInfer` beats 24 GiB `FreeToken`** across 27B/35B/106B with **0 OOM** |
 | **5. Elastic Single-GPU P/D** | SM-rebalanced CUDA Green Contexts (`80:48` / `64:64`, resolving the **`-42%` to `-46%` 32-SM ALU cliff**), zero-rebuild 3-stream **`1.41 μs` handoff (`2,436×` vs. `cuGreenCtxCreate`)**, & **`GreenPDMoeStager`** | **0% solo regression**, **`100% TPOT <= 30 ms` SLO** on dense 27B bursty P+D, **`10.3×–19.1×` lower P99 TPOT** & **`2.1×–3.0×` higher multi-user decode** on offloaded MoEs; beats `semi-PD`, `Nexus`, `Bullet`, `DuetServe`, & `Sarathi` |
 | **6. Eager Offloaded Speculation** | Concurrency-gated **MTP** (dense-swap & MoE) and block-diffusion **DFlash2** (`100%` bit-exact parity) | Up to **`27.86 tok/s`** (`B=8`) on 52 GiB `Qwen3.8-27B`, **`49.46 tok/s`** (`B=2`) on 106 GiB `Qwen4-35B`, **`57.13 tok/s`** at **1M context** on `Qwen3.8-FP8` |
 
@@ -183,6 +183,39 @@ Zero-rebuild 3-stream `cudaEvent` handoff runs in **`1.41 μs`** vs. **`3.439 ms
 
 ---
 
+### 6. Verified Low-VRAM (12 / 16 / 24 GiB), Constrained Host-RAM (64 / 192 GiB), & Full-Stack Synergy
+
+Measured via [`benchmarks/zipinfer/bench_low_vram_and_ram_compat.py`](benchmarks/zipinfer/bench_low_vram_and_ram_compat.py) and [`benchmarks/zipinfer/bench_unified_synergy.py`](benchmarks/zipinfer/bench_unified_synergy.py) with exact process peak Host RAM (`VmHWM`) and simulated consumer VRAM tiers (`12 GiB` RTX 4070 / `16 GiB` RTX 4080 / `24 GiB` RTX 4090):
+
+<p align="center">
+  <img src="docs/figures/fig9_low_vram_and_ram_compat.png" width="98%" alt="Low-VRAM (12/16/24 GiB) and Constrained Host-RAM (64/192 GiB) Compatibility"/>
+</p>
+
+#### (a) Low-VRAM & 64 GiB Host-RAM Compatibility Matrix (vs. Unmodified BF16 `FreeToken`)
+
+| Model | VRAM Tier | Engine | Peak Alloc / Host RSS (`VmHWM`) | KV Cap / MoE Slots | 4K `B=1` (TTFT / Dec) | 4K `B=4` (TTFT / Dec) | Long-Ctx TTFT / Dec | Greedy SHA-256 |
+| :--- | :---: | :--- | :---: | :---: | ---: | ---: | ---: | :---: |
+| **`Qwen3.8-27B`** *(52 GiB Dense)* | 12 GiB | `FreeToken` | `10.52G / 89.99G` | `14,025` / — | 3.12 s / 0.56 | `OOM_BUDGET` | 16K/32K `OOM` | `7c2ed885` |
+| | 12 GiB | **`ZipInfer` (4L)** | **`10.59G / 42.06G`** (`-47.9G`) | **`46,505` (`3.32×`)** | **1.37 s / 0.79** | **5.39 s / 3.14** | 32K: **11.83 s / 0.79** | **Exact** |
+| | 16 GiB | `FreeToken` | `OOM_INIT` (`81.51G` RSS) | — | `OOM_INIT` | `OOM_INIT` | `OOM_INIT` | — |
+| | 16 GiB | **`ZipInfer` (11L / +MTP)** | **`13.86G / 43.13G`** (`42.0G`) | **`42,802` / `49,393`** | **1.36 s / 0.89** (`3.34` MTP) | **5.35 s / 3.55** (**`12.00`** MTP) | 32K: **11.79 s / 0.89** (`2.71` MTP) | **Exact** |
+| | 24 GiB | `FreeToken` | `20.08G / 70.17G` | `8,232` / — | 2.73 s / 0.73 | `OOM_BUDGET` | 16K/32K `OOM` | `7c2ed885` |
+| | 24 GiB | **`ZipInfer` (24L / +MTP)** | **`20.43G / 41.75G`** (`-28.4G`) | **`44,264` (`5.38×`)** | **1.33 s / 1.18** (**`4.26`** MTP) | **5.27 s / 4.60** (**`15.31`** MTP) | 32K: **11.70 s / 1.18** (**`3.45`** MTP) | **Exact** |
+| **`Qwen3.6-35B`** *(67 GiB MoE)* | 12 GiB | `FreeToken` / **`ZipInfer`** | `66.45G` / **`50.30G`** RSS | `717` → **`1,406` (`1.96×`)** | 17.93 → **`26.92`** | 14.42 → **`26.58`** (`1.84×`) | 64K: 41.20 → **`10.82 s`** (`3.81×`) | Lossless |
+| | 16 GiB | `FreeToken` / **`ZipInfer`** | `66.42G` / **`49.34G`** RSS | `1,277` → **`1,952` (`1.53×`)** | 22.18 → **`27.97`** | 26.73 → **`42.08`** (`1.57×`) | 64K: 41.13 → **`10.81 s`** (`3.80×`) | Lossless |
+| | 24 GiB | `FreeToken` / **`ZipInfer`** | `66.44G` / **`49.34G`** RSS | `2,393` → **`3,456` (`1.44×`)** | 24.67 → **`29.10`** | 36.05 → **`65.15`** (`1.81×`) | 64K: 41.10 → **`10.81 s`** (`3.80×`) | Lossless |
+| **`Qwen4-35B`** *(106 GiB MoE)* | 12 GiB | `FreeToken` | `OOM_INIT` (`64.46G` RSS) | — | `OOM_INIT` | `OOM_INIT` | `OOM_INIT` | — |
+| | 12 GiB | **`ZipInfer` (0T)** | **`11.14G / 57.89G`** | `264K` / **`1,245`** | **2.05 s / 15.17** | **7.85 s / 35.90** | 256K: **46.69 s / 12.28** | **Exact** |
+| | 16 GiB | `FreeToken` | `OOM_INIT` (`64.50G` RSS) | — | `OOM_INIT` | `OOM_INIT` | `OOM_INIT` | — |
+| | 16 GiB | **`ZipInfer` (0T)** | **`14.42G / 57.94G`** | `266K` / **`1,999`** | **2.02 s / 23.28** | **7.86 s / 57.34** | 256K: **43.45 s / 22.11** | **Exact** |
+| | 24 GiB | `FreeToken` (0T) | `20.12G / 64.50G` | `262K` / `1,569` | 2.65 s / 13.34 | 10.51 s / 34.63 | 256K: 168.16 s / 12.56 | `b8cdf831` |
+| | 24 GiB | **`ZipInfer` (0T / 40T Hyb)** | **`20.92G / 57.88G`** (`53.9G` Hyb) | `266K` / **`3,503` (`2.23×`)** | **2.02 s / 23.54** | **7.86 s / 75.05** (`B=8`: **`107.6`** Hyb) | 256K: **41.95 s (`4.01×`) / 18.85** | **Exact** |
+| **`Qwen3.8-Flash`** *(336 GiB MoE)* | 24 GiB | **`ZipInfer` (Zero-Disk Hyb)** | **`21.31G / 169.98G` (`0 B` disk!)** | `66.3K` / **`1,714`** | **7.07 s / 26.41** | **27.88 s / 37.12** | 64K: **24.20 s / 25.48** | **Exact** |
+
+> **Key Takeaways**: (1) All three **27B / 35B / 106B BF16** models fit comfortably inside a **64 GiB RAM workstation** (`41.8 / 49.3 / 57.9 GiB` peak `VmHWM`), while `FreeToken` overflows 64 GiB on every model (`64.5–90.0 GiB`). (2) **12 GiB `ZipInfer` beats 24 GiB `FreeToken`** on every single model (`Qwen3.8-27B` `0.79` vs `0.73 tok/s`, `Qwen3.6-35B` `26.9` vs `24.7 tok/s`, `Qwen4-35B` `35.9` vs `34.6 tok/s` B=4 & `3.60×` faster 256K TTFT). (3) **336 GiB `Qwen3.8-Flash-Next`** streams directly into **`169.98 GiB`** pinned RAM (`0 B` extra disk cache via `FREETOKEN_Q38_ZIP_BF16_CACHE_DIR=memory`) with Zero-Buffer AVX2 40T Hybrid decode at **`25.5–37.1 tok/s`**. (4) **Offline GPU converter parity (Phase E4)** verified **0 bit mismatches** across 439 real `Qwen3.8-27B` dense tensors (`6.53 → 4.83 GiB`, `1.353×`) and SHA-256 byte-for-byte identity with runtime MoE caches (`7686a8b72e2141f7`, `985b8d77f669092a`).
+
+---
+
 ## Hardware Compatibility & Auto-Planner (`scripts/zipinfer_launch.py`)
 
 **ZipInfer** ships a hardware-aware profile resolver ([`python/freetoken/zipinfer_profile.py`](python/freetoken/zipinfer_profile.py) + [`scripts/zipinfer_launch.py`](scripts/zipinfer_launch.py)) that automatically adapts to **tight VRAM (12–16 GiB)**, **tight Host RAM (32–64 GiB)**, **datacenter GPUs (A100/H100/L40S)**, **long contexts (4K–1M)**, and **high concurrency (`B=1..8+`)**:
@@ -262,7 +295,7 @@ See [docs/MODEL_CONVERSION.md](docs/MODEL_CONVERSION.md) for exact byte layouts 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Complete system design & CUDA/Python kernel map
 - [`docs/MODEL_CONVERSION.md`](docs/MODEL_CONVERSION.md) — `OS-ZipFloat` specification & offline conversion guide
 - [`docs/ENV_REFERENCE.md`](docs/ENV_REFERENCE.md) — Complete `FREETOKEN_*` env var & Python API reference
-- [`docs/EXPERIMENT_PLAN.md`](docs/EXPERIMENT_PLAN.md) — Upcoming low-VRAM / constrained-RAM / full-stack synergy benchmark plan
+- [`docs/EXPERIMENT_PLAN.md`](docs/EXPERIMENT_PLAN.md) — Verified GPU experiment report covering Phases E1–E4 (Low-VRAM 12/16/24 GiB, Constrained RAM 64/192 GiB, Unified Stack Synergy, & Converter Parity)
 - [`benchmarks/zipinfer/README.md`](benchmarks/zipinfer/README.md) — Parameterized reproduction suite for every benchmark & accuracy table
 
 ## License

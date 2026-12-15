@@ -214,6 +214,9 @@ class DenseLayerSwapper:
                 raise RuntimeError(f"dense layer swap: {key} is not contiguous")
             by_layer[layer_id_of_key(key)].append((key, owner, attr, tensor))  # type: ignore[index]
 
+        if self._zipmp_swap:
+            del state_dict, owner_by_key
+
         from freetoken.kernel.pinned import alloc_pinned_tensor
 
         zf_ext = None
@@ -242,8 +245,9 @@ class DenseLayerSwapper:
                     return F.linear(x, w_tmp, bias)
                 return _swap_zf_fwd
 
-        for lid in self.layer_ids:
-            items = by_layer[lid]
+        import gc as _gc
+        for _lidx, lid in enumerate(self.layer_ids):
+            items = by_layer.pop(lid) if self._zipmp_swap else by_layer[lid]
             offset = 0
             raw_items: list[tuple[_Slot, torch.Tensor]] = []
             zf_items: list[tuple[_ZFEntry, list[torch.Tensor]]] = []
@@ -295,7 +299,12 @@ class DenseLayerSwapper:
                     _view(host, sub_slot).copy_(sub_t)
                 zf_entries.append(entry)
             self._layers[lid] = _Layer(lid, host, total, slots, host_views, [], zf_entries)
+            if self._zipmp_swap:
+                del items, raw_items, zf_items
+                if (_lidx & 7) == 7:
+                    _gc.collect()
         if self._zipmp_swap:
+            _gc.collect()
             torch.cuda.empty_cache()
 
     @property

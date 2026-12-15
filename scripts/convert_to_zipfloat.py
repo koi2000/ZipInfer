@@ -320,7 +320,8 @@ def _read_tensor_u16(shard_path: Path, key: str) -> tuple[np.ndarray, tuple[int,
     shape = tuple(int(x) for x in meta["shape"])
     with open(shard_path, "rb") as f:
         f.seek(data_start + beg)
-        raw = f.read(end - beg)
+        raw = bytearray(end - beg)
+        f.readinto(raw)
     return np.frombuffer(raw, dtype=np.uint16).reshape(shape), shape
 
 
@@ -389,21 +390,22 @@ def _detect_moe_layout(model_path: Path) -> tuple[int, int, int, int, str]:
         raise FileNotFoundError(f"Missing {idx_path}; MoE checkpoints must be sharded safetensors.")
     wmap = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
 
-    prefix = None
-    layer_ids: list[int] = []
+    by_prefix: dict[str, set[int]] = {}
     for k in wmap:
         if k.endswith(".mlp.experts.gate_up_proj"):
             parts = k.split(".layers.")
             if len(parts) == 2:
-                prefix = parts[0]
+                pfx = parts[0]
                 lid = int(parts[1].split(".")[0])
-                layer_ids.append(lid)
-    if not layer_ids or prefix is None:
+                by_prefix.setdefault(pfx, set()).add(lid)
+    if not by_prefix:
         raise ValueError(
             f"Could not find '*.layers.<id>.mlp.experts.gate_up_proj' tensors in {idx_path}. "
             "Use --mode dense for non-MoE checkpoints."
         )
-    layer_ids = sorted(set(layer_ids))
+    # Pick the backbone prefix with the most layers (never accidentally selecting a 1-layer 'mtp' head)
+    prefix, lid_set = max(by_prefix.items(), key=lambda kv: (len(kv[1]), "mtp" not in kv[0].lower()))
+    layer_ids = sorted(lid_set)
     num_layers = max(layer_ids) + 1
     k0 = f"{prefix}.layers.{layer_ids[0]}.mlp.experts.gate_up_proj"
     _, hdr = _read_safetensors_header(model_path / wmap[k0])
@@ -645,11 +647,11 @@ def convert_dense_to_zipfloat(
                     import torch
                     w_gpu = torch.from_numpy(w_u16.copy()).view(torch.bfloat16).cuda()
                     p8_t, ec_t, lut_t, eo_t, esc_t = ext.zf_encode(w_gpu, blk)
-                    p8 = p8_t.cpu().numpy()
-                    ec = ec_t.cpu().numpy()
+                    p8 = p8_t.cpu().numpy().reshape(-1)
+                    ec = ec_t.cpu().numpy().reshape(-1)
                     lut = lut_t.cpu().numpy()
-                    eo = eo_t.cpu().numpy()
-                    esc = esc_t.cpu().numpy()
+                    eo = eo_t.cpu().numpy().reshape(-1)
+                    esc = esc_t.cpu().numpy().reshape(-1)
                     del w_gpu, p8_t, ec_t, lut_t, eo_t, esc_t
                 else:
                     p8, ec, lut, eo, esc = encode_os_zipfloat_cpu(w_u16, blk)
@@ -773,11 +775,11 @@ def decompress_dense_from_zipfloat(
                 if verify:
                     p8_2, ec_2, lut_2, eo_2, esc_2 = encode_os_zipfloat_cpu(rec_u16, blk)
                     if not (
-                        np.array_equal(p8, p8_2)
-                        and np.array_equal(ec, ec_2)
-                        and np.array_equal(lut, lut_2)
-                        and np.array_equal(eo, eo_2)
-                        and np.array_equal(esc, esc_2)
+                        np.array_equal(p8.ravel(), p8_2.ravel())
+                        and np.array_equal(ec.ravel(), ec_2.ravel())
+                        and np.array_equal(lut.ravel(), lut_2.ravel())
+                        and np.array_equal(eo.ravel(), eo_2.ravel())
+                        and np.array_equal(esc.ravel(), esc_2.ravel())
                     ):
                         raise AssertionError(f"Re-encode verification mismatch on {name}!")
                 payload = rec_u16.tobytes()

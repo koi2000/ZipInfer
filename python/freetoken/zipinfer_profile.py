@@ -208,7 +208,7 @@ def _build_moe_planner_spec(m: ModelSummary) -> PlannerModelSpec:
     is_bf16 = m.dtype == "bf16"
     if m.is_sparse_qsa:
         return default_spec_for_qsa(m.num_attn_layers, is_bf16=is_bf16)
-    return default_spec_for_gqa()
+    return default_spec_for_gqa(m.num_attn_layers)
 
 
 def resolve_zipinfer_plan(
@@ -246,15 +246,19 @@ def resolve_zipinfer_plan(
     if not model.is_moe:
         comp_factor = 0.715 if model.dtype == "bf16" else 1.0  # 11.47 / 16 bits
         comp_total_gib = model.raw_weights_gib * comp_factor
-        # Estimate embeddings/lm_head (~2.5 GiB BF16) + per-layer compressed size
-        embed_head_gib = min(3.0, model.raw_weights_gib * 0.06)
+        # Calibrated VRAM accounting for host-embedded dense checkpoints (e.g., Qwen3.8-27B):
+        #   lm_head + non-linear norms (~2.7 GiB), double-buffered compressed swap scratch (~1.05 GiB),
+        #   GDN/runtime/allocator headroom (~1.75 GiB), plus KV cache (~0.064 GiB/1K tokens for 16-attn-layer
+        #   hybrid dense models, or scaled by num_attn_layers/16).
+        embed_head_gib = min(2.75, max(1.2, model.raw_weights_gib * 0.055))
         per_layer_comp_gib = max(0.05, (comp_total_gib - embed_head_gib) / max(1, model.num_layers))
 
-        # KV cache + runtime/workspace + optional MTP draft budget
-        kv_gib = max(0.6, (concurrency * target_ctx / 65536.0) * (1.8 if model.num_attn_layers <= 16 else 3.2))
+        kv_gib_per_1k = 0.064 * (max(1, model.num_attn_layers) / 16.0)
+        kv_gib = max(0.6, (concurrency * target_ctx / 1024.0) * kv_gib_per_1k + 0.35)
         draft_gib = 1.4 if enable_spec else 0.0
-        rt_gib = 1.4
-        avail_for_layers = max(0.0, hw.usable_vram_gib - embed_head_gib - kv_gib - draft_gib - rt_gib)
+        rt_gib = 1.75
+        swap_scratch_gib = 1.05 if comp_total_gib > hw.usable_vram_gib * 0.75 else 0.0
+        avail_for_layers = max(0.0, hw.usable_vram_gib - embed_head_gib - swap_scratch_gib - kv_gib - draft_gib - rt_gib)
         resident_layers = min(model.num_layers, max(0, int(math.floor(avail_for_layers / per_layer_comp_gib))))
         staged_layers = model.num_layers - resident_layers
 
@@ -350,8 +354,13 @@ def resolve_zipinfer_plan(
     if model.dtype == "bf16":
         env["FREETOKEN_Q38_ZIP_BF16_MOE"] = "1"
         env["FREETOKEN_Q38_ZIP_BF16_CACHE_DIR"] = os.path.expanduser(cache_dir)
+        env["FREETOKEN_ZIPMP_MOE"] = "1"
+        if target_ctx >= 16384:
+            env["FREETOKEN_ZIPMP_MOE_SUPERBATCH"] = "1"
     if model.is_sparse_qsa:
         env["FREETOKEN_Q38_ZIP_DENSE"] = "1"
+        env["FREETOKEN_Q38_DECODE_OVERLAP"] = "1"
+        env["FREETOKEN_Q38_VERIFY_OPT"] = "1"
         env["FREETOKEN_Q38_ZIP_KV"] = kv_tier
         env["FREETOKEN_Q38_XLAYER_PREFETCH_K"] = str(prefetch_k)
         if target_ctx >= 16384:
