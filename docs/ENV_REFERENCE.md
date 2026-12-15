@@ -1,0 +1,50 @@
+# ZipInfer Environment Variables & Python API Reference
+
+All `ZipInfer` acceleration modules are **strictly opt-in** (default OFF; `FREETOKEN_ZIPMP=0` and `FREETOKEN_Q38_ZIP_*=0` preserve unmodified baseline behavior with zero overhead). Use [`scripts/zipinfer_launch.py`](../scripts/zipinfer_launch.py) to auto-configure these flags for your GPU VRAM, Host RAM, context length, and concurrency.
+
+---
+
+## 1. Idle-Silicon Tensor Core Prefill, Streaming Residency & Green Context P/D
+
+| Variable | Default | Values | Description |
+| :--- | :--- | :--- | :--- |
+| `FREETOKEN_ZIPMP` | `0` | `0`, `1` | Master opt-in switch enabling single-copy `OS-ZipFloat` Tensor Core prefill acceleration on eligible dense projections (skips `.gate` routers and `lm_head`). |
+| `FREETOKEN_ZIPMP_MODE` | `dualspw_g256` | `zipscale`, `dualspw`, `dualspw_g256`, `exact`, `msd_w8a16`, `bf16` | Selects prefill kernel: `zipscale` (**recommended on SM86/SM89/SM120**, zero-SMEM `ZipScale-FP16` + idle-FP32 drain), `dualspw` (4-pipe `ZipMP-4Pipe`), `msd_w8a16` (native `MSD-W8A16` comparator), or `bf16` (decompress-to-BF16). |
+| `FREETOKEN_ZIPMP_MIN_M` | `64` | Integer | Minimum token count `M` to dispatch prefill TC kernels (`M=1` uses bit-exact `OS-ZipFloat` decode GEMV). |
+| `FREETOKEN_ZIPMP_PEEL` | `0.02` / `0.01` | Float `0.00–0.10` | Online outlier column-peel fraction for `ZipMP-4Pipe` (`ZipScale-FP16` uses **0% peeling**). |
+| `FREETOKEN_ZIPMP_DENSE_ZF` | `0` | `0`, `1` | Compresses resident dense BF16 linear weights into single-copy VRAM `OS-ZipFloat` before KV sizing. |
+| `FREETOKEN_ZIPMP_STREAM_LOAD` | `0` | `0`, `1` | Enables zero-peak **Streaming Compressed Residency** (loads dense layers on CPU, stream-encodes into VRAM `OS-ZipFloat`, and frees host BF16 immediately). |
+| `FREETOKEN_ZIPMP_SWAP` | `0` | `0`, `1` | Enables compressed `OS-ZipFloat` host-pinned layer swapping with double-buffered async H2D overlap inside `DenseLayerSwapper`. |
+| `FREETOKEN_DENSE_STAGE_LAYERS` | `""` | e.g. `last:40`, `24-63` | Selects which decoder layers are host-staged (auto-sized for 12/16/24 GiB VRAM by `zipinfer_launch.py`). |
+| `FREETOKEN_ZIPMP_GREEN_PD` | `""` | e.g. `80:48`, `64:64` | Optional CUDA 13.2 Green Context SM split (`S_P:S_D`) for single-GPU P/D co-execution. |
+
+---
+
+## 2. Single-GPU 4K–1M Long-Context & Offloaded MoE Toggles
+
+| Variable | Default | Values | Description |
+| :--- | :--- | :--- | :--- |
+| `FREETOKEN_Q38_ZIP_BF16_MOE` | `0` | `0`, `1` | Enables single-copy 2-Blob `OS-ZipFloat` BF16 MoE expert banks (`+40%` GPU slot capacity, `-29%` PCIe H2D traffic, register-fused decode). |
+| `FREETOKEN_Q38_ZIP_BF16_CACHE_DIR` | `~/.cache/freetoken/zf_bf16_cache` | Directory path | Persistent disk cache directory for 2-Blob `OS-ZipFloat` MoE expert banks (pre-populated via `scripts/convert_to_zipfloat.py --mode moe`). |
+| `FREETOKEN_Q38_ZIP_DENSE` | `0` | `0`, `1` | Enables `OS-ZipFloat` compression for QSA/MoE dense attention, shared-MLP, and head projections. |
+| `FREETOKEN_Q38_ZIP_KV` | `0` | `0`, `auto`, `vram_zip`, `host_zip` | Selects lossless tiered `ZipQSAKVCache` (`auto` invokes `SolvePlanner` at startup). |
+| `FREETOKEN_Q38_TC_PAGEMAX` | `0` | `0`, `1` | Enables two-stage Tensor-Core-exact `PageMax` sparse indexer scoring (`0` TC mismatches, `32–64 MiB` scratch). |
+| `FREETOKEN_Q38_LAYER_FIRST_PREFILL` | `0` | `0`, `1` | Enables layer-first transient-KV prefill (streams offloaded MoE experts once per layer). |
+| `FREETOKEN_Q38_ZIP_ACT` | `0` | `0`, `1` | Enables 4-bit lossless `ZipAct` compression on wide multi-stream activations during layer-first prefill. |
+| `FREETOKEN_Q38_XLAYER_PREFETCH_K` | `0` | `auto`, `0`, `2`, `4`, `6` | Cross-layer expert prefetch budget (`auto` invokes `SolvePlanner`). |
+| `FREETOKEN_Q36_ZIP_DENSE` | `0` | `0`, `1` | Enables `OS-ZipFloat` dense projection compression on `Qwen3.6-35B-A3B`. |
+| `FREETOKEN_Q36_ZIP_KV` | `0` | `0`, `auto`, `vram_zip`, `host_zip` | Enables fixed-stride pooled-overflow `ZipGQAKVCache` on dense-GQA MoE models. |
+| `FREETOKEN_Q36_LAYER_FIRST` | `0` | `0`, `1` | Enables layer-first transient prefill for `Qwen3.6-35B-A3B`. |
+| `FREETOKEN_ZIPMP_MOE` | inherits `FREETOKEN_ZIPMP` | `0`, `1` | Enables direct 2-Blob `OS-ZipFloat` → `ZipMP` grouped MoE prefill kernels. |
+| `TORCH_EXTENSIONS_DIR` | `~/.cache/freetoken/torch_extensions` | Directory path | JIT build cache for CUDA extensions. |
+
+---
+
+## 3. Key Python APIs
+
+- **`freetoken.zipinfer_profile`**: `HostHardware`, `ModelSummary`, `infer_model_summary_from_config()`, `resolve_zipinfer_plan()` — Hardware-aware compatibility resolver for 12/16/24/32+ GiB VRAM and 32/64/128+ GiB RAM.
+- **`freetoken.zip_planner`**: `TierHardware`, `PlannerModelSpec`, `predict_slot_capacity()`, `solve_kv_tier()`, `solve_prefetch_k()`, `resolve_prefetch_k_from_spec()`.
+- **`freetoken.kernel.zipscale`**: `load_zipscale_ext()`, `zipscale_linear_from_zf()`, `zipscale_pack_bf16()`, `zipscale_linear_packed()`.
+- **`freetoken.kernel.zipmp`**: `zipmp_enabled()`, `zipmp_mode()`, `zipmp_linear_from_zf()`, `zipmp_zf_gemv()`, `attach_resident_dense_zipfloat()`, `ZipMPGreenPD`.
+- **`freetoken.engine.green_pd`**: `SingleGPUGreenPDRunner`, `GreenPDMoeStager`, `isolate_flashinfer_decode_workspace()`, `NVMLTelemetrySampler`.
+- **`freetoken.kernel.msd_baseline`**: `msd_quantize_1pass`, `msd_w8a16_linear`, `msd_quantize_2slice`, `msd_3slice_lossless_linear`.
