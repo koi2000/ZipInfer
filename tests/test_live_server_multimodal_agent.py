@@ -92,13 +92,42 @@ def _make_test_png_b64() -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _collect_process_tree(root_pid: int) -> list[int]:
+    """Collect root_pid and all descendant PIDs via /proc / ps (works with or without setsid)."""
+    children: dict[int, list[int]] = {}
+    out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True)
+    existing: set[int] = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+            continue
+        pid, ppid = int(parts[0]), int(parts[1])
+        existing.add(pid)
+        children.setdefault(ppid, []).append(pid)
+    if root_pid not in existing:
+        return []
+    seen: list[int] = []
+    stack = [root_pid]
+    visited: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        seen.append(cur)
+        stack.extend(children.get(cur, ()))
+    return sorted(seen)
+
+
 def _sample_resources(server_pid: int | None, gpu_idx: int | None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if server_pid is not None:
         try:
-            # Collect all processes in the server's process group / tree
-            pids_raw = subprocess.check_output(["ps", "-o", "pid=", "-g", str(server_pid)], text=True).split()
-            pids = [int(x) for x in pids_raw if x.strip().isdigit()]
+            # Walk process tree from server_pid (works both with and without setsid)
+            pids = _collect_process_tree(server_pid)
+            if not pids:
+                pids_raw = subprocess.check_output(["ps", "-o", "pid=", "-g", str(server_pid)], text=True).split()
+                pids = [int(x) for x in pids_raw if x.strip().isdigit()]
             rss_kib = 0
             hwm_kib = 0
             for pid in pids:
