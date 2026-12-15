@@ -265,6 +265,15 @@ class ZipMHAKVCache(BaseKVCachePool):
         if 0 <= rslot < self._max_req_slots and getattr(self, "tail_len", None) is not None:
             self.tail_len[:, rslot].zero_()
 
+    def ensure_overflow_headroom(self, need_extra: int) -> None:
+        """Proactively grow the VRAM overflow slab before prefill encodes so slab cannot saturate mid-batch."""
+        if torch.cuda.is_current_stream_capturing() or getattr(self, "_shared_ov_cnt", None) is None:
+            return
+        used = int(self._shared_ov_cnt.item())
+        cap = int(self._global_max_ov)
+        if used + int(need_extra) >= int(cap * 0.85):
+            self.expand_overflow_pools(need_slots=used + int(need_extra) + 2048)
+
     def check_overflow_bounds(self) -> int:
         """Host-side guard verifying pooled VRAM overflow slab did not saturate (auto-expands at 80%)."""
         if getattr(self, "_shared_ov_cnt", None) is None:
@@ -273,7 +282,7 @@ class ZipMHAKVCache(BaseKVCachePool):
         cap = int(self._global_max_ov)
         if used >= cap:
             raise KVOverflowError(
-                f"ZipGQAKVCache pooled VRAM overflow slab saturated ({used} >= {cap}); "
+                f"ZipMHAKVCache pooled VRAM overflow slab saturated ({used} >= {cap}); "
                 "increase overflow slab ratio or spill KV to host tier."
             )
         if not torch.cuda.is_current_stream_capturing() and used >= int(cap * 0.80):
@@ -281,12 +290,11 @@ class ZipMHAKVCache(BaseKVCachePool):
                 self.expand_overflow_pools(need_slots=used + 2048)
             except Exception as exc:
                 logger.warning_rank0(
-                    f"ZipGQAKVCache proactive overflow expansion failed at {used}/{cap}: {exc}"
+                    f"ZipMHAKVCache proactive overflow expansion failed at {used}/{cap}: {exc}"
                 )
-                if used >= int(cap * 0.95):
-                    raise KVOverflowError(
-                        f"ZipGQAKVCache near saturation ({used}/{cap}) and expansion failed: {exc}"
-                    ) from exc
+                raise KVOverflowError(
+                    f"ZipMHAKVCache overflow slab reached 80% ({used}/{cap}) and expansion failed: {exc}"
+                ) from exc
         return used
 
     def snapshot_step_state(self, req_slots: Sequence[int]) -> dict:
@@ -343,15 +351,26 @@ class ZipMHAKVCache(BaseKVCachePool):
             self._global_max_ov = new_cap
             changed = True
             if getattr(self, "_mb_ov_bufs", None) is not None and self._mb_max_ovs is not None:
-                self._mb_ov_bufs[self._active_mb_ov] = new_buf
-                self._mb_max_ovs[self._active_mb_ov] = new_cap
+                active_idx = self._active_mb_ov
+                for mb_i in range(len(self._mb_ov_bufs)):
+                    if mb_i == active_idx:
+                        self._mb_ov_bufs[mb_i] = new_buf
+                        self._mb_max_ovs[mb_i] = new_cap
+                    elif self._mb_max_ovs[mb_i] < new_cap:
+                        sib_old = self._mb_ov_bufs[mb_i]
+                        sib_keep = min(int(self._mb_max_ovs[mb_i]), int(sib_old.shape[0]))
+                        sib_new = torch.zeros((new_cap, 1024), dtype=torch.uint16, device=self._device)
+                        if sib_keep > 0:
+                            sib_new[:sib_keep].copy_(sib_old[:sib_keep])
+                        self._mb_ov_bufs[mb_i] = sib_new
+                        self._mb_max_ovs[mb_i] = new_cap
             self.k_ov_buf = self._shared_ov_buf.unsqueeze(0).expand(L, -1, -1)
             self.v_ov_buf = self._shared_ov_buf.unsqueeze(0).expand(L, -1, -1)
         finally:
             if changed:
                 self._overflow_generation += 1
                 logger.warning_rank0(
-                    f"ZipGQAKVCache expanded pooled VRAM overflow slab {old_cap} -> {new_cap} "
+                    f"ZipMHAKVCache expanded pooled VRAM overflow slab {old_cap} -> {new_cap} "
                     f"(gen={self._overflow_generation})"
                 )
 
@@ -782,7 +801,7 @@ class ZipGQAAttnBackend(BaseAttnBackend):
                     except Exception as exc:
                         kv._shared_ov_cnt.copy_(ov_prev)
                         raise KVOverflowError(
-                            f"ZipGQAKVCache overflow slab expansion failed during layer-first prefill "
+                            f"ZipMHAKVCache overflow slab expansion failed during layer-first prefill "
                             f"(used={used} > cap={kv._global_max_ov}): {exc}"
                         ) from exc
                     kv._shared_ov_cnt.copy_(ov_prev)
@@ -807,6 +826,8 @@ class ZipGQAAttnBackend(BaseAttnBackend):
             return out if q.dim() == 3 else out.view(T, -1)
 
         # General single/multi-request prefill (chunk 0 no-prefix fast path or prefix-decode path)
+        if not torch.cuda.is_current_stream_capturing() and dense == 0:
+            kv.ensure_overflow_headroom(max(256, T // 2 + 64))
         all_fresh = all(cl == 0 for cl in md.cached_lens_list)
         if all_fresh:
             q_off = 0
@@ -877,6 +898,9 @@ class ZipGQAAttnBackend(BaseAttnBackend):
                 self._encode_scattered_or_unaligned(dense, rslot, loc_ri, k_3d[q_off : q_off + ql], v_3d[q_off : q_off + ql], is_final_for_req=is_fin)
             q_off += ql
             k_off += kl
+
+        if not torch.cuda.is_current_stream_capturing() and dense == kv._num_storage_layers - 1:
+            kv.check_overflow_bounds()
 
         CPU_I32 = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
         qo_ind = torch.tensor([0] + md.seqlens_q_list, **CPU_I32).cumsum_(0)

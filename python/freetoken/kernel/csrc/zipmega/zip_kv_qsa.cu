@@ -59,6 +59,11 @@ struct __align__(16) ZipBlockHeader {
     uint32_t overflow_slot;
 };
 
+constexpr uint8_t  ZIP_IS_RAW_OVERFLOW   = 1u;
+constexpr uint8_t  ZIP_IS_RAW_SATURATED  = 2u;  // overflow slab exhausted; NEVER aliases slot 0
+constexpr uint32_t ZIP_OV_SATURATED_SLOT = 0xFFFFFFFFu;
+constexpr uint16_t ZIP_BF16_QNAN         = 0x7FC0u;
+
 __device__ __forceinline__ float zf_sm_exp_to_f32(uint32_t sm, uint32_t exp) {
     const uint32_t bits = ((sm & 0x80u) << 24) | (exp << 23) | ((sm & 0x7Fu) << 16);
     return __uint_as_float(bits);
@@ -167,17 +172,17 @@ __global__ void zipkv4_encode_kernel(
     uint8_t* dst_blk = out_zip + (int64_t)bid * ZIPKV4_STRIDE;
 
     if (s_total_esc > KV_MAX_ESC) {
-        // Rare overflow fallback -> 100% bit-exact (bounds-clamped to prevent OOB reads if slab fills)
-        const uint32_t safe_slot = (s_ov_slot < static_cast<uint32_t>(max_overflow)) ? s_ov_slot : 0u;
+        // Rare overflow fallback -> 100% bit-exact; if slab exhausted mark SATURATED sentinel (NEVER alias slot 0)
+        const bool in_bounds = (s_ov_slot < static_cast<uint32_t>(max_overflow));
         if (tid == 0) {
             ZipBlockHeader hdr{};
-            hdr.is_raw = 1u;
+            hdr.is_raw = in_bounds ? ZIP_IS_RAW_OVERFLOW : ZIP_IS_RAW_SATURATED;
             hdr.esc_cnt = static_cast<uint16_t>(s_total_esc);
-            hdr.overflow_slot = safe_slot;
+            hdr.overflow_slot = in_bounds ? s_ov_slot : ZIP_OV_SATURATED_SLOT;
             *reinterpret_cast<ZipBlockHeader*>(dst_blk) = hdr;
         }
-        if (s_ov_slot < static_cast<uint32_t>(max_overflow) && tid < 128) {
-            uint4* ov_v = reinterpret_cast<uint4*>(overflow_buf + (int64_t)safe_slot * 1024);
+        if (in_bounds && tid < 128) {
+            uint4* ov_v = reinterpret_cast<uint4*>(overflow_buf + (int64_t)s_ov_slot * 1024);
             ov_v[tid] = s_raw_v[tid];
         }
         return;
@@ -272,8 +277,13 @@ __global__ void zipkv4_decode_kernel(
     uint16_t* dst = out_raw + (int64_t)bid * 1024;
     if (hdr->is_raw) {
         if (tid < 128) {
-            reinterpret_cast<uint4*>(dst)[tid] =
-                reinterpret_cast<const uint4*>(overflow_buf + (int64_t)hdr->overflow_slot * 1024)[tid];
+            if (hdr->is_raw == ZIP_IS_RAW_SATURATED || hdr->overflow_slot == ZIP_OV_SATURATED_SLOT) {
+                const uint32_t qnan2 = (static_cast<uint32_t>(ZIP_BF16_QNAN) << 16) | ZIP_BF16_QNAN;
+                reinterpret_cast<uint4*>(dst)[tid] = make_uint4(qnan2, qnan2, qnan2, qnan2);
+            } else {
+                reinterpret_cast<uint4*>(dst)[tid] =
+                    reinterpret_cast<const uint4*>(overflow_buf + (int64_t)hdr->overflow_slot * 1024)[tid];
+            }
         }
         return;
     }
@@ -382,14 +392,16 @@ __global__ void zipidx_encode_kernel(
 
     uint8_t* dst_p = out_zip + (int64_t)pid * ZIPIDX_STRIDE;
     if (s_total_esc > IDX_MAX_ESC) {
-        const uint32_t safe_slot = (s_ov_slot < static_cast<uint32_t>(max_overflow)) ? s_ov_slot : 0u;
+        const bool in_bounds = (s_ov_slot < static_cast<uint32_t>(max_overflow));
         if (tid == 0) {
             ZipBlockHeader hdr{};
-            hdr.is_raw = 1u; hdr.esc_cnt = s_total_esc; hdr.overflow_slot = safe_slot;
+            hdr.is_raw = in_bounds ? ZIP_IS_RAW_OVERFLOW : ZIP_IS_RAW_SATURATED;
+            hdr.esc_cnt = s_total_esc;
+            hdr.overflow_slot = in_bounds ? s_ov_slot : ZIP_OV_SATURATED_SLOT;
             *reinterpret_cast<ZipBlockHeader*>(dst_p) = hdr;
         }
-        if (s_ov_slot < static_cast<uint32_t>(max_overflow)) {
-            reinterpret_cast<uint4*>(overflow_buf + (int64_t)safe_slot * 2048)[tid] = s_raw_v[tid];
+        if (in_bounds) {
+            reinterpret_cast<uint4*>(overflow_buf + (int64_t)s_ov_slot * 2048)[tid] = s_raw_v[tid];
         }
         return;
     }
@@ -511,28 +523,32 @@ __global__ void zip_qsa_mqa_score_kernel(
 
         if (is_raw) {
             const uint32_t ov_slot = hdr_v.w;
-            const uint16_t* raw_p = overflow_buf + (int64_t)ov_slot * 2048;
-            for (int klocal = 0; klocal < 2; ++klocal) {
-                const int key_id = wid * 2 + klocal;
-                float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-                #pragma unroll
-                for (int g = 0; g < 4; ++g) {
-                    const uint16_t u = __ldcs(raw_p + key_id * 128 + g * 32 + lane);
-                    const float kf = __uint_as_float(static_cast<uint32_t>(u) << 16);
-                    d0 = fmaf(kf, q0[g], d0);
-                    d1 = fmaf(kf, q1[g], d1);
-                    d2 = fmaf(kf, q2[g], d2);
-                    d3 = fmaf(kf, q3[g], d3);
-                }
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
-                    d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
-                    d2 += __shfl_down_sync(0xFFFFFFFFu, d2, off);
-                    d3 += __shfl_down_sync(0xFFFFFFFFu, d3, off);
-                }
-                if (lane == 0) {
-                    s_scores[key_id] = (fmaxf(d0, 0.f) + fmaxf(d1, 0.f) + fmaxf(d2, 0.f) + fmaxf(d3, 0.f)) * inv_sqrt_d;
+            if (is_raw == ZIP_IS_RAW_SATURATED || ov_slot == ZIP_OV_SATURATED_SLOT) {
+                if (tid < 16) s_scores[tid] = __uint_as_float(0x7FC00000u);
+            } else {
+                const uint16_t* raw_p = overflow_buf + (int64_t)ov_slot * 2048;
+                for (int klocal = 0; klocal < 2; ++klocal) {
+                    const int key_id = wid * 2 + klocal;
+                    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const uint16_t u = __ldcs(raw_p + key_id * 128 + g * 32 + lane);
+                        const float kf = __uint_as_float(static_cast<uint32_t>(u) << 16);
+                        d0 = fmaf(kf, q0[g], d0);
+                        d1 = fmaf(kf, q1[g], d1);
+                        d2 = fmaf(kf, q2[g], d2);
+                        d3 = fmaf(kf, q3[g], d3);
+                    }
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
+                        d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
+                        d2 += __shfl_down_sync(0xFFFFFFFFu, d2, off);
+                        d3 += __shfl_down_sync(0xFFFFFFFFu, d3, off);
+                    }
+                    if (lane == 0) {
+                        s_scores[key_id] = (fmaxf(d0, 0.f) + fmaxf(d1, 0.f) + fmaxf(d2, 0.f) + fmaxf(d3, 0.f)) * inv_sqrt_d;
+                    }
                 }
             }
             __syncthreads();
@@ -679,6 +695,12 @@ __device__ __forceinline__ void decode_staged_zipkv4_to_f32(
     const uint32_t lw_y = hdr_v.y;
     const uint32_t is_raw = (lw_y >> 24) & 0xFFu;
     if (is_raw) {
+        if (is_raw == ZIP_IS_RAW_SATURATED || hdr_v.w == ZIP_OV_SATURATED_SLOT) {
+            const float qnan = __uint_as_float(0x7FC00000u);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) s_kv_f32[tid + j * 256] = qnan;
+            return;
+        }
         const uint16_t* ov = overflow_buf + (int64_t)hdr_v.w * 1024;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1305,6 +1327,11 @@ __global__ void zipidx_decode_pages_kernel(
     const uint32_t is_raw = (lw_y >> 24) & 0xFFu;
     uint16_t* dst = out_raw + (int64_t)lp * 2048;
     if (is_raw) {
+        if (is_raw == ZIP_IS_RAW_SATURATED || hdr_v.w == ZIP_OV_SATURATED_SLOT) {
+            const uint32_t qnan2 = (static_cast<uint32_t>(ZIP_BF16_QNAN) << 16) | ZIP_BF16_QNAN;
+            reinterpret_cast<uint4*>(dst)[tid] = make_uint4(qnan2, qnan2, qnan2, qnan2);
+            return;
+        }
         const uint4* ov_v = reinterpret_cast<const uint4*>(overflow_buf + (int64_t)hdr_v.w * 2048);
         reinterpret_cast<uint4*>(dst)[tid] = ov_v[tid];
         return;
@@ -1438,14 +1465,16 @@ __global__ void zipkv4_append_decode_kernel(
 
     uint8_t* dst_blk = pool + ((int64_t)phys_blk * ATTN_NKV + kvh) * ZIPKV4_STRIDE;
     if (s_total_esc > KV_MAX_ESC) {
-        const uint32_t safe_slot = (s_ov_slot < static_cast<uint32_t>(max_ov)) ? s_ov_slot : 0u;
+        const bool in_bounds = (s_ov_slot < static_cast<uint32_t>(max_ov));
         if (tid == 0) {
             ZipBlockHeader hdr{};
-            hdr.is_raw = 1u; hdr.esc_cnt = s_total_esc; hdr.overflow_slot = safe_slot;
+            hdr.is_raw = in_bounds ? ZIP_IS_RAW_OVERFLOW : ZIP_IS_RAW_SATURATED;
+            hdr.esc_cnt = s_total_esc;
+            hdr.overflow_slot = in_bounds ? s_ov_slot : ZIP_OV_SATURATED_SLOT;
             *reinterpret_cast<ZipBlockHeader*>(dst_blk) = hdr;
         }
-        if (s_ov_slot < static_cast<uint32_t>(max_ov) && tid < 128) {
-            reinterpret_cast<uint4*>(ov_buf + (int64_t)safe_slot * 1024)[tid] = reinterpret_cast<const uint4*>(s_raw)[tid];
+        if (in_bounds && tid < 128) {
+            reinterpret_cast<uint4*>(ov_buf + (int64_t)s_ov_slot * 1024)[tid] = reinterpret_cast<const uint4*>(s_raw)[tid];
         }
         return;
     }
@@ -1711,14 +1740,16 @@ __global__ void zipidx_append_and_close_decode_kernel(
 
     uint8_t* dst_p = zip_idx_pool + (int64_t)phys_page * ZIPIDX_STRIDE;
     if (s_total_esc > IDX_MAX_ESC) {
-        const uint32_t safe_slot = (s_ov_slot < static_cast<uint32_t>(max_ov)) ? s_ov_slot : 0u;
+        const bool in_bounds = (s_ov_slot < static_cast<uint32_t>(max_ov));
         if (tid == 0) {
             ZipBlockHeader hdr{};
-            hdr.is_raw = 1u; hdr.esc_cnt = s_total_esc; hdr.overflow_slot = safe_slot;
+            hdr.is_raw = in_bounds ? ZIP_IS_RAW_OVERFLOW : ZIP_IS_RAW_SATURATED;
+            hdr.esc_cnt = s_total_esc;
+            hdr.overflow_slot = in_bounds ? s_ov_slot : ZIP_OV_SATURATED_SLOT;
             *reinterpret_cast<ZipBlockHeader*>(dst_p) = hdr;
         }
-        if (s_ov_slot < static_cast<uint32_t>(max_ov)) {
-            reinterpret_cast<uint4*>(idx_ov_buf + (int64_t)safe_slot * 2048)[tid] = reinterpret_cast<const uint4*>(s_raw)[tid];
+        if (in_bounds) {
+            reinterpret_cast<uint4*>(idx_ov_buf + (int64_t)s_ov_slot * 2048)[tid] = reinterpret_cast<const uint4*>(s_raw)[tid];
         }
         return;
     }
@@ -1817,10 +1848,17 @@ __global__ void zipkv4_decode_pages_kernel(
         uint16_t* dst = (kv == 0) ? out_k_raw : out_v_raw;
         const ZipBlockHeader* hdr = reinterpret_cast<const ZipBlockHeader*>(s_in);
         if (hdr->is_raw) {
-            const uint16_t* raw_src = ov + (int64_t)hdr->overflow_slot * 1024LL;
-            #pragma unroll
-            for (int tok = 0; tok < 4; ++tok) {
-                dst[base_u + tok * 512 + tid] = raw_src[tok * 256 + tid];
+            if (hdr->is_raw == ZIP_IS_RAW_SATURATED || hdr->overflow_slot == ZIP_OV_SATURATED_SLOT) {
+                #pragma unroll
+                for (int tok = 0; tok < 4; ++tok) {
+                    dst[base_u + tok * 512 + tid] = ZIP_BF16_QNAN;
+                }
+            } else {
+                const uint16_t* raw_src = ov + (int64_t)hdr->overflow_slot * 1024LL;
+                #pragma unroll
+                for (int tok = 0; tok < 4; ++tok) {
+                    dst[base_u + tok * 512 + tid] = raw_src[tok * 256 + tid];
+                }
             }
         } else {
             const uint8_t*  s_sm    = s_in + 16;
@@ -2131,14 +2169,22 @@ __global__ void zip_qsa_mqa_score_multi_closed_kernel(
         float kf_reg[2][4];
         if (is_raw) {
             const uint32_t ov_slot = hdr_v.w;
-            const uint16_t* raw_p = overflow_buf + (int64_t)ov_slot * 2048;
-            #pragma unroll
-            for (int klocal = 0; klocal < 2; ++klocal) {
-                const int key_id = wid * 2 + klocal;
+            if (is_raw == ZIP_IS_RAW_SATURATED || ov_slot == ZIP_OV_SATURATED_SLOT) {
+                const float qnan = __uint_as_float(0x7FC00000u);
                 #pragma unroll
-                for (int g = 0; g < 4; ++g) {
-                    const uint16_t u = __ldcs(raw_p + key_id * 128 + g * 32 + lane);
-                    kf_reg[klocal][g] = __uint_as_float(static_cast<uint32_t>(u) << 16);
+                for (int klocal = 0; klocal < 2; ++klocal)
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) kf_reg[klocal][g] = qnan;
+            } else {
+                const uint16_t* raw_p = overflow_buf + (int64_t)ov_slot * 2048;
+                #pragma unroll
+                for (int klocal = 0; klocal < 2; ++klocal) {
+                    const int key_id = wid * 2 + klocal;
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const uint16_t u = __ldcs(raw_p + key_id * 128 + g * 32 + lane);
+                        kf_reg[klocal][g] = __uint_as_float(static_cast<uint32_t>(u) << 16);
+                    }
                 }
             }
         } else {
@@ -2278,25 +2324,29 @@ __global__ void zip_qsa_mqa_score_tail_and_snap_kernel(
             const uint32_t lw_y = hdr_v.y;
             const uint32_t is_raw = (lw_y >> 24) & 0xFFu;
             if (is_raw) {
-                const uint16_t* raw_p = overflow_buf + (int64_t)hdr_v.w * 2048;
-                for (int klocal = 0; klocal < 2; ++klocal) {
-                    const int key_id = wid * 2 + klocal;
-                    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-                    #pragma unroll
-                    for (int g = 0; g < 4; ++g) {
-                        const uint16_t u = __ldcs(raw_p + key_id * 128 + g * 32 + lane);
-                        const float kf = __uint_as_float(static_cast<uint32_t>(u) << 16);
-                        d0 = fmaf(kf, q0[g], d0); d1 = fmaf(kf, q1[g], d1);
-                        d2 = fmaf(kf, q2[g], d2); d3 = fmaf(kf, q3[g], d3);
+                if (is_raw == ZIP_IS_RAW_SATURATED || hdr_v.w == ZIP_OV_SATURATED_SLOT) {
+                    if (tid < 16) s_scores[tid] = __uint_as_float(0x7FC00000u);
+                } else {
+                    const uint16_t* raw_p = overflow_buf + (int64_t)hdr_v.w * 2048;
+                    for (int klocal = 0; klocal < 2; ++klocal) {
+                        const int key_id = wid * 2 + klocal;
+                        float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+                        #pragma unroll
+                        for (int g = 0; g < 4; ++g) {
+                            const uint16_t u = __ldcs(raw_p + key_id * 128 + g * 32 + lane);
+                            const float kf = __uint_as_float(static_cast<uint32_t>(u) << 16);
+                            d0 = fmaf(kf, q0[g], d0); d1 = fmaf(kf, q1[g], d1);
+                            d2 = fmaf(kf, q2[g], d2); d3 = fmaf(kf, q3[g], d3);
+                        }
+                        #pragma unroll
+                        for (int off = 16; off > 0; off >>= 1) {
+                            d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
+                            d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
+                            d2 += __shfl_down_sync(0xFFFFFFFFu, d2, off);
+                            d3 += __shfl_down_sync(0xFFFFFFFFu, d3, off);
+                        }
+                        if (lane == 0) s_scores[key_id] = (fmaxf(d0, 0.f) + fmaxf(d1, 0.f) + fmaxf(d2, 0.f) + fmaxf(d3, 0.f)) * inv_sqrt_d;
                     }
-                    #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) {
-                        d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
-                        d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
-                        d2 += __shfl_down_sync(0xFFFFFFFFu, d2, off);
-                        d3 += __shfl_down_sync(0xFFFFFFFFu, d3, off);
-                    }
-                    if (lane == 0) s_scores[key_id] = (fmaxf(d0, 0.f) + fmaxf(d1, 0.f) + fmaxf(d2, 0.f) + fmaxf(d3, 0.f)) * inv_sqrt_d;
                 }
             } else {
                 const uint8_t*  s_sm    = s_page + 16;
@@ -2991,13 +3041,13 @@ __global__ void zipact_encode_kernel(
 
         uint8_t* dst_p = out_zip + (int64_t)bid * ZIPACT_STRIDE;
         if (s_total_esc > ACT_MAX_ESC) {
-            const uint32_t safe_slot = (s_ov_slot < static_cast<uint32_t>(max_overflow)) ? s_ov_slot : 0u;
+            const bool in_bounds = (s_ov_slot < static_cast<uint32_t>(max_overflow));
             if (tid == 0) {
-                dst_p[15] = 1u;  // is_raw = 1
-                *reinterpret_cast<uint32_t*>(dst_p + 16) = safe_slot;
+                dst_p[15] = in_bounds ? ZIP_IS_RAW_OVERFLOW : ZIP_IS_RAW_SATURATED;
+                *reinterpret_cast<uint32_t*>(dst_p + 16) = in_bounds ? s_ov_slot : ZIP_OV_SATURATED_SLOT;
             }
-            if (s_ov_slot < static_cast<uint32_t>(max_overflow)) {
-                reinterpret_cast<uint4*>(overflow_buf + (int64_t)safe_slot * 2048)[tid] = s_raw_v[tid];
+            if (in_bounds) {
+                reinterpret_cast<uint4*>(overflow_buf + (int64_t)s_ov_slot * 2048)[tid] = s_raw_v[tid];
             }
             __syncthreads();
             continue;
@@ -3086,8 +3136,13 @@ __global__ void zipact_decode_kernel(
         uint16_t* dst = out_raw + (int64_t)bid * 2048;
         if (is_raw) {
             const uint32_t ov_slot = *reinterpret_cast<const uint32_t*>(s_in + 16);
-            const uint4* ov_v = reinterpret_cast<const uint4*>(overflow_buf + (int64_t)ov_slot * 2048);
-            reinterpret_cast<uint4*>(dst)[tid] = ov_v[tid];
+            if (is_raw == ZIP_IS_RAW_SATURATED || ov_slot == ZIP_OV_SATURATED_SLOT) {
+                const uint32_t qnan2 = (static_cast<uint32_t>(ZIP_BF16_QNAN) << 16) | ZIP_BF16_QNAN;
+                reinterpret_cast<uint4*>(dst)[tid] = make_uint4(qnan2, qnan2, qnan2, qnan2);
+            } else {
+                const uint4* ov_v = reinterpret_cast<const uint4*>(overflow_buf + (int64_t)ov_slot * 2048);
+                reinterpret_cast<uint4*>(dst)[tid] = ov_v[tid];
+            }
             __syncthreads();
             continue;
         }
@@ -3267,13 +3322,16 @@ __global__ void zipkv4_append_decode_batched_kernel(
 
     uint8_t* dst_blk = zip_pool + ((int64_t)phys_blk * ATTN_NKV + kvh) * ZIPKV4_STRIDE;
     if (s_total_esc > KV_MAX_ESC) {
-        const uint32_t safe_slot = (s_ov_slot < static_cast<uint32_t>(max_ov)) ? s_ov_slot : 0u;
+        const bool in_bounds = (s_ov_slot < static_cast<uint32_t>(max_ov));
         if (tid == 0) {
-            ZipBlockHeader hdr{}; hdr.is_raw = 1u; hdr.esc_cnt = static_cast<uint16_t>(s_total_esc); hdr.overflow_slot = safe_slot;
+            ZipBlockHeader hdr{};
+            hdr.is_raw = in_bounds ? ZIP_IS_RAW_OVERFLOW : ZIP_IS_RAW_SATURATED;
+            hdr.esc_cnt = static_cast<uint16_t>(s_total_esc);
+            hdr.overflow_slot = in_bounds ? s_ov_slot : ZIP_OV_SATURATED_SLOT;
             *reinterpret_cast<ZipBlockHeader*>(dst_blk) = hdr;
         }
-        if (s_ov_slot < static_cast<uint32_t>(max_ov) && tid < 128) {
-            reinterpret_cast<uint4*>(ov_buf + (int64_t)safe_slot * 1024)[tid] = reinterpret_cast<const uint4*>(s_raw)[tid];
+        if (in_bounds && tid < 128) {
+            reinterpret_cast<uint4*>(ov_buf + (int64_t)s_ov_slot * 1024)[tid] = reinterpret_cast<const uint4*>(s_raw)[tid];
         }
         return;
     }
@@ -3364,10 +3422,17 @@ __global__ void zipkv4_decode_req_linear_kernel(
         const uint32_t lw_x = hdr_v.x, lw_y = hdr_v.y;
         const uint32_t is_raw = (lw_y >> 24) & 0xFFu;
         if (is_raw) {
-            const uint16_t* ov = ov_buf + (int64_t)hdr_v.w * 1024;
-            #pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                dst_base[(((int64_t)(bi << 2) + t) * ATTN_NKV + kvh) * ATTN_HD + tid] = ov[t * 256 + tid];
+            if (is_raw == ZIP_IS_RAW_SATURATED || hdr_v.w == ZIP_OV_SATURATED_SLOT) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    dst_base[(((int64_t)(bi << 2) + t) * ATTN_NKV + kvh) * ATTN_HD + tid] = ZIP_BF16_QNAN;
+                }
+            } else {
+                const uint16_t* ov = ov_buf + (int64_t)hdr_v.w * 1024;
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    dst_base[(((int64_t)(bi << 2) + t) * ATTN_NKV + kvh) * ATTN_HD + tid] = ov[t * 256 + tid];
+                }
             }
             __syncthreads();
             continue;

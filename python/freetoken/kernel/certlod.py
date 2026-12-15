@@ -21,14 +21,9 @@ _EXT = None
 
 
 def _ensure_nvcc_on_path() -> None:
-    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
-    if cuda_home:
-        cand = os.path.join(cuda_home, "bin")
-        if os.path.isdir(cand) and cand not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = cand + ":" + os.environ.get("PATH", "")
-            return
-    if shutil.which("nvcc") is None and os.path.isdir("/usr/local/cuda/bin"):
-        os.environ["PATH"] = "/usr/local/cuda/bin:" + os.environ.get("PATH", "")
+    from freetoken.kernel.zipmp import ensure_torch_cuda_home
+
+    ensure_torch_cuda_home()
 
 
 def load_certlod_ext(device: torch.device | int | None = None):

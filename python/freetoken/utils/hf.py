@@ -302,15 +302,18 @@ def _merge_sidecar_quantization_config(config: Any, model_path: str) -> None:
 
 @functools.cache
 def _load_hf_config(model_path: str) -> Any:
-    # trust_remote_code: checkpoints that ship a custom config class via ``auto_map``
-    # (e.g. MiniMax-M2) refuse to load without it. FreeToken only reads config fields
-    # (parse_config) and never instantiates the checkpoint's modeling code.
+    # Secure default: trust_remote_code=False unless FREETOKEN_TRUST_REMOTE_CODE=1 is set.
+    # Unrecognized model_type values fall back cleanly to RawConfigShim (pure JSON parsing,
+    # zero remote code execution). Checkpoints whose custom auto_map config is strictly required
+    # can opt in via FREETOKEN_TRUST_REMOTE_CODE=1.
+    trust = _trust_remote_code()
     try:
-        config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+        config = AutoConfig.from_pretrained(model_path, trust_remote_code=trust)
     except ValueError as exc:
-        # Unknown model_type on this transformers version: serve off the raw JSON.
-        # Anything else (bad path, malformed JSON) stays fatal.
-        if "model type" not in str(exc):
+        # Unknown model_type or custom auto_map rejected under trust_remote_code=False:
+        # serve safely off the raw config.json without executing checkpoint .py files.
+        msg = str(exc)
+        if "model type" not in msg and "trust_remote_code" not in msg:
             raise
         config = RawConfigShim(_raw_config_json(model_path), _name_or_path=model_path)
     _merge_sidecar_quantization_config(config, model_path)

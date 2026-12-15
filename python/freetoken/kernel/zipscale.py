@@ -23,6 +23,9 @@ def load_zipscale_ext():
     global _EXT
     if _EXT is not None:
         return _EXT
+    from freetoken.kernel.zipmp import ensure_torch_cuda_home
+
+    ensure_torch_cuda_home()
     from torch.utils.cpp_extension import load
 
     csrc = Path(__file__).resolve().parent / "csrc" / "zipmp" / "zipscale_sm89.cu"
@@ -37,10 +40,6 @@ def load_zipscale_ext():
     except OSError:
         build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / "zipscale_sm89_v6"
         build_dir.mkdir(parents=True, exist_ok=True)
-    if os.path.isdir("/usr/local/cuda-13.2/bin"):
-        os.environ["CUDA_HOME"] = "/usr/local/cuda-13.2"
-        if "/usr/local/cuda-13.2/bin" not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = "/usr/local/cuda-13.2/bin:" + os.environ.get("PATH", "")
     _EXT = load(
         name="zipscale_sm89_v6_ext",
         sources=[str(csrc)],

@@ -243,13 +243,13 @@ class DeepseekV41ForCausalLM(BaseLLMModel):
                 layer.attach_table(ZeroEngramTable(layer.width, device))
             return 0
         from freetoken.utils import download_hf_weight
-        from transformers import AutoTokenizer
+        from freetoken.utils.hf import load_tokenizer
 
         from .engram import EngramHash, build_compressed_token_map
         from .engram_table import EngramDiskTable, EngramHost, engram_row_source
 
         folder = download_hf_weight(engine_config.model_path)
-        token_map, compressed_vocab = build_compressed_token_map(AutoTokenizer.from_pretrained(folder, trust_remote_code=True))
+        token_map, compressed_vocab = build_compressed_token_map(load_tokenizer(folder))
         hash = EngramHash(self._args, token_map, compressed_vocab)
         graph_rows = max(engine_config.max_running_req, engine_config.cuda_graph_max_bs or 0, 1)
         tables = [

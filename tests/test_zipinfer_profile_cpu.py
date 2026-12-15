@@ -150,9 +150,57 @@ def test_launcher_dry_run_redacts_api_key_and_respects_flags():
         assert "FREETOKEN_ZIP_L2_PERSIST" not in data["env"]
 
 
+def test_launcher_build_launch_env_overrides_stale_env_and_trust_default():
+    import importlib.util
+    import os
+    from freetoken.utils.hf import _trust_remote_code
+
+    prev = os.environ.pop("FREETOKEN_TRUST_REMOTE_CODE", None)
+    try:
+        assert _trust_remote_code() is False, "FREETOKEN_TRUST_REMOTE_CODE must default to False"
+    finally:
+        if prev is not None:
+            os.environ["FREETOKEN_TRUST_REMOTE_CODE"] = prev
+
+    spec = importlib.util.spec_from_file_location("zipinfer_launch_mod", str(REPO_ROOT / "scripts" / "zipinfer_launch.py"))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    stale_env = {
+        "FREETOKEN_ZIP_L2_PERSIST": "1",
+        "FREETOKEN_ZIPMP_MOE": "1",
+        "FREETOKEN_ZIPMP_MOE_SUPERBATCH": "1",
+        "FREETOKEN_ZIPMP_MODE": "zipscale",
+        "FREETOKEN_Q38_ZIP_DENSE": "0",
+    }
+    p_det = resolve_zipinfer_plan(
+        _q4_moe(),
+        HostHardware(vram_gib=24, host_ram_gib=128, sm_count=128, compute_capability=(8, 9), cpu_cores=48),
+        deterministic=True,
+        enable_l2_persist=False,
+    )
+    out_env = mod.build_launch_env(
+        stale_env,
+        p_det.env,
+        gpu=1,
+        enable_l2=False,
+        no_l2_persist=True,
+        deterministic=True,
+    )
+    assert out_env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert out_env["FREETOKEN_ZIP_L2_PERSIST"] == "0", out_env["FREETOKEN_ZIP_L2_PERSIST"]
+    assert out_env["FREETOKEN_ZIPMP"] == "1"
+    assert out_env["FREETOKEN_ZIPMP_MODE"] == "zipdet"
+    assert out_env["FREETOKEN_ZIPMP_MOE"] == "0"
+    assert out_env["FREETOKEN_Q38_ZIP_DENSE"] == "1"
+    assert "FREETOKEN_ZIPMP_MOE_SUPERBATCH" not in out_env
+
+
 if __name__ == "__main__":
     test_dense_vram_scaling_12_16_24()
     test_moe_low_vram_and_constrained_ram_and_1m_context()
     test_datacenter_deterministic_and_byteweave_generic()
     test_launcher_dry_run_redacts_api_key_and_respects_flags()
-    print("[PASS] All ZipInfer hardware auto-compatibility, multimodal, agent, redaction & ZipL2/ByteWeave tests passed!")
+    test_launcher_build_launch_env_overrides_stale_env_and_trust_default()
+    print("[PASS] All ZipInfer hardware auto-compatibility, multimodal, agent, redaction, env-precedence & trust tests passed!")

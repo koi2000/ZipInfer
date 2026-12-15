@@ -34,17 +34,9 @@ def reset_call_count() -> None:
 
 
 def _ensure_nvcc_on_path() -> None:
-    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
-    if cuda_home:
-        cand = os.path.join(cuda_home, "bin")
-        if os.path.isdir(cand) and cand not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = cand + ":" + os.environ.get("PATH", "")
-            return
-    if shutil.which("nvcc") is None:
-        for cand in ("/usr/local/cuda/bin",):
-            if os.path.isdir(cand) and cand not in os.environ.get("PATH", ""):
-                os.environ["PATH"] = cand + ":" + os.environ.get("PATH", "")
-                break
+    from freetoken.kernel.zipmp import ensure_torch_cuda_home
+
+    ensure_torch_cuda_home()
 
 
 def load_zipdet_ext(device: torch.device | int | None = None):

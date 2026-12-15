@@ -216,8 +216,9 @@ def load_zip_kv_ext():
     except OSError:
         build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / "zip_kv_qsa"
         build_dir.mkdir(parents=True, exist_ok=True)
-    if os.path.isdir("/usr/local/cuda-13.2/bin") and "/usr/local/cuda-13.2/bin" not in os.environ.get("PATH", ""):
-        os.environ["PATH"] = "/usr/local/cuda-13.2/bin:" + os.environ.get("PATH", "")
+    from freetoken.kernel.zipmp import ensure_torch_cuda_home
+
+    ensure_torch_cuda_home()
     _EXT = load(
         name="zip_kv_qsa_ext",
         sources=[str(csrc)],
@@ -2029,9 +2030,19 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
                     continue
                 uniq_lp = torch.unique(valid_toks >> 6)
                 u_tot = int(uniq_lp.numel())
-                if u_tot > max_u_pages and (qe - qs) > 1:
-                    q_step = max(1, (qe - qs) // 2)
-                    continue
+                if u_tot > max_u_pages:
+                    if (qe - qs) > 1:
+                        q_step = max(1, (qe - qs) // 2)
+                        continue
+                    torch.cuda.empty_cache()
+                    free_now = int(torch.cuda.mem_get_info(self.device)[0])
+                    need_bytes = u_tot * 128 * 1024
+                    if need_bytes > int(free_now * 0.85):
+                        raise RuntimeError(
+                            f"ZipQSA general prefill single-token unique pages ({u_tot}, "
+                            f"{need_bytes / (1 << 20):.1f} MiB) exceeds available free VRAM "
+                            f"({free_now / (1 << 20):.1f} MiB)."
+                        )
                 tmp_k = torch.zeros((u_tot, 64, 2, 256), dtype=self.dtype, device=self.device)
                 tmp_v = torch.zeros((u_tot, 64, 2, 256), dtype=self.dtype, device=self.device)
                 phys_pages = md.block_table[ri].index_select(0, uniq_lp.to(torch.int64)).to(torch.int32).contiguous()

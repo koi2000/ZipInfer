@@ -164,6 +164,30 @@ def pin_tensor_in_l2(
     }
 
 
+def reset_l2_persistence(stream: torch.cuda.Stream | None = None, device: int | None = None) -> None:
+    """Clear the stream access-policy window and reset hardware persisting L2 lines."""
+    lib = _load_cudart()
+    if lib is None or not torch.cuda.is_available():
+        return
+    dev_idx = int(torch.cuda.current_device() if device is None else device)
+    with torch.cuda.device(dev_idx):
+        val = _CudaStreamAttrValue()
+        val.accessPolicyWindow.base_ptr = ctypes.c_void_p(0)
+        val.accessPolicyWindow.num_bytes = ctypes.c_size_t(0)
+        val.accessPolicyWindow.hitRatio = ctypes.c_float(0.0)
+        val.accessPolicyWindow.hitProp = _CUDA_ACCESS_PROPERTY_NORMAL
+        val.accessPolicyWindow.missProp = _CUDA_ACCESS_PROPERTY_NORMAL
+        st = stream if stream is not None else torch.cuda.current_stream(dev_idx)
+        lib.cudaStreamSetAttribute(
+            ctypes.c_void_p(int(st.cuda_stream)),
+            _CUDA_STREAM_ATTR_ACCESS_POLICY_WINDOW,
+            ctypes.byref(val),
+        )
+        lib.cudaDeviceSetLimit(_CUDA_LIMIT_PERSISTING_L2_CACHE_SIZE, ctypes.c_size_t(0))
+        if hasattr(lib, "cudaCtxResetPersistingL2Cache"):
+            lib.cudaCtxResetPersistingL2Cache()
+
+
 def attach_gdn_l2_persistence(linear_state_pool: Any, stream: torch.cuda.Stream | None = None) -> dict[str, Any]:
     """Pin ``LinearStatePool.recurrent_states`` in the hardware persisting L2 cache window."""
     rec = getattr(linear_state_pool, "recurrent_states", None)

@@ -23,7 +23,8 @@ export FREETOKEN_Q38_ZIP_BF16_CACHE_DIR="~/.cache/freetoken/zf_bf16_cache"
 | `bench_sota_e2e.py` | Matched-protocol single-GPU E2E serving across concurrency (`B=1..8`), context length (`4K–64K`), and Draft OFF vs. MTP/DFlash2 against upstream `FreeToken`, `vLLM v0.34.0`, and `SGLang v0.5.23`. |
 | `eval_accuracy_suite.py` | Standard dataset accuracy (`WikiText-2` PPL + exact 248K-vocab $D_{\text{KL}}$ + Top-1 agreement, `GPQA-Diamond`, `MMLU-Pro`, generative `GSM8K` CoT) across `BF16`, `ZipScale`, `MSD-W8A16`, `ZipMP-4Pipe`, official `FP8`, and official `NVFP4`. |
 | `bench_low_vram_and_ram_compat.py` | Low-VRAM (`12 / 16 / 24 GiB`) & Constrained Host-RAM (`64 GiB`, exact `VmHWM`) compatibility benchmark comparing `ZipInfer` vs. unmodified `FreeToken` across `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, and `Qwen4-35B-A3B` up to `256K`. |
-| `bench_unified_synergy.py` | Full-stack single-GPU synergy & zero-disk constrained-RAM verification (`Qwen3.8-27B` + MTP on 16/24 GiB, `Qwen4-35B-A3B` Zero-Buffer AVX2 Hybrid 40T up to `B=8` / `256K`, and 336 GiB `Qwen3.8-Flash-Next` in `170 GiB` RAM / `0 B` disk). |
+| `bench_unified_synergy.py` | Full-stack single-GPU synergy & zero-disk constrained-RAM verification (`Qwen3.8-27B` + MTP on 16/24 GiB, `Qwen4-35B-A3B` Zero-Buffer AVX2 Hybrid 40T up to `B=8` / `256K`, and `335.3 GiB` `Qwen3.8-Flash-Next` in `170 GiB` RAM / `0 B` disk). |
+| `bench_ablation_zipl2_zipdet.py` | Reproducible `M=4096` `zipmp_linear_from_zf` prefill ablation (`bf16` vs `zipscale` vs `zipdet` vs dense `exact`, verifying `zipdet_calls` and `0` differing bits) plus `20`-round interleaved A/B `ZipL2` micro-ablation on realistic `1,500 MiB` FP32 GDN recurrent state geometry. |
 | `plot_low_vram_and_ram_compat.py` | Generates `docs/figures/fig9_low_vram_and_ram_compat.png` directly from verified `RESULTS_DIR` JSON files. |
 
 ---

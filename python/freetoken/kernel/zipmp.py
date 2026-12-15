@@ -12,6 +12,7 @@ Opt-in via environment variables (default OFF; zero overhead on baseline):
 """
 from __future__ import annotations
 
+import glob
 import os
 import tempfile
 from dataclasses import dataclass
@@ -26,7 +27,39 @@ from freetoken.utils.logger import init_logger
 logger = init_logger(__name__)
 
 _TRUE = {"1", "true", "yes", "on"}
+_VALID_MODES = frozenset({"zipscale", "dualspw", "dualspw_g256", "exact", "zipdet", "msd_w8a16", "bf16"})
 _EXT = None
+
+
+def _resolve_cuda_home() -> str | None:
+    env_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    if env_home and os.path.isdir(os.path.join(env_home, "bin")):
+        return env_home
+    t_cuda = getattr(torch.version, "cuda", None) or ""
+    major = t_cuda.split(".")[0] if t_cuda else ""
+    if major:
+        for cand in sorted(glob.glob(f"/usr/local/cuda-{major}.*"), reverse=True):
+            if os.path.isdir(os.path.join(cand, "bin")):
+                return cand
+    if os.path.isdir("/usr/local/cuda/bin"):
+        return "/usr/local/cuda"
+    return None
+
+
+def ensure_torch_cuda_home() -> str | None:
+    """Ensure both process env AND torch.utils.cpp_extension.CUDA_HOME match torch.version.cuda."""
+    import sys as _sys
+
+    cuda_home = _resolve_cuda_home()
+    if cuda_home:
+        os.environ.setdefault("CUDA_HOME", cuda_home)
+        cuda_bin = os.path.join(cuda_home, "bin")
+        if cuda_bin not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = cuda_bin + ":" + os.environ.get("PATH", "")
+        cpp_ext = _sys.modules.get("torch.utils.cpp_extension")
+        if cpp_ext is not None:
+            cpp_ext.CUDA_HOME = cuda_home
+    return cuda_home
 
 
 def zipmp_enabled() -> bool:
@@ -56,6 +89,7 @@ def load_zipmp_ext():
     global _EXT
     if _EXT is not None:
         return _EXT
+    cuda_home = ensure_torch_cuda_home()
     from torch.utils.cpp_extension import load
 
     csrc = Path(__file__).resolve().parent / "csrc" / "zipmp" / "zipmp_sm89.cu"
@@ -70,15 +104,16 @@ def load_zipmp_ext():
     except OSError:
         build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / "zipmp_sm89_v11"
         build_dir.mkdir(parents=True, exist_ok=True)
-    if os.path.isdir("/usr/local/cuda-13.2/bin"):
-        os.environ["CUDA_HOME"] = "/usr/local/cuda-13.2"
-        if "/usr/local/cuda-13.2/bin" not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = "/usr/local/cuda-13.2/bin:" + os.environ.get("PATH", "")
+    inc_paths = []
+    if cuda_home:
+        cuda_inc = os.path.join(cuda_home, "include")
+        if os.path.isdir(cuda_inc):
+            inc_paths.append(cuda_inc)
     _EXT = load(
         name="zipmp_sm89_v11_ext",
         sources=[str(csrc)],
         build_directory=str(build_dir),
-        extra_include_paths=["/usr/local/cuda-13.2/include"] if os.path.isdir("/usr/local/cuda-13.2/include") else [],
+        extra_include_paths=inc_paths,
         extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_89", "-lineinfo"],
         extra_ldflags=["-lcuda"],
         verbose=False,
@@ -203,13 +238,18 @@ def zipmp_linear_packed(
 
     # Step 3: Wave-aware dispatch to Four-Pipe SM89 ZipMP kernel (INT8 + SpINT4 + BF16 Outlier + Coalesced Store!)
     b_c = bias.contiguous() if bias is not None else None
-    if mode == "exact" and pw.W_lo4_dn is not None and pw.W_top4_dn is not None:
+    if mode == "exact":
+        if pw.W_lo4_dn is None or pw.W_top4_dn is None:
+            raise ValueError(
+                "zipmp_linear_packed(mode='exact') requires dense packed weights "
+                "(include_dense=True); refusing silent fallback to 2:4 sparse dualspw."
+            )
         y2 = ext.gemm_packed(
             X_hi8, X_top4, X_lo4, sX,
             pw.W_hi8, pw.W_lo4_dn, pw.W_top4_dn, pw.W_lo4_meta, pw.W_top4_meta, pw.sW,
             w_out, x_out, b_c, 1, gs,
         )
-    else:
+    elif mode in ("dualspw", "dualspw_g256"):
         n_ctas_256 = ((N + 255) // 256) * ((M + 127) // 128)
         k_mode = 2 if (gs == 0 and mode == "dualspw" and n_ctas_256 >= 256) else 0
         y2 = ext.gemm_packed(
@@ -217,6 +257,8 @@ def zipmp_linear_packed(
             pw.W_hi8, pw.W_lo4_sp, pw.W_top4_sp, pw.W_lo4_meta, pw.W_top4_meta, pw.sW,
             w_out, x_out, b_c, k_mode, gs,
         )
+    else:
+        raise ValueError(f"Unsupported mode={mode!r} in zipmp_linear_packed (expected exact, dualspw, dualspw_g256)")
     return y2.reshape(*orig_shape[:-1], N)
 
 
@@ -275,10 +317,16 @@ def zipmp_linear_from_zf(
         load_zip_mega_ext().zf_decode_to_bf16(zf, w_tmp, blk)
         wq, sw = msd_quantize_1pass(w_tmp)
         return msd_w8a16_linear(x, wq, sw, bias)
-    if mode in ("dualspw", "dualspw_g256", "exact", "zipscale"):
+    if mode == "exact":
+        from freetoken.models.qwen4_exp.zip_mega_q38 import load_zip_mega_ext
+        w_tmp = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
+        load_zip_mega_ext().zf_decode_to_bf16(zf, w_tmp, blk)
+        gs = 256 if (K % 256 == 0) else 0
+        pw = pack_bf16_weight(w_tmp, group_size=gs, include_dense=True, keep_raw_ref=True)
+        return zipmp_linear_packed(x, pw, bias, mode="exact", peel_frac=peel_frac)
+    if mode in ("dualspw", "dualspw_g256", "zipscale"):
         pw = transcode_zf_to_zipmp(zf, N, K, blk)
-        eff_mode = "exact" if mode == "exact" else "dualspw"
-        return zipmp_linear_packed(x, pw, bias, mode=eff_mode, peel_frac=peel_frac)
+        return zipmp_linear_packed(x, pw, bias, mode="dualspw", peel_frac=peel_frac)
     raise ValueError(
         f"Unsupported FREETOKEN_ZIPMP_MODE={mode!r} in zipmp_linear_from_zf "
         "(expected one of: zipscale, dualspw, dualspw_g256, exact, zipdet, msd_w8a16, bf16)"
@@ -339,6 +387,11 @@ def zipmp_apply_layer(layer: Any, x: torch.Tensor) -> torch.Tensor | None:
         return None
 
     mode = zipmp_mode()
+    if mode not in _VALID_MODES:
+        raise ValueError(
+            f"Unsupported FREETOKEN_ZIPMP_MODE={mode!r} in zipmp_apply_layer "
+            f"(expected one of: {', '.join(sorted(_VALID_MODES))})"
+        )
     if mode == "bf16":
         return None
     if mode == "zipdet":

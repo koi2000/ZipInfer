@@ -172,8 +172,9 @@ def load_zip_mega_ext():
     except OSError:
         build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / "zip_q38_megakernel_v2"
         build_dir.mkdir(parents=True, exist_ok=True)
-    if os.path.isdir("/usr/local/cuda-13.2/bin") and "/usr/local/cuda-13.2/bin" not in os.environ.get("PATH", ""):
-        os.environ["PATH"] = "/usr/local/cuda-13.2/bin:" + os.environ.get("PATH", "")
+    from freetoken.kernel.zipmp import ensure_torch_cuda_home
+
+    ensure_torch_cuda_home()
     _EXT = load(
         name="zip_q38_megakernel_v2_ext",
         sources=[str(csrc)],

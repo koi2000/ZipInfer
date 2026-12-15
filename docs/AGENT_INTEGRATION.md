@@ -1,7 +1,7 @@
 # ZipInfer Agent & Multimodal Integration Guide
 
 **ZipInfer** exposes full **OpenAI-compatible** (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`) and **Anthropic Messages-compatible** (`/v1/messages`) HTTP APIs with:
-- **Multi-turn Radix Prefix Caching (`--cache-type radix`)** over lossless `ZipKV4`/`ZipIdx` and hybrid GDN snapshots (`97.2%–98.8%` cached-token hit rate on multi-turn agent loops, eliminating redundant prompt prefill).
+- **Multi-turn Radix Prefix Caching (`--cache-type radix`)** over lossless `ZipKV4`/`ZipIdx` and hybrid GDN snapshots (`97.2%–98.8%` cached-token hit rate verified on multi-turn agent loops; on short 2K prompts on offloaded MoEs, measured `prompt_ms` drops `0.3%–8.7%` because per-layer active-expert sweeps impose a fixed floor, while cached-token reuse avoids recomputing KV prefixes).
 - **Automatic Tool-Calling & Reasoning Parsers** (`qwen3_coder`, `qwen3`, `deepseekv32`, `deepseekv41`, `minimax_m3`, `gemma4`, `glm47`) out of the box for `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.8-27B`, and `Qwen3.6-35B-A3B`.
 - **Native Multimodal Vision Input** (`image_url` / base64 PNG/JPEG) with host-streamed ViT encoders (`--mm-encoder-weights host`, ~0 GiB persistent VRAM on 12–24 GiB GPUs).
 
@@ -16,7 +16,7 @@ python scripts/zipinfer_launch.py \
   --host 0.0.0.0 --port 1919 \
   --ctx 65536 --concurrency 4
 
-# Frontier 336 GiB Qwen3.8-Flash-Next (Zero-Disk In-Memory Stream + Multimodal + Agent Radix)
+# Frontier 335.3 GiB Qwen3.8-Flash-Next (Zero-Disk In-Memory Stream + Multimodal + Agent Radix)
 python scripts/zipinfer_launch.py \
   --model "$MODEL_ROOT/Qwen3.8-Flash-Next" \
   --host 0.0.0.0 --port 1919 \
@@ -142,8 +142,11 @@ llm = ChatOpenAI(
 
 ## 4. Verifying Your Deployment End-to-End
 
-Run the automated live-server verification suite against any running ZipInfer endpoint (tests `/v1/models`, Multimodal Vision, OpenAI Tool Calling + Streaming SSE, Multi-Turn Radix Prefix Cache Hits, Anthropic `/v1/messages`, and Concurrent Multi-Length Batches):
+Run the hardened live-server verification suite against any running ZipInfer endpoint (tests `/v1/models` `"image"` modality, Multimodal Vision, OpenAI Tool Calling + Reasoning SSE, Multi-Turn Radix Prefix Cache Hits + `prompt_ms`, Anthropic `/v1/messages`, 4× Concurrent Mixed-Length + MM Batch, ~13K Needle, and `/v1/responses`, plus auditable process-tree RSS/`VmHWM`/VRAM telemetry):
 
 ```bash
-python tests/test_live_server_multimodal_agent.py --base-url http://127.0.0.1:1919
+python tests/test_live_server_multimodal_agent.py \
+  --base-url http://127.0.0.1:1919 \
+  --server-pid <SERVER_PID> --gpu 0 --startup-start-ts <LAUNCH_EPOCH> \
+  --out results/live_report.json
 ```

@@ -20,13 +20,33 @@ import argparse
 import base64
 import io
 import json
+import os
+import re
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+
+def _collect_git_meta() -> dict[str, Any]:
+    repo = Path(__file__).resolve().parents[1]
+    script = Path(__file__).resolve()
+    meta: dict[str, Any] = {
+        "script_relpath": str(script.relative_to(repo)) if script.is_relative_to(repo) else script.name,
+        "script_mtime_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(script.stat().st_mtime)),
+        "git_head": None,
+        "git_dirty": None,
+    }
+    try:
+        meta["git_head"] = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=repo, text=True).strip()
+        meta["git_dirty"] = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True).strip())
+    except Exception:
+        pass
+    return meta
 
 
 def _http_json(url: str, payload: dict[str, Any] | None = None, headers: dict[str, str] | None = None, timeout: float = 180.0) -> tuple[int, dict[str, Any]]:
@@ -119,15 +139,31 @@ def main() -> None:
     p.add_argument("--server-pid", type=int, default=None, help="Optional server process group leader PID for RSS/VmHWM telemetry")
     p.add_argument("--gpu", type=int, default=None, help="Optional GPU index for VRAM telemetry")
     p.add_argument("--startup-s", type=float, default=None, help="Optional measured server startup latency in seconds")
+    p.add_argument("--startup-start-ts", type=float, default=None, help="Optional Unix epoch timestamp when server launched (auto-computes startup_s upon /health ready)")
+    p.add_argument("--startup-ready-ts", type=float, default=None, help="Optional Unix epoch timestamp when /health first returned 200")
+    p.add_argument("--server-cmd", type=str, default=None, help="Optional redacted launch command string recorded into report metadata")
     p.add_argument("--out", default=None, help="Optional JSON report output path")
     args = p.parse_args()
 
+    startup_s = args.startup_s
+    startup_source = "manual_arg" if startup_s is not None else None
+    if startup_s is None and args.startup_start_ts is not None:
+        end_ts = args.startup_ready_ts if args.startup_ready_ts is not None else time.time()
+        startup_s = round(max(0.0, end_ts - args.startup_start_ts), 2)
+        startup_source = "auto_epoch_diff"
+
     base = args.base_url.rstrip("/")
     auth = {"Authorization": f"Bearer {args.api_key}"}
+    meta = _collect_git_meta()
+    if args.server_cmd:
+        meta["server_cmd"] = args.server_cmd
+    meta["startup_measured_by"] = startup_source
+    meta["trust_remote_code_env"] = os.environ.get("FREETOKEN_TRUST_REMOTE_CODE", "0")
     report: dict[str, Any] = {
+        "meta": meta,
         "base_url": base,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "startup_s": args.startup_s,
+        "startup_s": startup_s,
         "tests": {},
     }
 
@@ -242,6 +278,7 @@ def main() -> None:
     assert "get_weather" in tc_names, f"Expected get_weather tool call in stream, got names={tc_names} args={tc_args[:120]}"
     parsed_args = json.loads(tc_args)
     assert "tokyo" in str(parsed_args.get("city", "")).lower(), parsed_args
+    assert has_reasoning, "Expected reasoning_content SSE delta chunks in T3 reasoning+tool stream"
     report["tests"]["T3_openai_agent_tool_stream"] = {
         "status": "PASS",
         "elapsed_s": round(time.perf_counter() - t0, 2),
@@ -290,8 +327,14 @@ def main() -> None:
     prompt_t2 = int(u2.get("prompt_tokens") or 1)
     hit_pct = round(100.0 * cached_t2 / max(prompt_t2, 1), 2)
     assert cached_t2 >= 1024, f"Expected Radix prefix cache hit >= 1024 tokens, got {cached_t2}/{prompt_t2}"
+    reply2_text = (r2["choices"][0]["message"].get("content") or "").strip()
+    assert "42" in reply2_text and any(k in reply2_text.lower() for k in ("file path", "minimal", "api compatibility")), (
+        f"T4 turn-2 reply did not accurately summarize Rule 42: {reply2_text[:180]}"
+    )
     t1_prompt_ms = round(float(tm1["prompt_ms"]), 1) if tm1.get("prompt_ms") is not None else None
     t2_prompt_ms = round(float(tm2["prompt_ms"]), 1) if tm2.get("prompt_ms") is not None else None
+    if t1_prompt_ms is not None and t2_prompt_ms is not None:
+        assert t2_prompt_ms <= t1_prompt_ms * 1.05, f"T4 turn-2 prompt_ms regressed unexpectedly: {t1_prompt_ms} -> {t2_prompt_ms}"
     ttft_reduction_pct = (
         round(100.0 * (1.0 - t2_prompt_ms / max(t1_prompt_ms, 1e-3)), 1)
         if (t1_prompt_ms is not None and t2_prompt_ms is not None and t1_prompt_ms > 0)
@@ -308,7 +351,7 @@ def main() -> None:
         "turn2_prompt_tokens": prompt_t2,
         "turn2_cached_tokens": cached_t2,
         "radix_hit_pct": hit_pct,
-        "reply2_preview": (r2["choices"][0]["message"].get("content") or "").strip()[:120],
+        "reply2_preview": reply2_text[:120],
     }
     print(
         f"[PASS] T4 Multi-Turn Agent Radix Cache: cached={cached_t2}/{prompt_t2} ({hit_pct}%) | "
@@ -341,8 +384,10 @@ def main() -> None:
     )
     assert st_a == 200, r_a
     blocks = r_a.get("content") or []
+    block_types = [b.get("type") for b in blocks]
     tool_blocks = [b for b in blocks if b.get("type") == "tool_use"]
     assert r_a.get("stop_reason") == "tool_use", f"Expected stop_reason='tool_use', got {r_a.get('stop_reason')}"
+    assert "thinking" in block_types or "text" in block_types, f"Expected thinking/text block alongside tool_use, got {block_types}"
     assert tool_blocks and tool_blocks[0].get("name") == "read_file", f"Anthropic tool_use missing: {blocks}"
     assert "readme.md" in str(tool_blocks[0].get("input", {})).lower(), tool_blocks[0]
     report["tests"]["T5_anthropic_claude_code_api"] = {
@@ -350,7 +395,7 @@ def main() -> None:
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "stop_reason": r_a.get("stop_reason"),
         "tool_use": tool_blocks[0],
-        "block_types": [b.get("type") for b in blocks],
+        "block_types": block_types,
     }
     print(f"[PASS] T5 Anthropic /v1/messages ({report['tests']['T5_anthropic_claude_code_api']['elapsed_s']}s): stop={r_a.get('stop_reason')} tool={tool_blocks[0]}", flush=True)
 
@@ -380,13 +425,15 @@ def main() -> None:
         assert s_code == 200, (idx, body)
         reply = (body["choices"][0]["message"].get("content") or "").strip()
         if idx == 0:
-            assert "391" in reply, f"T6 idx0 wrong math answer: {reply}"
+            assert re.search(r"\b391\b", reply), f"T6 idx0 wrong math answer: {reply}"
         elif idx == 1:
-            assert "314" in reply, f"T6 idx1 wrong sensor 100 answer: {reply}"
+            assert re.search(r"\b314(?:\.0+)?\b", reply) and "311" not in reply, f"T6 idx1 wrong sensor 100 answer: {reply}"
         elif idx == 2 and b64_conc is not None:
             assert ("red" in reply.lower() or "红" in reply), f"T6 idx2 wrong center color: {reply}"
         else:
-            assert len(reply) >= 12, f"T6 idx3 empty/short summary: {reply}"
+            assert len(reply) >= 12 and ("449" in reply or "alpha" in reply.lower() or "log" in reply.lower()), (
+                f"T6 idx3 empty/off-topic summary: {reply}"
+            )
         return {"idx": idx, "prompt_tokens": (body.get("usage") or {}).get("prompt_tokens"), "reply": reply[:80]}
 
     with ThreadPoolExecutor(max_workers=4) as ex:
@@ -468,12 +515,14 @@ def main() -> None:
     if report["resources"]:
         print(f"[TELEMETRY] {report['resources']}", flush=True)
 
+    report["overall_status"] = "PARTIAL_SKIPPED" if args.skip_vision else "PASS_8_OF_8"
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
         print(f"[DONE] Saved auditable live verification report to {args.out}")
     if args.skip_vision:
-        print("\n[PASS (VISION SKIPPED)] ZipInfer text/agent/radix/multi-context suite passed 7/7!")
+        print("\n[PARTIAL_SKIPPED 7/8] Vision check was skipped via --skip-vision (exiting with code 2).")
+        sys.exit(2)
     else:
         print("\n[ALL PASS 8/8] ZipInfer hardened live multimodal + agent + radix + multi-context server suite passed 100%!")
 

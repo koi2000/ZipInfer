@@ -73,6 +73,62 @@ def _detect_gpu_if_requested(
     return vram, sm, (cc[0], cc[1])
 
 
+def build_launch_env(
+    base_env: dict[str, str],
+    plan_env: dict[str, str],
+    *,
+    gpu: int | None = None,
+    enable_l2: bool = False,
+    no_l2_persist: bool = False,
+    deterministic: bool = False,
+) -> dict[str, str]:
+    """Build the final child-process environment with strict precedence:
+    explicit CLI flags > planner defaults > inherited caller environment."""
+    import glob
+    import shutil
+
+    full_env = dict(base_env)
+    if gpu is not None:
+        full_env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    if _REPO_PY.is_dir():
+        prev_pp = full_env.get("PYTHONPATH", "")
+        full_env["PYTHONPATH"] = f"{_REPO_PY}:{prev_pp}" if prev_pp else str(_REPO_PY)
+    cuda_home = full_env.get("CUDA_HOME") or full_env.get("CUDA_PATH")
+    if not cuda_home:
+        torch_major = None
+        try:
+            import torch as _torch
+            if getattr(_torch.version, "cuda", None):
+                torch_major = str(_torch.version.cuda).split(".")[0]
+        except Exception:
+            pass
+        if torch_major:
+            cands = sorted(glob.glob(f"/usr/local/cuda-{torch_major}.*"), reverse=True)
+            for cand in cands:
+                if os.path.isfile(os.path.join(cand, "bin", "nvcc")):
+                    cuda_home = cand
+                    break
+        if not cuda_home and shutil.which("nvcc") is None and os.path.isfile("/usr/local/cuda/bin/nvcc"):
+            cuda_home = "/usr/local/cuda"
+    if cuda_home and os.path.isdir(os.path.join(cuda_home, "bin")):
+        full_env["CUDA_HOME"] = cuda_home
+        full_env["PATH"] = os.path.join(cuda_home, "bin") + ":" + full_env.get("PATH", "")
+
+    user_tunable_keys = {"FREETOKEN_Q36_ZIP_KV", "FREETOKEN_Q38_ZIP_KV", "FREETOKEN_ZIPMP_MIN_M", "FREETOKEN_ZIPMP_PEEL"}
+    for k, v in plan_env.items():
+        if k in user_tunable_keys and k in full_env and full_env[k].strip() != "":
+            continue
+        full_env[k] = v
+    if no_l2_persist or not enable_l2:
+        full_env["FREETOKEN_ZIP_L2_PERSIST"] = "0"
+    if deterministic:
+        full_env["FREETOKEN_ZIPMP"] = "1"
+        full_env["FREETOKEN_ZIPMP_MODE"] = "zipdet"
+        full_env["FREETOKEN_ZIPMP_MOE"] = "0"
+        full_env.pop("FREETOKEN_ZIPMP_MOE_SUPERBATCH", None)
+    return full_env
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="ZipInfer Hardware-Aware Single-GPU Agent & Multimodal Server Launcher")
     p.add_argument("--model", required=True, type=Path, help="Path to HuggingFace BF16/FP8 checkpoint directory")
@@ -174,51 +230,14 @@ def main() -> None:
         print(f"  {env_prefix} \\\n  " + " ".join(shlex.quote(c) for c in redacted_cmd))
         return
 
-    import glob
-    import shutil
-
-    full_env = os.environ.copy()
-    if args.gpu is not None:
-        full_env["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
-    if _REPO_PY.is_dir():
-        prev_pp = full_env.get("PYTHONPATH", "")
-        full_env["PYTHONPATH"] = f"{_REPO_PY}:{prev_pp}" if prev_pp else str(_REPO_PY)
-    cuda_home = full_env.get("CUDA_HOME") or full_env.get("CUDA_PATH")
-    if not cuda_home:
-        # Match installed /usr/local/cuda-<major>.* toolkit to torch.version.cuda when system nvcc differs
-        torch_major = None
-        try:
-            import torch as _torch
-            if getattr(_torch.version, "cuda", None):
-                torch_major = str(_torch.version.cuda).split(".")[0]
-        except Exception:
-            pass
-        if torch_major:
-            cands = sorted(glob.glob(f"/usr/local/cuda-{torch_major}.*"), reverse=True)
-            for cand in cands:
-                if os.path.isfile(os.path.join(cand, "bin", "nvcc")):
-                    cuda_home = cand
-                    break
-        if not cuda_home and shutil.which("nvcc") is None and os.path.isfile("/usr/local/cuda/bin/nvcc"):
-            cuda_home = "/usr/local/cuda"
-    if cuda_home and os.path.isdir(os.path.join(cuda_home, "bin")):
-        full_env["CUDA_HOME"] = cuda_home
-        full_env["PATH"] = os.path.join(cuda_home, "bin") + ":" + full_env.get("PATH", "")
-
-    # Precedence: explicit CLI flags > planner defaults > caller env
-    # (allow power-user KV/threshold overrides when not dictated by explicit CLI flags).
-    user_tunable_keys = {"FREETOKEN_Q36_ZIP_KV", "FREETOKEN_Q38_ZIP_KV", "FREETOKEN_ZIPMP_MIN_M", "FREETOKEN_ZIPMP_PEEL"}
-    for k, v in plan.env.items():
-        if k in user_tunable_keys and k in full_env and full_env[k].strip() != "":
-            continue
-        full_env[k] = v
-    if args.no_l2_persist or not enable_l2:
-        full_env["FREETOKEN_ZIP_L2_PERSIST"] = "0"
-    if args.deterministic:
-        full_env["FREETOKEN_ZIPMP"] = "1"
-        full_env["FREETOKEN_ZIPMP_MODE"] = "zipdet"
-        full_env["FREETOKEN_ZIPMP_MOE"] = "0"
-        full_env.pop("FREETOKEN_ZIPMP_MOE_SUPERBATCH", None)
+    full_env = build_launch_env(
+        os.environ,
+        plan.env,
+        gpu=args.gpu,
+        enable_l2=enable_l2,
+        no_l2_persist=args.no_l2_persist,
+        deterministic=args.deterministic,
+    )
     os.execvpe(cmd[0], cmd, full_env)
 
 
