@@ -1,7 +1,7 @@
 # ZipInfer Agent & Multimodal Integration Guide
 
 **ZipInfer** exposes full **OpenAI-compatible** (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`) and **Anthropic Messages-compatible** (`/v1/messages`) HTTP APIs with:
-- **Multi-turn Radix Prefix Caching (`--cache-type radix`)** over lossless `ZipKV4`/`ZipIdx` and hybrid GDN snapshots (`97.2%–98.8%` cached-token hit rate verified on multi-turn agent loops; on short 2K prompts on offloaded MoEs, measured `prompt_ms` drops `0.3%–8.7%` because per-layer active-expert sweeps impose a fixed floor, while cached-token reuse avoids recomputing KV prefixes).
+- **Multi-turn Radix Prefix Caching (`--cache-type radix`)** over lossless `ZipKV4`/`ZipIdx` and hybrid GDN snapshots (`97.2%–98.8%` cached-token hit rate verified on multi-turn agent loops; on short ~2K prompts on offloaded MoEs, measured `prompt_ms` drops `0.0%–0.4%` due to the fixed per-layer active-expert sweep floor, and `-8.0%` on dense `Qwen3.8-27B`).
 - **Automatic Tool-Calling & Reasoning Parsers** (`qwen3_coder`, `qwen3`, `deepseekv32`, `deepseekv41`, `minimax_m3`, `gemma4`, `glm47`) out of the box for `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.8-27B`, and `Qwen3.6-35B-A3B`.
 - **Native Multimodal Vision Input** (`image_url` / base64 PNG/JPEG) with host-streamed ViT encoders (`--mm-encoder-weights host`, ~0 GiB persistent VRAM on 12–24 GiB GPUs).
 
