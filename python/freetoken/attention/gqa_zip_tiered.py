@@ -178,6 +178,16 @@ class ZipMHAKVCache(BaseKVCachePool):
         self.tail_v = torch.zeros((L, R, 4, 2, 256), dtype=torch.bfloat16, device=dev)
         self.tail_len = torch.zeros((L, R), dtype=torch.int32, device=dev)
         self._num_blks = num_blks
+        kv_gib = (
+            (self.k_zip_pool.nbytes + self.v_zip_pool.nbytes) / (1024.0 ** 3)
+            if self.tier != "host_zip"
+            else 0.0
+        )
+        ov_gib = self._shared_ov_buf.nbytes / (1024.0 ** 3)
+        logger.info_rank0(
+            f"ZipMHAKVCache [{self.tier}]: num_blks={num_blks} ({total_tokens} tok) | "
+            f"GPU KV={kv_gib:.3f} GiB | OV slab={ov_gib:.3f} GiB ({global_max_ov} slots)"
+        )
 
     def _free_pools(self) -> None:
         for attr in (
@@ -251,16 +261,32 @@ class ZipMHAKVCache(BaseKVCachePool):
         if getattr(self, "tail_v", None) is not None:
             self.tail_v.zero_()
 
+    def clear_req_slot(self, rslot: int) -> None:
+        if 0 <= rslot < self._max_req_slots and getattr(self, "tail_len", None) is not None:
+            self.tail_len[:, rslot].zero_()
+
     def check_overflow_bounds(self) -> int:
-        """Host-side guard verifying pooled VRAM overflow slab did not saturate."""
+        """Host-side guard verifying pooled VRAM overflow slab did not saturate (auto-expands at 80%)."""
         if getattr(self, "_shared_ov_cnt", None) is None:
             return 0
         used = int(self._shared_ov_cnt.item())
-        if used > int(self._global_max_ov):
+        cap = int(self._global_max_ov)
+        if used >= cap:
             raise KVOverflowError(
-                f"ZipGQAKVCache pooled VRAM overflow slab saturated ({used} > {self._global_max_ov}); "
+                f"ZipGQAKVCache pooled VRAM overflow slab saturated ({used} >= {cap}); "
                 "increase overflow slab ratio or spill KV to host tier."
             )
+        if not torch.cuda.is_current_stream_capturing() and used >= int(cap * 0.80):
+            try:
+                self.expand_overflow_pools(need_slots=used + 2048)
+            except Exception as exc:
+                logger.warning_rank0(
+                    f"ZipGQAKVCache proactive overflow expansion failed at {used}/{cap}: {exc}"
+                )
+                if used >= int(cap * 0.95):
+                    raise KVOverflowError(
+                        f"ZipGQAKVCache near saturation ({used}/{cap}) and expansion failed: {exc}"
+                    ) from exc
         return used
 
     def snapshot_step_state(self, req_slots: Sequence[int]) -> dict:
@@ -534,6 +560,57 @@ class ZipGQAAttnBackend(BaseAttnBackend):
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
 
+    def _encode_scattered_or_unaligned(
+        self,
+        dense: int,
+        rslot: int,
+        loc_ri: torch.Tensor,
+        k_ri: torch.Tensor,
+        v_ri: torch.Tensor,
+        *,
+        is_final_for_req: bool,
+    ) -> None:
+        """Encode arbitrary (possibly scattered or unaligned) locations by coalescing maximal
+        4-token-aligned contiguous spans into `_encode_contiguous_span` and appending only short
+        misaligned/scattered runs via `zipkv4_append_decode_batched`."""
+        ql = int(loc_ri.numel())
+        if ql == 0:
+            return
+        locs_cpu = loc_ri.to("cpu").tolist()
+        ext = load_zip_kv_ext()
+        kv = self.kvcache
+        rslot_t = torch.tensor([rslot], dtype=torch.int32, device=self.device)
+        i = 0
+        while i < ql:
+            # Find maximal contiguous run starting at i
+            run_end = i + 1
+            while run_end < ql and locs_cpu[run_end] == locs_cpu[run_end - 1] + 1:
+                run_end += 1
+            run_len = run_end - i
+            sloc = int(locs_cpu[i])
+            if sloc % 4 == 0 and run_len >= 4:
+                aligned_len = (run_len // 4) * 4
+                is_fin_span = is_final_for_req and (i + aligned_len == ql)
+                self._encode_contiguous_span(
+                    dense, rslot, sloc, k_ri[i : i + aligned_len], v_ri[i : i + aligned_len], is_final_for_req=is_fin_span
+                )
+                i += aligned_len
+                continue
+            # Append individual misaligned/scattered tokens until next 4-aligned contiguous run
+            step_end = i + 1
+            while step_end < run_end and (int(locs_cpu[step_end]) % 4 != 0 or (run_end - step_end) < 4):
+                step_end += 1
+            for j in range(i, step_end):
+                ext.zipkv4_append_decode_batched(
+                    k_ri[j : j + 1], v_ri[j : j + 1],
+                    loc_ri[j : j + 1], rslot_t,
+                    kv.tail_k[dense], kv.tail_v[dense], kv.tail_len[dense],
+                    kv.k_zip_pool[dense], kv.v_zip_pool[dense],
+                    kv.k_ov_buf[dense], kv.v_ov_buf[dense],
+                    kv.k_ov_cnt[dense], kv.v_ov_cnt[dense],
+                )
+            i = step_end
+
     def _encode_contiguous_span(
         self, dense: int, rslot: int, start_loc: int, k_3d: torch.Tensor, v_3d: torch.Tensor, is_final_for_req: bool
     ) -> None:
@@ -736,9 +813,14 @@ class ZipGQAAttnBackend(BaseAttnBackend):
             for ri in range(B_pf):
                 ql = md.seqlens_q_list[ri]
                 rslot = md.table_idxs_list[ri]
-                sloc = int(batch.out_loc[q_off].item())
+                loc_ri = batch.out_loc[q_off : q_off + ql]
+                sloc = int(loc_ri[0].item())
+                is_contig = (ql <= 1) or bool(((loc_ri[1:] - loc_ri[:-1]) == 1).all().item())
                 is_fin = (md.seqlens_k_list[ri] >= int(batch.padded_reqs[ri].prompt_len))
-                self._encode_contiguous_span(dense, rslot, sloc, k_3d[q_off : q_off + ql], v_3d[q_off : q_off + ql], is_final_for_req=is_fin)
+                if is_contig and sloc % 4 == 0:
+                    self._encode_contiguous_span(dense, rslot, sloc, k_3d[q_off : q_off + ql], v_3d[q_off : q_off + ql], is_final_for_req=is_fin)
+                else:
+                    self._encode_scattered_or_unaligned(dense, rslot, loc_ri, k_3d[q_off : q_off + ql], v_3d[q_off : q_off + ql], is_final_for_req=is_fin)
                 q_off += ql
             if not torch.cuda.is_current_stream_capturing() and dense == kv._num_storage_layers - 1:
                 kv.check_overflow_bounds()
@@ -785,21 +867,14 @@ class ZipGQAAttnBackend(BaseAttnBackend):
                 )
             self._lin_k[k_off + cl : k_off + kl, 0].copy_(k_3d[q_off : q_off + ql])
             self._lin_v[k_off + cl : k_off + kl, 0].copy_(v_3d[q_off : q_off + ql])
-            sloc = int(batch.out_loc[q_off].item())
-            if sloc % 4 == 0:
-                is_fin = (kl >= int(batch.padded_reqs[ri].prompt_len))
+            loc_ri = batch.out_loc[q_off : q_off + ql]
+            sloc = int(loc_ri[0].item())
+            is_contig = (ql <= 1) or bool(((loc_ri[1:] - loc_ri[:-1]) == 1).all().item())
+            is_fin = (kl >= int(batch.padded_reqs[ri].prompt_len))
+            if is_contig and sloc % 4 == 0:
                 self._encode_contiguous_span(dense, rslot, sloc, k_3d[q_off : q_off + ql], v_3d[q_off : q_off + ql], is_final_for_req=is_fin)
             else:
-                rslot_t = torch.tensor([rslot], dtype=torch.int32, device=self.device)
-                for j in range(ql):
-                    ext.zipkv4_append_decode_batched(
-                        k_3d[q_off + j : q_off + j + 1], v_3d[q_off + j : q_off + j + 1],
-                        batch.out_loc[q_off + j : q_off + j + 1], rslot_t,
-                        kv.tail_k[dense], kv.tail_v[dense], kv.tail_len[dense],
-                        kv.k_zip_pool[dense], kv.v_zip_pool[dense],
-                        kv.k_ov_buf[dense], kv.v_ov_buf[dense],
-                        kv.k_ov_cnt[dense], kv.v_ov_cnt[dense],
-                    )
+                self._encode_scattered_or_unaligned(dense, rslot, loc_ri, k_3d[q_off : q_off + ql], v_3d[q_off : q_off + ql], is_final_for_req=is_fin)
             q_off += ql
             k_off += kl
 

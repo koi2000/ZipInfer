@@ -9,8 +9,9 @@ Verifies zero feature-interaction conflicts, bounded Host RAM (`VmHWM`), Low-VRA
   - qwen4_35b_hybrid_24g   : 106 GiB MoE + OS-ZipFloat 2-Blob + ZipScale-FP16 + ZipKV + PageMax +
                              Layer-First + ZipAct + DecodeOverlap + SuperBatch + Hybrid AVX2 (40T)
                              across 4K B=1/4/8, 64K B=1, 256K B=1
-  - qwen38_flash_next_e2_3 : 336 GiB MoE (48L 512E) + 0T In-Memory Compressed-Only Offload (0 B disk
-                             cache!) + Disk PLE + Full Unified Stack on 24 GiB RTX 4090 (<192 GiB RAM)
+  - qwen38_flash_next_e2_3 : 336 GiB total checkpoint (225 GiB MoE + 95.4 GiB Disk PLE) + Zero-Disk
+                             In-Memory OS-ZipFloat Stream (0 B disk cache!) + 40T AVX2 Hybrid + Full
+                             Unified Stack on 24 GiB RTX 4090 (<192 GiB Host RAM telemetry)
 
 Example:
   CUDA_VISIBLE_DEVICES=1 MODEL_ROOT=/path/to/models RESULTS_DIR=./results \\
@@ -93,7 +94,7 @@ CASES: dict[str, dict[str, Any]] = {
         "is_moe": True,
         "vram_tier_gib": 24,
         "host_ram_tier_gib": 192,
-        "cpu_cores": 16,  # forces 0T compressed-only offload + Disk PLE
+        "cpu_cores": 16,  # telemetry host-RAM budget (worker uses 40T AVX2 Hybrid with in-memory OS-ZipFloat banks)
         "draft": "off",
         "decode_tokens": 32,
         "workloads": [(4096, 1), (4096, 4), (32768, 1), (65536, 1)],

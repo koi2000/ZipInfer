@@ -807,7 +807,7 @@ def attach_q38_zip_mega(model, config, device: torch.device) -> dict[str, Any]:
     net_saved = raw_total - comp_total - scratch_bytes
     tag = f"Q38 coop_grid={ext.zip_q38_gdn_coop_grid()}" if is_q38_mega else f"Qwen4-H{H}"
     logger.info_rank0(
-        f"ZipMega ({tag}) attached: dense BF16 {raw_total / 2**30:.2f} -> {comp_total / 2**30:.2f} GiB "
+        f"OS-ZipFloat ({tag}) attached: dense BF16 {raw_total / 2**30:.2f} -> {comp_total / 2**30:.2f} GiB "
         f"({raw_total / max(comp_total, 1):.3f}x lossless) + {scratch_bytes / 2**20:.0f} MiB scratch "
         f"=> NET +{net_saved / 2**30:.2f} GiB VRAM freed!"
     )

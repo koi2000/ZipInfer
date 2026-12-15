@@ -505,8 +505,32 @@ class ZipQSAKVCache(BaseKVCachePool):
             if getattr(self, "v_zip_pool", None) is not None and self.v_zip_pool.is_cuda:
                 self.v_zip_pool.zero_()
 
+    def clear_req_slot(self, rslot: int) -> None:
+        """Clear per-request open tail, open index page, and pending ring for a finished/freed table slot."""
+        if 0 <= rslot < self._num_req_slots:
+            self.tail_len[:, rslot].zero_()
+            self.open_page_raw[:, rslot].zero_()
+            self._pending_ring[rslot].zero_()
+
+    def ensure_overflow_headroom(self, *, need_kv_extra: int = 256, need_idx_extra: int = 64) -> None:
+        """Proactively grow pinned-host overflow slabs before an encode burst so long-running servers never saturate."""
+        if self.k_ov_cnt is None or torch.cuda.is_current_stream_capturing():
+            return
+        k_used = int(self.k_ov_cnt.max().item())
+        v_used = int(self.v_ov_cnt.max().item())
+        i_used = int(self.idx_ov_cnt.max().item())
+        kv_cap = int(self.k_ov_buf.shape[1])
+        idx_cap = int(self.idx_ov_buf.shape[1])
+        need_kv = max(k_used, v_used) + int(need_kv_extra)
+        need_idx = i_used + int(need_idx_extra)
+        if need_kv >= int(kv_cap * 0.85) or need_idx >= int(idx_cap * 0.85):
+            self.expand_overflow_pools(
+                need_kv=max(0, need_kv) if need_kv >= int(kv_cap * 0.85) else 0,
+                need_idx=max(0, need_idx) if need_idx >= int(idx_cap * 0.85) else 0,
+            )
+
     def check_overflow_bounds(self) -> tuple[int, int, int]:
-        """Host-side guard verifying QSA K/V and ZipIdx overflow slabs did not saturate."""
+        """Host-side guard verifying QSA K/V and ZipIdx overflow slabs did not saturate (auto-expands at 80%)."""
         if self.k_ov_cnt is None:
             return 0, 0, 0
         k_used = int(self.k_ov_cnt.max().item())
@@ -514,9 +538,16 @@ class ZipQSAKVCache(BaseKVCachePool):
         i_used = int(self.idx_ov_cnt.max().item())
         kv_cap = int(self.k_ov_buf.shape[1])
         idx_cap = int(self.idx_ov_buf.shape[1])
-        if k_used > kv_cap or v_used > kv_cap or i_used > idx_cap:
+        if k_used >= kv_cap or v_used >= kv_cap or i_used >= idx_cap:
             raise KVOverflowError(
                 f"ZipQSAKVCache overflow slab saturated (k={k_used}/{kv_cap}, v={v_used}/{kv_cap}, idx={i_used}/{idx_cap})"
+            )
+        if not torch.cuda.is_current_stream_capturing() and (
+            max(k_used, v_used) >= int(kv_cap * 0.80) or i_used >= int(idx_cap * 0.80)
+        ):
+            self.expand_overflow_pools(
+                need_kv=(max(k_used, v_used) + 1024) if max(k_used, v_used) >= int(kv_cap * 0.80) else 0,
+                need_idx=(i_used + 512) if i_used >= int(idx_cap * 0.80) else 0,
             )
         return k_used, v_used, i_used
 
@@ -600,12 +631,28 @@ class ZipQSAKVCache(BaseKVCachePool):
         finally:
             if changed:
                 if getattr(self, "_mb_ov_slabs", None) is not None:
-                    sl = self._mb_ov_slabs[self._active_mb_ov]
-                    sl["k_ov_buf"] = self.k_ov_buf
-                    sl["v_ov_buf"] = self.v_ov_buf
-                    sl["idx_ov_buf"] = self.idx_ov_buf
-                    sl["max_kv"] = self._max_kv_ov
-                    sl["max_idx"] = self._max_idx_ov
+                    active_idx = self._active_mb_ov
+                    for mb_i, sl in enumerate(self._mb_ov_slabs):
+                        if mb_i == active_idx:
+                            sl["k_ov_buf"] = self.k_ov_buf
+                            sl["v_ov_buf"] = self.v_ov_buf
+                            sl["idx_ov_buf"] = self.idx_ov_buf
+                            sl["max_kv"] = self._max_kv_ov
+                            sl["max_idx"] = self._max_idx_ov
+                        else:
+                            # Keep sibling microbatch slabs synced to at least the new capacity
+                            if sl["max_kv"] < self._max_kv_ov:
+                                nk = torch.empty((L, self._max_kv_ov, 1024), dtype=torch.uint16, pin_memory=True)
+                                nv = torch.empty((L, self._max_kv_ov, 1024), dtype=torch.uint16, pin_memory=True)
+                                if sl["max_kv"] > 0:
+                                    nk[:, : sl["max_kv"]].copy_(sl["k_ov_buf"])
+                                    nv[:, : sl["max_kv"]].copy_(sl["v_ov_buf"])
+                                sl["k_ov_buf"], sl["v_ov_buf"], sl["max_kv"] = nk, nv, self._max_kv_ov
+                            if sl["max_idx"] < self._max_idx_ov:
+                                ni = torch.empty((L, self._max_idx_ov, 2048), dtype=torch.uint16, pin_memory=True)
+                                if sl["max_idx"] > 0:
+                                    ni[:, : sl["max_idx"]].copy_(sl["idx_ov_buf"])
+                                sl["idx_ov_buf"], sl["max_idx"] = ni, self._max_idx_ov
                 self._overflow_generation += 1
                 logger.warning_rank0(
                     f"ZipQSAKVCache expanded overflow slabs to kv={self._max_kv_ov}, idx={self._max_idx_ov} "
@@ -1449,15 +1496,25 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
         if getattr(batch, "phase", None) == "verify":
             return self._verify_step(q, k, v, index, layer_id, batch)
 
-        # ----- Prefill / Extend path (T >= 1, supports up to 1M context with ZERO raw-KV VRAM OOM!) -----
+        # ----- Prefill / Extend path (T >= 1, supports up to 1M context, RadixCache & concurrent multi-req!) -----
         if slot == 0 or md.cmp_rows is None:
             self._plan_index_writes(md, batch)
 
-        # Single-request contiguous chunked prefill fast path (exact for 4K..1M eval!)
         out_loc = batch.out_loc
+        reqs_pf = list(getattr(batch, "reqs", []) or [])
+        n_reqs_pf = len(reqs_pf) if reqs_pf else int(md.seq_lens.shape[0])
         start_loc = int(out_loc[0].item())
+        is_contig_aligned = (
+            n_reqs_pf == 1
+            and (start_loc % 64 == 0)
+            and (T <= 1 or bool(((out_loc[1:] - out_loc[:-1]) == 1).all().item()))
+        )
+        if not is_contig_aligned:
+            return self._prefill_general(q, k, v, index, layer_id, slot, md, batch)
+
+        # Single-request contiguous page-aligned fast path (exact for 4K..1M & Layer-First prefill!)
+        kv.ensure_overflow_headroom(need_kv_extra=max(256, (T // 2) + 64), need_idx_extra=max(64, (T // 64) + 16))
         chunk_start_pos = int(md.positions[0].item())
-        assert start_loc % 4 == 0, f"ZipQSA prefill expects 4-aligned start_loc, got {start_loc}"
 
         k_3d = k.view(T, 2, 256).contiguous()
         v_3d = v.view(T, 2, 256).contiguous()
@@ -1755,6 +1812,258 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
             del tmp_k, tmp_v
             s = e
             q_step = 512
+        return out
+
+    def _prefill_general(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        index,
+        layer_id: int,
+        slot: int,
+        md: QSASparseMetadata,
+        batch: Batch,
+    ) -> torch.Tensor:
+        """Production multi-request / scattered-page / unaligned-prefix QSA ZipKV prefill path.
+
+        Handles live Agent HTTP servers with RadixCache eviction (non-contiguous physical pages),
+        concurrent prefill batches (B_pf >= 1), partial prefix hits (any start_loc), and mRoPE VLMs.
+        """
+        from types import SimpleNamespace
+        from freetoken.kernel.triton.qsa import (
+            qsa_compress_groups,
+            qsa_index_norm_rope,
+            qsa_sparse_paged_attention,
+            qsa_store_rows,
+        )
+
+        kv = self.kvcache
+        ext = self._ext
+        T = int(q.shape[0])
+        out_loc = batch.out_loc
+        k_3d = k.view(T, 2, 256).contiguous()
+        v_3d = v.view(T, 2, 256).contiguous()
+        kv.ensure_overflow_headroom(need_kv_extra=max(256, (T // 2) + 64), need_idx_extra=max(64, (T // 64) + 16))
+
+        # 1. Batch-wide QSA index key compression & query index projection (natively supports B_pf >= 1)
+        ring = kv.pending_ring(slot)
+        pooled = torch.empty((T, self.index_head_dim), dtype=self.dtype, device=self.device)
+        first = torch.empty((T,), dtype=torch.int32, device=self.device)
+        qsa_compress_groups(
+            index.k, ring, md.ring_slots, md.token_to_req, md.cu_seqlens, md.positions,
+            self.ratio, pooled, first,
+        )
+        if md.k_rope_cache is None:
+            rk_pos, rk_cache = first, self._index_rope_cache()
+        else:
+            rk_pos, rk_cache = md.rope_rows, md.k_rope_cache
+
+        q_index = torch.empty((T, self.index_heads, self.index_head_dim), dtype=self.dtype, device=self.device)
+        if md.q_rope_cache is None:
+            rq_pos, rq_cache = md.positions, self._index_rope_cache()
+        else:
+            rq_pos, rq_cache = md.rope_rows, md.q_rope_cache
+        qsa_index_norm_rope(
+            index.q.view(-1, self.index_head_dim), rq_pos, rq_cache,
+            index.q_norm_weight, index.eps, q_index.view(-1, self.index_head_dim), heads=self.index_heads,
+        )
+
+        reqs = list(getattr(batch, "reqs", []) or [])
+        B_pf = len(reqs) if reqs else int(md.seq_lens.shape[0])
+        cu_cpu = md.cu_seqlens.tolist()
+        out = torch.empty_like(q)
+        bt_width = max(16512, int(md.block_table.shape[1]))
+        local_bt = getattr(self, "_prefill_local_bt", None)
+        if local_bt is None or local_bt.shape[1] != bt_width:
+            local_bt = torch.arange(bt_width, dtype=torch.int32, device=self.device).unsqueeze(0)
+            self._prefill_local_bt = local_bt
+        compact_bt = getattr(self, "_prefill_compact_bt", None)
+        if compact_bt is None or compact_bt.shape[1] != bt_width:
+            compact_bt = torch.zeros((1, bt_width), dtype=torch.int32, device=self.device)
+            self._prefill_compact_bt = compact_bt
+
+        for ri in range(B_pf):
+            s0, s1 = int(cu_cpu[ri]), int(cu_cpu[ri + 1])
+            ql = s1 - s0
+            if ql <= 0:
+                continue
+            rslot = int(reqs[ri].table_idx) if ri < len(reqs) else ri
+            loc_r = out_loc[s0:s1]
+            pos_r = md.positions[s0:s1]
+            k_r = k_3d[s0:s1]
+            v_r = v_3d[s0:s1]
+            loc_list = loc_r.tolist()
+
+            # 2a. Store K/V safely across arbitrary scattered pages & alignments
+            i = 0
+            while i < ql:
+                # Batch contiguous 4-aligned runs whenever tail is empty
+                if loc_list[i] % 4 == 0 and int(kv.tail_len[slot, rslot].item()) == 0:
+                    j = i + 1
+                    while j < ql and loc_list[j] == loc_list[j - 1] + 1:
+                        j += 1
+                    n_full = (j - i) // 4
+                    if n_full > 0:
+                        span = n_full * 4
+                        sblk = loc_list[i] // 4
+                        kb = k_r[i : i + span].view(n_full, 4, 2, 256).transpose(1, 2).contiguous().view(n_full * 2, 1024)
+                        vb = v_r[i : i + span].view(n_full, 4, 2, 256).transpose(1, 2).contiguous().view(n_full * 2, 1024)
+                        if kv.tier == "raw_host":
+                            kv.k_raw_pool[slot, sblk : sblk + n_full].copy_(kb.view(n_full, 2, 4, 256), non_blocking=True)
+                            kv.v_raw_pool[slot, sblk : sblk + n_full].copy_(vb.view(n_full, 2, 4, 256), non_blocking=True)
+                        elif kv.tier == "host_zip":
+                            if kv._stage_k_zip.shape[0] < n_full * 2:
+                                kv._stage_k_zip = torch.empty((n_full * 2, ZIPKV4_STRIDE), dtype=torch.uint8, device=self.device)
+                                kv._stage_v_zip = torch.empty((n_full * 2, ZIPKV4_STRIDE), dtype=torch.uint8, device=self.device)
+                            sk = kv._stage_k_zip[: n_full * 2]
+                            sv = kv._stage_v_zip[: n_full * 2]
+                            ext.zipkv4_encode(kb, sk, kv.k_ov_buf[slot], kv.k_ov_cnt[slot])
+                            ext.zipkv4_encode(vb, sv, kv.v_ov_buf[slot], kv.v_ov_cnt[slot])
+                            kv.k_zip_pool[slot, sblk : sblk + n_full].copy_(sk.view(n_full, 2, ZIPKV4_STRIDE), non_blocking=True)
+                            kv.v_zip_pool[slot, sblk : sblk + n_full].copy_(sv.view(n_full, 2, ZIPKV4_STRIDE), non_blocking=True)
+                        else:
+                            ext.zipkv4_encode(
+                                kb, kv.k_zip_pool[slot, sblk : sblk + n_full].view(n_full * 2, ZIPKV4_STRIDE),
+                                kv.k_ov_buf[slot], kv.k_ov_cnt[slot],
+                            )
+                            ext.zipkv4_encode(
+                                vb, kv.v_zip_pool[slot, sblk : sblk + n_full].view(n_full * 2, ZIPKV4_STRIDE),
+                                kv.v_ov_buf[slot], kv.v_ov_cnt[slot],
+                            )
+                        i += span
+                        continue
+                # Fallback per-token append for <=3 unaligned leading/trailing tokens
+                if kv.tier == "raw_host":
+                    l_t = loc_list[i]
+                    kv.k_raw_pool[slot, l_t // 4, :, l_t % 4, :].copy_(k_r[i])
+                    kv.v_raw_pool[slot, l_t // 4, :, l_t % 4, :].copy_(v_r[i])
+                else:
+                    ext.zipkv4_append_decode(
+                        k_r[i], v_r[i], loc_r[i : i + 1],
+                        kv.tail_k[slot, rslot], kv.tail_v[slot, rslot], kv.tail_len[slot, rslot : rslot + 1],
+                        kv.k_zip_pool[slot], kv.v_zip_pool[slot],
+                        kv.k_ov_buf[slot], kv.v_ov_buf[slot], kv.k_ov_cnt[slot], kv.v_ov_cnt[slot],
+                    )
+                i += 1
+
+            # 2b. Store compressed index keys safely per exact physical page
+            closing_r = (loc_r % 4 == 3).nonzero().view(-1)
+            if closing_r.numel() > 0:
+                n_cl = int(closing_r.numel())
+                cmp_r = torch.empty((n_cl, self.index_head_dim), dtype=self.dtype, device=self.device)
+                qsa_index_norm_rope(
+                    pooled[s0:s1].index_select(0, closing_r),
+                    rk_pos[s0:s1].index_select(0, closing_r),
+                    rk_cache, index.k_norm_weight, index.eps, cmp_r,
+                )
+                loc_c = loc_r.index_select(0, closing_r)
+                loc_c_list = loc_c.tolist()
+                ci = 0
+                while ci < n_cl:
+                    if ci + 16 <= n_cl and (loc_c_list[ci] % 64 == 3) and (loc_c_list[ci + 15] == loc_c_list[ci] + 60):
+                        pid = loc_c_list[ci] // 64
+                        if kv.tier == "raw_host":
+                            kv.idx_raw_pool[slot, pid, :, 0, :].copy_(cmp_r[ci : ci + 16])
+                        else:
+                            ext.zipidx_encode(
+                                cmp_r[ci : ci + 16].contiguous().view(1, 2048),
+                                kv.zip_idx_pool[slot, pid : pid + 1],
+                                kv.idx_ov_buf[slot], kv.idx_ov_cnt[slot],
+                            )
+                        ci += 16
+                    else:
+                        if kv.tier == "raw_host":
+                            pid = loc_c_list[ci] // 64
+                            sub = (loc_c_list[ci] % 64) // 4
+                            kv.idx_raw_pool[slot, pid, sub, 0, :].copy_(cmp_r[ci])
+                        else:
+                            ext.zipidx_append_and_close_decode(
+                                cmp_r[ci], loc_c[ci : ci + 1],
+                                kv.open_page_raw[slot, rslot], kv.zip_idx_pool[slot],
+                                kv.idx_ov_buf[slot], kv.idx_ov_cnt[slot],
+                            )
+                        ci += 1
+
+            # 3. Score & attend request ri cleanly against its own block_table[ri]
+            total_seq_r = int(md.seq_lens[ri].item())
+            vis_blocks_max = total_seq_r // 4
+            full_pages = vis_blocks_max // 16
+            rem_vis_keys = vis_blocks_max - full_pages * 16
+            alloc_pages = max(full_pages + (1 if rem_vis_keys > 0 else 0), 1)
+
+            if kv.tier == "raw_host":
+                cmp_pages_raw = kv.idx_raw_pool[slot].index_select(0, md.block_table[ri, :alloc_pages].to(torch.int64))
+            else:
+                cmp_pages_raw = torch.zeros((alloc_pages, 16, 1, self.index_head_dim), dtype=self.dtype, device=self.device)
+                if full_pages > 0:
+                    ext.zipidx_decode_pages(
+                        kv.zip_idx_pool[slot], kv.idx_ov_buf[slot], md.block_table[ri, :full_pages],
+                        cmp_pages_raw[:full_pages].view(full_pages, 2048), full_pages,
+                    )
+                if rem_vis_keys > 0:
+                    cmp_pages_raw[full_pages, :rem_vis_keys, 0].copy_(kv.open_page_raw[slot, rslot, :rem_vis_keys])
+
+            raw_cols = max(alloc_pages * 16, 1024)
+            columns = 1 << (raw_cols - 1).bit_length()
+            indices_r = torch.empty((ql, self.select_width), dtype=torch.int32, device=self.device)
+            t2r_zero = torch.zeros((ql,), dtype=torch.int32, device=self.device)
+            md_r = SimpleNamespace(token_to_req=t2r_zero, positions=pos_r, seq_lens=md.seq_lens[ri : ri + 1])
+            self._select_prefill_indices(q_index[s0:s1], cmp_pages_raw, local_bt, md_r, alloc_pages, columns, indices_r)
+            del cmp_pages_raw
+
+            # Dynamically bound unique decoded pages per window to available free VRAM (128 KiB per page for K+V)
+            free_now = int(torch.cuda.mem_get_info(self.device)[0])
+            max_u_pages = max(64, min(2048, int((free_now * 0.45) // (128 * 1024))))
+            cur_lp_all = (pos_r >> 6).to(torch.int64)
+            cur_off_all = (pos_r & 63).to(torch.int64)
+            q_step = 512
+            qs = 0
+            while qs < ql:
+                qe = min(qs + q_step, ql)
+                sub_idx = indices_r[qs:qe]
+                valid_toks = sub_idx[sub_idx >= 0]
+                if valid_toks.numel() == 0:
+                    out[s0 + qs : s0 + qe].zero_()
+                    qs = qe
+                    continue
+                uniq_lp = torch.unique(valid_toks >> 6)
+                u_tot = int(uniq_lp.numel())
+                if u_tot > max_u_pages and (qe - qs) > 1:
+                    q_step = max(1, (qe - qs) // 2)
+                    continue
+                tmp_k = torch.zeros((u_tot, 64, 2, 256), dtype=self.dtype, device=self.device)
+                tmp_v = torch.zeros((u_tot, 64, 2, 256), dtype=self.dtype, device=self.device)
+                phys_pages = md.block_table[ri].index_select(0, uniq_lp.to(torch.int64)).to(torch.int32).contiguous()
+                if kv.tier == "raw_host":
+                    phys_cpu = phys_pages.to("cpu", dtype=torch.int64)
+                    tmp_k.copy_(kv.k_raw_pool[slot].view(-1, 16, 2, 4, 256).index_select(0, phys_cpu).transpose(2, 3).reshape(u_tot, 64, 2, 256))
+                    tmp_v.copy_(kv.v_raw_pool[slot].view(-1, 16, 2, 4, 256).index_select(0, phys_cpu).transpose(2, 3).reshape(u_tot, 64, 2, 256))
+                else:
+                    ext.zipkv4_decode_pages(
+                        kv.k_zip_pool[slot], kv.v_zip_pool[slot], kv.k_ov_buf[slot], kv.v_ov_buf[slot],
+                        phys_pages, tmp_k, tmp_v,
+                    )
+                compact_bt[0].fill_(-1)
+                compact_bt[0].index_copy_(0, uniq_lp.to(torch.int64), torch.arange(u_tot, dtype=torch.int32, device=self.device))
+                # Overlay current chunk raw tokens so open <4-token tails are 100% bit-exact in tmp_k/tmp_v
+                mapped_cur = compact_bt[0].index_select(0, cur_lp_all)
+                cur_in_win = mapped_cur >= 0
+                if bool(cur_in_win.any().item()):
+                    dst_p = mapped_cur[cur_in_win].to(torch.int64)
+                    dst_o = cur_off_all[cur_in_win]
+                    tmp_k[dst_p, dst_o] = k_r[cur_in_win]
+                    tmp_v[dst_p, dst_o] = v_r[cur_in_win]
+                qsa_sparse_paged_attention(
+                    q[s0 + qs : s0 + qe], tmp_k, tmp_v, sub_idx, compact_bt, t2r_zero[qs:qe], out[s0 + qs : s0 + qe], kv_format=NONE,
+                )
+                del tmp_k, tmp_v
+                qs = qe
+                q_step = 512
+
+        qsa_store_rows(ring, md.ring_rows, index.k)
+        if not torch.cuda.is_current_stream_capturing() and slot == len(self._idx_slot) - 1:
+            kv.check_overflow_bounds()
         return out
 
     def _select_prefill_indices(

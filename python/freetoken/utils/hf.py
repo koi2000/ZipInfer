@@ -28,6 +28,28 @@ class DisabledTqdm(tqdm):
         super().__init__(*args, **kwargs)
 
 
+def _trust_remote_code() -> bool:
+    # Secure default False; set FREETOKEN_TRUST_REMOTE_CODE=1 explicitly for checkpoints requiring custom .py code.
+    return os.getenv("FREETOKEN_TRUST_REMOTE_CODE", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _has_local_tokenizer_compat(model_path: str) -> str | None:
+    """Return ``<model_path>/tokenizer-compat`` when a checkpoint ships a standard
+    Jinja/PreTrainedTokenizerFast directory alongside a custom remote-code tokenizer
+    (e.g. Qwen4's tiktoken+xgrammar ``tokenization_qwen4.py``)."""
+    if os.getenv("FREETOKEN_PREFER_TOKENIZER_COMPAT", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    if not os.path.isdir(model_path):
+        return None
+    compat_dir = os.path.join(model_path, "tokenizer-compat")
+    if os.path.isdir(compat_dir) and (
+        os.path.isfile(os.path.join(compat_dir, "tokenizer.json"))
+        or os.path.isfile(os.path.join(compat_dir, "tokenizer_config.json"))
+    ):
+        return compat_dir
+    return None
+
+
 def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
     from freetoken.models.gguf.reader import gguf_config_source
 
@@ -35,7 +57,37 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+
+    compat_dir = _has_local_tokenizer_compat(model_path)
+    if compat_dir is not None:
+        logger.info("Using standard Jinja tokenizer-compat directory: %s", compat_dir)
+        tokenizer = AutoTokenizer.from_pretrained(compat_dir, trust_remote_code=False)
+    else:
+        trust = _trust_remote_code()
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=trust)
+        except (ImportError, ValueError, OSError) as exc:
+            # Some remote-code tokenizers (e.g. Qwen4 on Hugging Face Hub) pull optional
+            # packages like ``xgrammar`` or ``tiktoken`` inside helper methods; fall back to
+            # the checkpoint's ``tokenizer-compat`` subfolder or ``PreTrainedTokenizerFast``.
+            logger.warning(
+                "AutoTokenizer.from_pretrained(%s, trust_remote_code=%s) failed (%s); "
+                "trying tokenizer-compat / fast tokenizer fallback",
+                model_path,
+                trust,
+                exc,
+            )
+            tokenizer = None
+            try:
+                tokenizer = AutoTokenizer.from_pretrained(
+                    model_path, subfolder="tokenizer-compat", trust_remote_code=False
+                )
+            except Exception:
+                pass
+            if tokenizer is None:
+                from transformers import PreTrainedTokenizerFast
+
+                tokenizer = PreTrainedTokenizerFast.from_pretrained(model_path)
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):
         try:
@@ -60,7 +112,19 @@ def load_image_processor(model_path: str) -> Any:
         return get_image_processor_class_from_name(config["image_processor_type"]).from_dict(config)
     from transformers import AutoImageProcessor
 
-    return AutoImageProcessor.from_pretrained(model_path)
+    trust = _trust_remote_code()
+    try:
+        return AutoImageProcessor.from_pretrained(model_path, trust_remote_code=trust)
+    except (ImportError, ValueError) as exc:
+        if not trust:
+            raise
+        logger.warning(
+            "AutoImageProcessor.from_pretrained(%s, trust_remote_code=True) failed (%s); "
+            "retrying with trust_remote_code=False",
+            model_path,
+            exc,
+        )
+        return AutoImageProcessor.from_pretrained(model_path, trust_remote_code=False)
 
 
 def load_eos_token_ids(

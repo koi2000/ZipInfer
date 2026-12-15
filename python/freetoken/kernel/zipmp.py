@@ -21,6 +21,10 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from freetoken.utils.logger import init_logger
+
+logger = init_logger(__name__)
+
 _TRUE = {"1", "true", "yes", "on"}
 _EXT = None
 
@@ -230,6 +234,9 @@ def zipmp_zf_gemv(
     return y.reshape(*x.shape[:-1], N)
 
 
+_ZIPMP_LOGGED_MODE: str | None = None
+
+
 def zipmp_linear_from_zf(
     x: torch.Tensor,
     zf: list[torch.Tensor],
@@ -240,9 +247,24 @@ def zipmp_linear_from_zf(
     *,
     peel_frac: float = 0.02,
 ) -> torch.Tensor:
-    """Direct ZipFloat-in -> ZipMP / ZipScale-FP16 Prefill -> BF16-out!
-    Eliminates BF16 scratch materialization completely!"""
+    """Direct ZipFloat-in -> ZipMP / ZipScale-FP16 / ZipDet Prefill -> BF16-out!
+    Never silently falls back on unsupported modes."""
+    global _ZIPMP_LOGGED_MODE
     mode = zipmp_mode()
+    if _ZIPMP_LOGGED_MODE != mode:
+        _ZIPMP_LOGGED_MODE = mode
+        logger.info_rank0(f"ZipMP compressed-linear dispatch mode active: {mode}")
+    if mode == "zipdet":
+        from .zipdet import zipdet_linear_bf16
+        from freetoken.models.qwen4_exp.zip_mega_q38 import load_zip_mega_ext
+        w_tmp = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
+        load_zip_mega_ext().zf_decode_to_bf16(zf, w_tmp, blk)
+        return zipdet_linear_bf16(x, w_tmp, bias)
+    if mode == "bf16":
+        from freetoken.models.qwen4_exp.zip_mega_q38 import load_zip_mega_ext
+        w_tmp = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
+        load_zip_mega_ext().zf_decode_to_bf16(zf, w_tmp, blk)
+        return F.linear(x, w_tmp, bias)
     if mode == "zipscale" and (K % 64) == 0:
         from .zipscale import zipscale_linear_from_zf
         return zipscale_linear_from_zf(x, zf, N, K, blk, bias)
@@ -253,8 +275,32 @@ def zipmp_linear_from_zf(
         load_zip_mega_ext().zf_decode_to_bf16(zf, w_tmp, blk)
         wq, sw = msd_quantize_1pass(w_tmp)
         return msd_w8a16_linear(x, wq, sw, bias)
-    pw = transcode_zf_to_zipmp(zf, N, K, blk)
-    return zipmp_linear_packed(x, pw, bias, mode="dualspw", peel_frac=peel_frac)
+    if mode in ("dualspw", "dualspw_g256", "exact", "zipscale"):
+        pw = transcode_zf_to_zipmp(zf, N, K, blk)
+        eff_mode = "exact" if mode == "exact" else "dualspw"
+        return zipmp_linear_packed(x, pw, bias, mode=eff_mode, peel_frac=peel_frac)
+    raise ValueError(
+        f"Unsupported FREETOKEN_ZIPMP_MODE={mode!r} in zipmp_linear_from_zf "
+        "(expected one of: zipscale, dualspw, dualspw_g256, exact, zipdet, msd_w8a16, bf16)"
+    )
+
+
+_MM_ENCODER_PREFIXES = (
+    "visual.",
+    "vision_tower.",
+    "vision_model.",
+    "audio_tower.",
+    "audio_model.",
+    "aligner.",
+    "merger.",
+    "mm_projector.",
+    "multi_modal_projector.",
+)
+
+
+def _is_mm_encoder_prefix(prefix: str) -> bool:
+    p = prefix.strip().lower()
+    return any(p.startswith(mp) or f".{mp}" in p for mp in _MM_ENCODER_PREFIXES)
 
 
 def _should_cache_uncompressed_weight(w: torch.Tensor) -> bool:
@@ -281,12 +327,23 @@ def zipmp_apply_layer(layer: Any, x: torch.Tensor) -> torch.Tensor | None:
     N, K = int(w.shape[0]), int(w.shape[1])
     M = int(x.numel() // K) if K > 0 else 0
     prefix = str(getattr(layer, "prefix", "") or "")
-    if M < zipmp_min_m() or K < 512 or (K % 128) != 0 or N < 512 or prefix.endswith(".gate") or "lm_head" in prefix:
+    if (
+        M < zipmp_min_m()
+        or K < 512
+        or (K % 128) != 0
+        or N < 512
+        or prefix.endswith(".gate")
+        or "lm_head" in prefix
+        or _is_mm_encoder_prefix(prefix)
+    ):
         return None
 
     mode = zipmp_mode()
     if mode == "bf16":
         return None
+    if mode == "zipdet":
+        from .zipdet import zipdet_linear_bf16
+        return zipdet_linear_bf16(x, w, getattr(layer, "bias", None))
     if mode == "zipscale":
         from .zipscale import zipscale_linear_packed, zipscale_pack_bf16
         zs_key = (w.data_ptr(), N, K, "zipscale")
@@ -359,10 +416,12 @@ def attach_resident_dense_zipfloat(model: Any, device: torch.device) -> tuple[in
         return _zf_fwd
 
     stream_load = os.getenv("FREETOKEN_ZIPMP_STREAM_LOAD", "").strip().lower() in _TRUE
-    for op in iter_ops(model):
+    target_root = getattr(model, "language_model", model)
+    for op in iter_ops(target_root):
         if not isinstance(op, _LinearTPImpl):
             continue
-        if "lm_head" in getattr(op, "prefix", ""):
+        op_prefix = str(getattr(op, "prefix", "") or "")
+        if "lm_head" in op_prefix or _is_mm_encoder_prefix(op_prefix):
             continue
         w = getattr(op, "weight", None)
         if w is None or not isinstance(w, torch.Tensor) or w.dtype != torch.bfloat16 or w.ndim != 2:

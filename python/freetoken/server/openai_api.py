@@ -143,6 +143,7 @@ def register_openai_routes(
         model_id = _served_model_name(state)
         ctx = _model_context_length(state)
         efforts, default_effort = await _effort_fields(state)
+        served_mods = getattr(state.config, "served_modalities", ()) or ()
         return ModelList(data=[ModelCard(
             id=model_id,
             root=state.config.model_path,
@@ -150,6 +151,7 @@ def register_openai_routes(
             context_length=ctx,
             supported_reasoning_efforts=efforts,
             default_reasoning_effort=default_effort,
+            input_modalities=["text", *sorted(served_mods)],
         )])
 
 

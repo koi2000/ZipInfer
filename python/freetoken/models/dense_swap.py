@@ -381,8 +381,9 @@ class DenseLayerSwapper:
             self._current = _ForwardTrace(phase, start, [])
         if self._zipmp_swap and self._device_blobs and self.layer_ids:
             self._ready_events.clear()
-            self._buf_used = [False, False]
-            # Kick off async H2D prefetch of first staged layer while resident GPU layers compute!
+            # Keep self._buf_used persistent across forwards! Under overlap scheduling,
+            # forward N+1's begin_forward() runs on CPU while forward N's final staged layers
+            # are still executing on engine.stream, so _prefetch_async MUST wait on _buf_done[buf].
             self._prefetch_async(self.layer_ids[0], 0)
 
     def end_forward(self) -> None:

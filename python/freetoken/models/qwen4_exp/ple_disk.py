@@ -306,6 +306,11 @@ class DiskRowTable:
 
     def _fill_eager(self, runs: Sequence[torch.Tensor], slot: int) -> None:
         """Stage and read this dispatch's runs into ``_eager_pinned[slot]``; eager lookups never WAIT on the flag."""
+        total_toks = sum(run.numel() - 2 for run in runs)
+        if total_toks > self._eager_tokens:
+            raise ValueError(
+                f"PLE disk eager staging overflow: batch has {total_toks} tokens > buffer capacity {self._eager_tokens}"
+            )
         t0 = time.perf_counter()
         self._eager_read[slot].synchronize()
         t1 = time.perf_counter()

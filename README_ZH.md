@@ -2,7 +2,7 @@
 
 # ZipInfer
 
-**面向单张 RTX 4090 与低显存/受限内存环境的无损前沿大模型高性能推理引擎（27B–336B · 4K–1M 上下文 · 零有损量化）**
+**面向单张 RTX 4090 与低显存/受限内存环境的无损权重压缩前沿大模型高性能推理引擎（27B–336B · 4K–1M 上下文 · 零有损权重量化）**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-12.4%20%7C%2013.2-76B900.svg)](docs/install.md)
@@ -15,7 +15,7 @@
 ---
 
 **ZipInfer** 是一个基于 [FreeToken](https://github.com/FlashML-org/FreeToken) 深度重构的**单卡无损高性能推理引擎**，直接对标 FreeToken / vLLM / SGLang：
-- **极致榨干单张 4090（24 GiB）**：通过全链路无损 `Zip*` 压缩与算力/显存/PCIe/SM 协同优化，**无需 INT4/FP8 等有损量化**，即可在单张消费级 GPU 上高效运行 **52–336 GiB 前沿 BF16 稠密与 MoE 大模型**，支持 **4K–1M 长上下文**与 **多并发在线服务**。
+- **极致榨干单张 4090（24 GiB）**：通过 **`OS-ZipFloat`** 0 比特误差权重与 KV 存储压缩，结合经 248K 全词表 $D_{\text{KL}}$ 与标准数据集验证的近无损闲置硅片 Tensor Core 预填充（`ZipScale-FP16` / `ZipMP-4Pipe` / `ZipDet`），**无需有损权重量化**，即可在单张消费级 GPU 上高效运行 **52–336 GiB 前沿 BF16 稠密与 MoE 大模型**，支持 **4K–1M 长上下文**与 **多并发在线服务**。
 - **低显存与受限内存全场景兼容**：内置硬件感知规划器（[`zipinfer_profile.py`](python/freetoken/zipinfer_profile.py) + [`scripts/zipinfer_launch.py`](scripts/zipinfer_launch.py)），自动适配 **12 GiB / 16 GiB / 24 GiB 显存**、**32 GiB / 64 GiB / 128+ GiB 主机内存**以及消费级/数据中心不同 GPU 架构。
 
 <p align="center">
@@ -35,7 +35,7 @@
 5. **单卡弹性 Green Context P/D（`ElasticZipPD` + SM 重平衡 + `GreenPDMoeStager`）**：
    - 破解融合解压导致的 **32-SM ALU 悬崖（`-42%` 至 `-46%` 带宽暴跌）**；常驻三流零重建 `cudaEvent` 切换仅 **`1.41 μs`**（比动态 `cuGreenCtxCreate` 重建 `3.439 ms` 快 **`2,436×`**），单相零损失，稠密 27B 突发 P+D 达成 **`100% TPOT <= 30 ms` SLO**，Offload MoE 的 P99 TPOT 降低 **`10.3×–19.1×`**，全面领先 `semi-PD`、`Nexus`、`Bullet`、`DuetServe` 与 `Sarathi`。
 6. **并发门控 Offload 投机解码（`MTP` & `DFlash2`）**：
-   - 打通稠密换层 MTP（52 GiB 27B `B=8` 达 **`27.86 tok/s`**）与 336 GiB MoE DFlash2（16K `B=4` 达 **`14.54 tok/s`**，1M FP8 达 **`57.13 tok/s`**），全部 **100% 比特精确一致**。
+   - 打通稠密换层 MTP（52 GiB 27B `B=8` 达 **`27.86 tok/s`**）与 336 GiB 总检查点 MoE DFlash2（16K `B=4` 达 **`14.54 tok/s`**，1M FP8 达 **`57.13 tok/s`**），权重存储 0 比特无损（27B MTP 在 4K 与非投机贪心 SHA 完全一致，16K/32K 16G 与 24G MTP 互一致，相对非投机 16K/32K 存在差异）。
 
 ---
 
@@ -50,10 +50,18 @@
   - 精度上在 `WikiText-2` / `GPQA-Diamond` / `MMLU-Pro` / `GSM8K` 全部 4 个前沿模型上取得最低 248K 全词表 $D_{\text{KL}}$（比 `MSD-W8A16` 低 `1.25×–1.56×`、官方 `FP8` 低 `1.56×–5.53×`、官方 `NVFP4` 低 `8.45×–36.75×`，`Qwen4-35B` `GSM8K` CoT **`93.75%`** 高出官方 FP8 **`+6.25 pp`**）。
   - 在线 P+D 上比 `DuetServe` 避免 32-SM 悬崖（27B S5 P99 `89 vs 219 ms`；`Qwen4-35B` 中位 TPOT `66.9 vs 114.9 ms`），比 `Bullet` 快 `1.86×` TTFT，比 `Sarathi` 在 MoE 上快 **`6.1×–6.5×`** TTFT。
 
-- **低显存（12 / 16 / 24 GiB）与受限内存（64 / 192 GiB）实测兼容**：
-  - **64 GiB 内存极限压缩**：52 GiB `Qwen3.8-27B` 峰值主机内存（`VmHWM`）从 FreeToken 的 `89.99 GiB` 降至 **`41.75 GiB`（节省 `-48.2 GiB`）**；67 GiB `Qwen3.6-35B` 降至 **`49.34 GiB`**（FreeToken `66.45 GiB` 爆内存）；106 GiB `Qwen4-35B` 降至 **`57.88 GiB`**（Hybrid 40T 仅 `53.90 GiB`），三款 27B–106B 全精度 BF16 模型全部稳健落入 **64 GiB 内存**！
-  - **12 GiB 显存反超 24 GiB 基线**：在 12 GiB / 16 GiB 显存档位下，FreeToken 在 `Qwen3.8-27B`（10/12 项 OOM）和 `Qwen4-35B`（12G/16G 启动即 `OOM_INIT`）大面积崩溃；ZipInfer **12/12 全部零 OOM 稳定运行**且 100% 比特精确一致——**12 GiB ZipInfer 在三款模型上全面超越 24 GiB FreeToken**（`Qwen4-35B` 4K `B=4` 达 `35.90` vs `34.63 tok/s`，256K TTFT 加速 **`3.60×`**；16 GiB 开启 MTP 的 27B 达 **`12.00 tok/s`**，24 GiB 达 **`15.31 tok/s`**）。
-  - **336 GiB 零磁盘流式压缩**：`Qwen3.8-Flash-Next`（336 GiB BF16）通过 `FREETOKEN_Q38_ZIP_BF16_CACHE_DIR=memory` 直接流式编码至 **`169.98 GiB` 主机内存（0 B 额外磁盘占用）** + 零缓冲 AVX2 40T 混合解码，单卡 24 GiB 下 4K–64K 达 **`25.48–37.12 tok/s`**（其余引擎全部 OOM/崩溃）。
+- **模拟低显存（12 / 16 / 24 GiB）与主机内存 `VmHWM` 遥测实测兼容**：
+  - **64 GiB 内存以内稳定运行（`VmHWM` 峰值进程内存遥测，非 cgroup 硬限）**：52 GiB `Qwen3.8-27B` 峰值主机内存（`VmHWM`）从 FreeToken 的 `89.99 GiB` 降至 **`41.75 GiB`（节省 `-48.2 GiB`）**；67 GiB `Qwen3.6-35B` 降至 **`49.34 GiB`**（FreeToken 实测 `66.45 GiB`）；106 GiB `Qwen4-35B` 降至 **`57.88 GiB`**（Hybrid 40T 仅 `53.90 GiB`），三款 27B–106B 全精度 BF16 模型全部稳健落入 **64 GiB 内存**！
+  - **模拟 12 / 16 GiB 显存上限（4090 上通过 `memory_ratio=0.425/0.567` 验证显存容量与防 OOM 能力）**：FreeToken 在 `Qwen3.8-27B`（10/12 项 OOM）和 `Qwen4-35B`（12G/16G 启动即 `OOM_INIT`）大面积崩溃；ZipInfer **36/36 全部零 OOM 稳定运行**——在模拟 12 GiB 上限下，ZipInfer 在三款模型的 4K `B=1` 上全面超越 24 GiB FreeToken（`Qwen4-35B` 4K `B=4` 亦达 `35.90` vs `34.63 tok/s`，256K TTFT 加速 **`3.60×`**；`Qwen3.6-35B` 4K `B=4`/16K/64K 解码吞吐仍受限于显存专家槽位数；16 GiB 开启 MTP 的 27B 达 **`12.00 tok/s`**，24 GiB 达 **`15.31 tok/s`**）。`Qwen3.8-27B` E1 与 `Qwen4-35B` 与原生贪心 SHA 逐 token 一致，`Qwen3.6-35B` 随档位存在微小数值漂移。
+  - **336 GiB 零磁盘流式压缩**：`Qwen3.8-Flash-Next`（`336 GiB` 总检查点：`230.9 GiB` BF16 权重 + `95.4 GiB` Disk PLE；E3 `load_s=295.62 s`）通过 `FREETOKEN_Q38_ZIP_BF16_CACHE_DIR=memory` 直接流式编码至 **`169.98 GiB` 主机内存 `VmHWM`（0 B 额外磁盘占用）** + 零缓冲 AVX2 40T 混合解码，单卡 24 GiB 下 4K–64K 达 **`25.48–37.12 tok/s`**（其余引擎全部 OOM/崩溃）。
+
+- **多模态 VLM + 主流 Agent 生态加固全链路实测（4 款旗舰模型全部 `8/8 (100%) PASS`）**：
+  - 支持原生 **OpenAI API**（`/v1/chat/completions`、`/v1/responses`、`/v1/models` 暴露 `input_modalities`）与 **Anthropic API**（`/v1/messages`），默认关闭 `FREETOKEN_TRUST_REMOTE_CODE=0`，一键接入 **Claude Code、Codex CLI、OpenCode、Cline/Roo Code、Cursor、Aider、OpenHands、LangChain**（详见 [`docs/AGENT_INTEGRATION.md`](docs/AGENT_INTEGRATION.md)）。
+  - 4 款旗舰多模态大模型（`Qwen4-35B-A3B` 106G、`Qwen3.8-Flash-Next` 336G 零磁盘、`Qwen3.8-27B` 52G 稠密、`Qwen3.6-35B-A3B` 67G + 显式验证 `ZipMHAKVCache`）全部在单张 RTX 4090 上通过 **8 项加固在线 HTTP 实测**（断言 `"image"` 模态、PNG 红蓝方块视觉识别、OpenAI 工具调用+推理 SSE 流、多轮 Agent `hybrid_radix` 前缀缓存命中 **`97.2%–98.8%`**［2K 短提示下 MoE 固定专家扫描使 TTFT 改善为 `0.3%–8.7%`，长上下文收益随 token 数放大］、Anthropic `/v1/messages` `tool_use`、4 路并发混合长度+图文精确答案、13K 多块长上下文精确检索 `CATALOG-7749-OMEGA`、OpenAI `/v1/responses` 原生协议，且 `hybrid_radix` 下 `Layer-First` 触发次数为 `0`）；JSON 可审计整机总 RSS（`VmHWM`）：`Qwen3.8-27B` 仅 **`37.43 GiB`**（`44.59G`），`Qwen3.6-35B-A3B` **`50.23 GiB`**（`50.46G`），`Qwen4-35B-A3B` **`51.15 GiB`**（`51.21G`），`Qwen3.8-Flash-Next` 零磁盘流式 **`168.16 GiB`**（`173.11G`）。
+  - 明确区分**引擎主链路已接入**与**可选/独立验证内核**（详见 [`tests/test_zip_kernels_gpu.py`](tests/test_zip_kernels_gpu.py) 与 [`benchmarks/zipinfer/bench_ablation_zipl2_zipdet.py`](benchmarks/zipinfer/bench_ablation_zipl2_zipdet.py)）：
+    - **主链路已接入**：`ZipDet`（`FREETOKEN_ZIPMP_MODE=zipdet`，接入 `zipmp_linear_from_zf` 且未知模式直接抛 `ValueError`；含 bias `M=1..128` 0 比特差异，`M=4096` 实测 **`259.9–277.1 TFLOPS`**，对比 cuBLAS BF16 `148.3–152.4 TFLOPS` 与 `7–6,980` 比特差异）与 `ByteWeave` `zf_codec`（`1.425×` 0 比特误差）。
+    - **默认关闭的可选实验特性**：`ZipL2`（`--l2-persist`，4090 上配置 `24.8 MiB` 硬件 L2 前缀持久化窗口，覆盖 `1,500 MiB` FP32 GDN 状态池的 `1.65%` 前缀，`config_hit_ratio=1.0`，PCIe 受限 MoE 解码下延迟中性）。
+    - **已通过 GPU 验证的独立库模块**（未默认接入 HTTP 主循环）：`ZipGDN` 状态快照压缩（`1.420×` 0 比特误差）、`ZipFP8-Pair5`（高斯分布 `1.228×` 0 比特误差 + 高熵自动回退 `raw_fp8` 防膨胀）、`CertLOD-LMHead` 248K 词表剪枝（`B=1/4/8` 0 Top-1 误差 + P0 饱和自动回退 BF16）。
 
 <p align="center">
   <img src="docs/figures/fig9_low_vram_and_ram_compat.png" width="98%" alt="ZipInfer 低显存（12/16/24 GiB）与受限内存实测兼容对比"/>
@@ -111,10 +119,11 @@ CUDA_VISIBLE_DEVICES="" python tests/test_zipinfer_profile_cpu.py
 
 ## 文档与后续实验计划
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 系统架构与 CUDA/Python 源码映射
+- [`docs/AGENT_INTEGRATION.md`](docs/AGENT_INTEGRATION.md) — **多模态与主流 Agent 接入指南**（Claude Code / Codex CLI / OpenCode / Cline / Cursor / Aider / OpenHands / LangChain）
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 系统架构与统一 `ByteWeave → Zip*` CUDA/Python 源码映射
 - [`docs/MODEL_CONVERSION.md`](docs/MODEL_CONVERSION.md) — `OS-ZipFloat` 字节布局与模型转换手册
 - [`docs/ENV_REFERENCE.md`](docs/ENV_REFERENCE.md) — 完整环境变量与 Python API 文档
-- [`docs/EXPERIMENT_PLAN.md`](docs/EXPERIMENT_PLAN.md) — **E1–E4 全阶段 GPU 实测报告（已完成）**（低显存 12/16/24 GiB、受限内存 64/192 GiB、全栈单卡协同评测与 GPU 转换一致性验证）
+- [`docs/EXPERIMENT_PLAN.md`](docs/EXPERIMENT_PLAN.md) — **E1–E4 全阶段 GPU 实测报告（已完成）**（模拟低显存 12/16/24 GiB、主机内存 `VmHWM` 遥测 64/192 GiB、全栈单卡协同评测与 GPU 转换一致性验证）
 - [`benchmarks/zipinfer/README.md`](benchmarks/zipinfer/README.md) — 全套参数化实验复现脚本
 
 ## 开源协议

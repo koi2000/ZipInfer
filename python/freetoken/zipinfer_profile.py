@@ -64,6 +64,9 @@ class ModelSummary:
     raw_weights_gib: float
     ple_gib: float = 0.0
     is_sparse_qsa: bool = False
+    has_vision: bool = False
+    has_gdn: bool = False
+    is_qwen_hybrid_moe: bool = False
 
 
 @dataclass
@@ -143,9 +146,18 @@ def infer_model_summary_from_config(model_path: str | Path) -> ModelSummary:
     layer_types = tcfg.get("layer_types") or []
     if layer_types:
         num_attn_layers = sum(1 for lt in layer_types if "linear" not in str(lt).lower() and "gdn" not in str(lt).lower())
+        has_gdn = num_attn_layers < num_layers
     else:
         num_attn_layers = num_layers
+        has_gdn = ("qwen3_5" in arch.lower()) or ("qwen4" in arch.lower())
     is_sparse_qsa = ("qwen4" in arch.lower()) or ("qsa" in json.dumps(tcfg).lower()) or ("flash-next" in mp.name.lower())
+    has_vision = bool(cfg.get("vision_config") or cfg.get("vision_n_layers"))
+    is_qwen_hybrid_moe = is_moe and (
+        is_sparse_qsa
+        or ("qwen3_5" in arch.lower())
+        or ("qwen3.6" in mp.name.lower())
+        or ("qwen3.5" in mp.name.lower())
+    )
 
     # Estimate raw weight & PLE footprint cleanly from architecture dimensions
     ple_gib = 0.0
@@ -179,6 +191,9 @@ def infer_model_summary_from_config(model_path: str | Path) -> ModelSummary:
         raw_weights_gib=round(raw_gib, 2),
         ple_gib=round(ple_gib, 2),
         is_sparse_qsa=is_sparse_qsa,
+        has_vision=has_vision,
+        has_gdn=has_gdn,
+        is_qwen_hybrid_moe=is_qwen_hybrid_moe,
     )
 
 
@@ -220,16 +235,41 @@ def resolve_zipinfer_plan(
     enable_green_pd: bool = False,
     enable_spec: bool = False,
     cache_dir: str = "~/.cache/freetoken/zf_bf16_cache",
+    cache_type: str = "radix",
+    multimodal: bool = True,
+    mm_encoder_weights: str = "auto",
+    deterministic: bool = False,
+    enable_l2_persist: bool = False,
 ) -> ZipInferPlan:
     """Resolve optimal single-GPU ZipInfer runtime settings for ANY VRAM/RAM/context/concurrency envelope."""
     env: dict[str, str] = {}
-    cli_flags: list[str] = ["--mem-ratio", f"{hw.mem_ratio:.2f}"]
+    cli_flags: list[str] = [
+        "--memory-ratio", f"{hw.mem_ratio:.2f}",
+        "--cache-type", cache_type,
+        "--enable-cache-report",
+        "--enable-timings-report",
+    ]
     warnings: list[str] = []
+
+    # 0. Multimodal encoder placement: host-streamed on <=24 GiB cards keeps ~0 GiB persistent VRAM
+    # while preserving full Vision/Audio input capability; GPU-resident on >=32 GiB cards.
+    if not multimodal:
+        cli_flags.append("--text-model-only")
+    elif model.has_vision:
+        enc_dev = mm_encoder_weights if mm_encoder_weights in ("host", "gpu") else ("host" if hw.vram_gib <= 24.5 else "gpu")
+        cli_flags.extend(["--mm-encoder-weights", enc_dev, "--mm-embed-cache-device", "cpu"])
+
+    # 0b. ZipL2 hardware L2 persistence window for hybrid GDN models (30L/36L/48L recurrent states)
+    if enable_l2_persist and (model.has_gdn or model.is_sparse_qsa) and hw.compute_capability >= (8, 0):
+        env["FREETOKEN_ZIP_L2_PERSIST"] = "1"
 
     # 1. Select optimal compute prefill kernel for this GPU architecture
     if model.dtype == "bf16":
         env["FREETOKEN_ZIPMP"] = "1"
-        if hw.has_2x_fp16_tc:
+        if deterministic:
+            env["FREETOKEN_ZIPMP_MODE"] = "zipdet"
+            cli_flags.append("--router-batch-invariant")
+        elif hw.has_2x_fp16_tc:
             env["FREETOKEN_ZIPMP_MODE"] = "zipscale"
         else:
             env["FREETOKEN_ZIPMP_MODE"] = "dualspw_g256"
@@ -246,10 +286,6 @@ def resolve_zipinfer_plan(
     if not model.is_moe:
         comp_factor = 0.715 if model.dtype == "bf16" else 1.0  # 11.47 / 16 bits
         comp_total_gib = model.raw_weights_gib * comp_factor
-        # Calibrated VRAM accounting for host-embedded dense checkpoints (e.g., Qwen3.8-27B):
-        #   lm_head + non-linear norms (~2.7 GiB), double-buffered compressed swap scratch (~1.05 GiB),
-        #   GDN/runtime/allocator headroom (~1.75 GiB), plus KV cache (~0.064 GiB/1K tokens for 16-attn-layer
-        #   hybrid dense models, or scaled by num_attn_layers/16).
         embed_head_gib = min(2.75, max(1.2, model.raw_weights_gib * 0.055))
         per_layer_comp_gib = max(0.05, (comp_total_gib - embed_head_gib) / max(1, model.num_layers))
 
@@ -268,6 +304,7 @@ def resolve_zipinfer_plan(
 
         if staged_layers > 0:
             env["FREETOKEN_DENSE_STAGE_LAYERS"] = f"last:{staged_layers}"
+            cli_flags.extend(["--embed-weights", "host"])
             if model.dtype == "bf16":
                 env["FREETOKEN_ZIPMP_SWAP"] = "1"
             host_need_gib = staged_layers * per_layer_comp_gib + 4.0
@@ -303,11 +340,18 @@ def resolve_zipinfer_plan(
     comp_ratio = 1.39 if model.dtype == "bf16" else 1.14
     comp_host_gib = model.raw_weights_gib / comp_ratio
 
-    # Host RAM gating: Hybrid CPU MoE needs raw mmap/RAM headroom; constrained RAM uses 0T compressed-only Offload
+    # Host RAM gating: Hybrid CPU MoE needs RAM headroom; constrained RAM uses 0T compressed-only Offload.
+    # Deterministic mode also uses pure-GPU offload so dynamic LRU CPU-vs-GPU splits never introduce rounding drift.
     hybrid_ram_ok = (hw.host_ram_gib >= comp_host_gib + 24.0) and (hw.cpu_cores >= 16)
-    moe_strategy = "hybrid" if hybrid_ram_ok else "offload"
+    moe_strategy = "offload" if deterministic else ("hybrid" if hybrid_ram_ok else "offload")
     cpu_threads = min(40, max(8, hw.cpu_cores - 4)) if moe_strategy == "hybrid" else 0
-    if not hybrid_ram_ok:
+    if deterministic:
+        warnings.append(
+            "Deterministic dense-TC mode enabled (--deterministic): uses ZipDet 0-ULP dense TC linear GEMMs + "
+            "--router-batch-invariant + pure-GPU MoE offload + FREETOKEN_ZIPMP_MOE=0 "
+            "(note: LRU-cached offloaded MoEs can still exhibit 1-ULP BF16 accumulation drift while active experts warm into GPU cache)."
+        )
+    elif not hybrid_ram_ok:
         warnings.append(
             f"Constrained host RAM/CPU ({hw.host_ram_gib:.0f} GiB RAM, {hw.cpu_cores} cores vs "
             f"~{comp_host_gib:.1f} GiB compressed MoE): selecting compressed-only 0T offload + Disk PLE."
@@ -352,11 +396,20 @@ def resolve_zipinfer_plan(
     )
 
     if model.dtype == "bf16":
-        env["FREETOKEN_Q38_ZIP_BF16_MOE"] = "1"
-        env["FREETOKEN_Q38_ZIP_BF16_CACHE_DIR"] = os.path.expanduser(cache_dir)
-        env["FREETOKEN_ZIPMP_MOE"] = "1"
-        if target_ctx >= 16384:
-            env["FREETOKEN_ZIPMP_MOE_SUPERBATCH"] = "1"
+        if model.is_sparse_qsa or model.is_qwen_hybrid_moe or model.hidden_size in (2048, 2560):
+            env["FREETOKEN_Q38_ZIP_BF16_MOE"] = "1"
+            cache_val = cache_dir if cache_dir.strip().lower() in ("memory", "none", "off", "ram") else os.path.expanduser(cache_dir)
+            env["FREETOKEN_Q38_ZIP_BF16_CACHE_DIR"] = cache_val
+            if deterministic:
+                # Grouped MoE prefill uses FP32 atomicAdd scatter across top-k experts; disable in --deterministic mode.
+                env["FREETOKEN_ZIPMP_MOE"] = "0"
+            else:
+                env["FREETOKEN_ZIPMP_MOE"] = "1"
+                if target_ctx >= 16384:
+                    env["FREETOKEN_ZIPMP_MOE_SUPERBATCH"] = "1"
+        else:
+            # ByteWeave generic BF16 MoE H2D compression for non-Qwen3.6/3.8/4 checkpoints
+            env["FREETOKEN_ZIPFLOAT_H2D"] = "1"
     if model.is_sparse_qsa:
         env["FREETOKEN_Q38_ZIP_DENSE"] = "1"
         env["FREETOKEN_Q38_DECODE_OVERLAP"] = "1"
@@ -367,13 +420,21 @@ def resolve_zipinfer_plan(
             env["FREETOKEN_Q38_LAYER_FIRST_PREFILL"] = "1"
             env["FREETOKEN_Q38_TC_PAGEMAX"] = "1"
             env["FREETOKEN_Q38_ZIP_ACT"] = "1"
-    else:
+    elif model.is_qwen_hybrid_moe or model.hidden_size == 2048:
         env["FREETOKEN_Q36_ZIP_DENSE"] = "1"
         env["FREETOKEN_Q36_ZIP_KV"] = kv_tier
         if target_ctx >= 16384:
             env["FREETOKEN_Q36_LAYER_FIRST"] = "1"
 
-    cli_flags.extend(["--moe-strategy", moe_strategy])
+    kv_reserve = max(4096, min(1_048_576, concurrency * target_ctx + concurrency * 512))
+    cli_flags.extend([
+        "--moe-strategy", moe_strategy,
+        "--moe-cache-auto",
+        "--kv-reserve-tokens", str(kv_reserve),
+        "--embed-weights", "host",
+    ])
+    if model.ple_gib > 0:
+        cli_flags.extend(["--ple-backend", "disk"])
     if moe_strategy == "hybrid":
         cli_flags.extend(["--moe-cpu-threads", str(cpu_threads)])
 

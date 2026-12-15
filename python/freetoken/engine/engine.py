@@ -707,6 +707,22 @@ class Engine:
                 slot_states=config.slot_states,
             )
             self.ctx.linear_state_pool = self.linear_state_pool
+            # Optional ZipL2 hardware L2 persistence window (FREETOKEN_ZIP_L2_PERSIST=1):
+            # pins hot GDN recurrent states against cold MoE/layer-swap streaming (Tier-0 0-bit exact).
+            try:
+                from freetoken.kernel.zip_l2 import attach_gdn_l2_persistence, zip_l2_persist_enabled
+
+                if zip_l2_persist_enabled():
+                    l2_info = attach_gdn_l2_persistence(self.linear_state_pool, self.stream)
+                    if l2_info.get("active"):
+                        logger.info_rank0(
+                            f"ZipL2 hardware L2 prefix window configured on GDN states: "
+                            f"{l2_info['pinned_mib']:.1f} / {l2_info['tensor_mib']:.1f} MiB "
+                            f"({l2_info['window_coverage_pct']:.2f}% prefix in {l2_info['l2_mib']:.0f} MiB L2, "
+                            f"config_hit_ratio={l2_info['config_hit_ratio']:.2f}, missProp=NORMAL)"
+                        )
+            except Exception as _l2_exc:
+                logger.debug_rank0(f"ZipL2 persistence skipped: {_l2_exc}")
         else:
             self.linear_state_pool = None
 
@@ -816,6 +832,10 @@ class Engine:
         swap_keys = staged_layer_keys(self.model.state_dict(), self._dense_stage_layer_ids)
         stream_zf_keys: frozenset[str] = frozenset()
         if os.environ.get("FREETOKEN_ZIPMP_STREAM_LOAD", "").strip().lower() in {"1", "true", "yes", "on"}:
+            _mm_prefixes = (
+                "visual.", "vision_tower.", "vision_model.", "audio_tower.",
+                "audio_model.", "aligner.", "merger.", "mm_projector.", "multi_modal_projector.",
+            )
             mstate = self.model.state_dict()
             stream_zf_keys = frozenset(
                 k for k, t in mstate.items()
@@ -823,6 +843,7 @@ class Engine:
                 and k not in swap_keys
                 and k not in staged_keys
                 and "lm_head" not in k
+                and not k.startswith(_mm_prefixes)
                 and t.dtype == torch.bfloat16
                 and t.ndim == 2
                 and t.shape[0] >= 512

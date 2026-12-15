@@ -726,9 +726,39 @@ class Scheduler(SchedulerIOMixin):
         # Polymorphic free: the DSV4 manager returns the request's window pages + cmp/idx blocks
         # to their tier free-lists; the generic manager frees its KV pages (it reads
         # page_table[req.table_idx], so free the table entry after).
+        old_slot = int(req.table_idx)
         self.cache_manager.cache_req(req, finished=True)
-        self.table_manager.free(req.table_idx)
+        kv = getattr(self.engine, "kv_cache", None)
+        if kv is not None:
+            # Clear per-request uncompressed tail / open-page buffers before returning the slot so
+            # subsequent requests reusing old_slot never inherit stale partial-block state.
+            if hasattr(kv, "clear_req_slot"):
+                kv.clear_req_slot(old_slot)
+            else:
+                if getattr(kv, "tail_len", None) is not None and 0 <= old_slot < kv.tail_len.shape[1]:
+                    kv.tail_len[:, old_slot].zero_()
+                if getattr(kv, "open_page_raw", None) is not None and 0 <= old_slot < kv.open_page_raw.shape[1]:
+                    kv.open_page_raw[:, old_slot].zero_()
+                if getattr(kv, "_pending_ring", None) is not None and 0 <= old_slot < kv._pending_ring.shape[0]:
+                    kv._pending_ring[old_slot].zero_()
+        self.table_manager.free(old_slot)
         req.table_idx = -1
+        # When the server drains to completely idle with zero cached prefix pages (e.g. naive cache
+        # or fully evicted radix cache), reclaim monotonic ZipKV overflow slab counters automatically.
+        if (
+            kv is not None
+            and hasattr(kv, "reset_overflow_and_tails")
+            and not self.decode_manager.running_reqs
+            and not self.prefill_manager.pending_list
+        ):
+            evictable = (
+                self.cache_manager.prefix_cache.full_evictable_size
+                if (self.cache_manager.is_hybrid or self.cache_manager.is_swa)
+                else self.cache_manager.prefix_cache.size_info.evictable_size
+            )
+            if evictable == 0:
+                self.engine.stream.synchronize()
+                kv.reset_overflow_and_tails()
 
     def _reply_rebuild(self, request_id: str, status: str, error: str | None = None) -> None:
         # Single source of truth with the rollback snapshot (_current_cache_geometry): mamba is
@@ -842,6 +872,9 @@ class Scheduler(SchedulerIOMixin):
             self._pending_flush = None
             freed = self.cache_manager.flush()
             self.cache_manager.check_integrity()
+            kv = getattr(self.engine, "kv_cache", None)
+            if kv is not None and hasattr(kv, "reset_overflow_and_tails"):
+                kv.reset_overflow_and_tails()
             logger.info_rank0(f"Cache flushed: {freed} prefix-cache tokens freed")
             self._reply_flush(msg.request_id, "ok")
         elif time.monotonic() >= deadline:
@@ -985,6 +1018,14 @@ class Scheduler(SchedulerIOMixin):
 
         if not (getattr(self, "enable_layer_first_prefill", False) or layer_first_prefill_enabled()):
             return False
+        # Must stay strictly in sync with _can_use_layer_first_prefill: under hybrid_radix + GDN,
+        # PrefillManager must keep normal chunking (<= max_extend_tokens) rather than admitting an
+        # unchunked >8K batch that would overflow PLE disk eager staging buffers.
+        if (
+            (self.config.cache_type in {"radix", "hybrid_radix"} or self.cache_manager.is_hybrid)
+            and self.engine.linear_state_pool is not None
+        ):
+            return False
         lm = getattr(self.engine.model, "language_model", self.engine.model)
         inner = getattr(lm, "model", None)
         return inner is not None and hasattr(inner, "hc_count") and hasattr(inner, "layers")
@@ -1042,7 +1083,16 @@ class Scheduler(SchedulerIOMixin):
         if not batch.is_prefill or len(batch.reqs) != 1 or batch.mm_gather_plan:
             return False
         req = batch.reqs[0]
-        if req.cached_len != 0 or req.device_len != req.prompt_len:
+        if (
+            req.cached_len != 0
+            or req.device_len != req.prompt_len
+            or req.device_len <= int(self.prefill_budget)
+            or getattr(req, "mrope_positions_full", None) is not None
+            or (
+                (self.config.cache_type in {"radix", "hybrid_radix"} or self.cache_manager.is_hybrid)
+                and self.engine.linear_state_pool is not None
+            )
+        ):
             return False
         lm = getattr(self.engine.model, "language_model", self.engine.model)
         inner = getattr(lm, "model", None)
