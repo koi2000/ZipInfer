@@ -1,7 +1,7 @@
 site_name: ZipInfer
 site_description: >-
-  Single-GPU lossless-weight LLM, Multimodal, Agent, and DiT inference engine
-  for 27B–335.3 GiB frontier models across 4K–1M contexts.
+  Single-GPU high-fidelity compressed LLM, Multimodal, and Agent inference engine
+  for 27B-335.3 GiB models across 4K-1M contexts.
 site_url: https://koi2000.github.io/ZipInfer/
 repo_url: https://github.com/koi2000/ZipInfer
 repo_name: koi2000/ZipInfer

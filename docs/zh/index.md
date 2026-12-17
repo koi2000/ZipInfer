@@ -4,7 +4,7 @@ title: ZipInfer 中文文档主页
 
 # ZipInfer
 
-**面向单张 RTX 4090 的无损权重存储大模型推理引擎（基于 FreeToken，支持 4K 到 1M 上下文、多模态与 Agent 场景）**
+**面向单张 RTX 4090 的高保真压缩大模型推理引擎（基于 FreeToken，支持 4K 到 1M 上下文、多模态与 Agent 场景）**
 
 <div class="zi-cta">
   <a class="md-button md-button--primary" href="../quickstart/">快速开始</a>
@@ -43,7 +43,7 @@ title: ZipInfer 中文文档主页
 
 ## 我们做的核心改动
 
-1. **0 比特无损存储 (`OS-ZipFloat` / `ZipKV`)**：权重和 KV 体积减少约 28% 到 30% 且逐比特精确还原；CPU 混合侧通过寄存器融合 AVX2 直接解压乘加，配合多 token 冷扫描的非临时预取保护 L3 缓存。
+1. **权重与 KV 紧凑存储 (`OS-ZipFloat` / `ZipKV`)**：权重和 KV 体积减少约 28% 到 30%，无需低比特权重量化，端到端计算仍存在微小数值误差但尽可能保留原始精度；CPU 混合侧通过寄存器融合 AVX2 直接解压乘加，配合多 token 冷扫描的非临时预取保护 L3 缓存。
 2. **闲置 Tensor Core 预填充 (`ZipScale-FP16` / `ZipScale-FP8` / `ZipMP-4Pipe`)**：按块 2 的幂次指数平移进入 4090 满速 FP16 累加单元再排空至 FP32，兼顾预填充算力与数值保真度。
 3. **动态统一显存池 (`UnifiedVMMPool`) 与 Radix 按层扫描**：用 2 MiB CUDA VMM 物理页在固定虚拟地址上动态分配 KV、MoE 槽位与 Prefill 残差，全程 0 次 CUDA Graph 重录，128K 预填充无需反复搬运权重与激活。
 4. **Agent 多轮稀疏预填充与视觉加速**：消除每层清理缓存时的主机同步，冷专家交给 CPU 原地算、热专家走 GPU；支持多轮 Decode 边界状态快照与 ViT 压缩流式搬运。

@@ -2,7 +2,7 @@
 
 # ZipInfer
 
-**面向单张 RTX 4090 的无损权重存储大模型推理引擎（基于 FreeToken，支持 4K 到 1M 上下文、多模态与 Agent 场景）**
+**面向单张 RTX 4090 的高保真压缩大模型推理引擎（基于 FreeToken，支持 4K 到 1M 上下文、多模态与 Agent 场景）**
 
 [![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-0A66C2.svg)](https://koi2000.github.io/ZipInfer/zh/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -26,7 +26,7 @@
 
 - **hybrid 混合模式（需要多核 CPU 协同）**：热专家留在 GPU 显存里算，显存装不下的冷专家由主机多核 CPU 原地计算，免去走 PCIe 搬运。以下 hybrid 数据测于单张 RTX 4090 + 64 核 Threadripper CPU；如果你的主机 CPU 核数较少（例如 8 核或 16 核），hybrid 速度会相应受 CPU 核数与内存带宽影响。
 - **纯 GPU Offload 模式（`0T`，不用 CPU 算 MoE）**：所有专家都在 GPU 上计算，不依赖大核数 CPU，适合普通桌面处理器环境。
-- **精度口径**：权重与 KV 存储（`OS-ZipFloat` / `ZipKV`）严格 0 比特无损，可逐比特还原回原文件；默认 `auto` 模式的预填充阶段使用高保真低精度 Tensor Core（全 248K 词表 KL 散度低于有损 FP8/NVFP4，实机工具调用与 `pytest` 100% 通过），需要确定性计算可切 `ZIPINFER_MODE=deterministic`。
+- **精度口径**：权重与 KV 存储使用 `OS-ZipFloat` / `ZipKV` 紧凑编码（不做低比特权重量化，可精确还原存储权重），默认 `auto` 模式的预填充计算使用低精度 Tensor Core 加速，整体端到端推理仍存在微小数值误差，目标是尽可能保留原始模型的数值精度（全 248K 词表 KL 散度低于有损 FP8/NVFP4，实机工具调用与 `pytest` 100% 通过）；需要确定性计算可切 `ZIPINFER_MODE=deterministic`。
 
 ### 1. hybrid 混合模式（单张 4090 + 多核 CPU 协同，开启视觉）
 
@@ -53,7 +53,7 @@
 
 ## 主要做了哪些改动
 
-1. **权重与 KV 0 比特无损压缩 (`OS-ZipFloat`)**：针对 BF16 指数集中的特点做 3-bit 查表编码，显存、主机内存和 PCIe 搬运量直接少 28% 到 30%，解压与原权重逐比特一致。CPU 混合模式下直接在 AVX2 寄存器里边解边算（比读原生 BF16 还快 1.39 倍），多 token 冷扫描启用 `_MM_HINT_NTA` 保护 L3 缓存。
+1. **权重与 KV 紧凑编码 (`OS-ZipFloat`)**：针对 BF16 指数集中的特点做 3-bit 查表编码，显存、主机内存和 PCIe 搬运量直接少 28% 到 30%，加载时还原回原权重而无需 4-bit 量化。CPU 混合模式下直接在 AVX2 寄存器里边解边算（比读原生 BF16 快 1.39 倍），多 token 冷扫描启用 `_MM_HINT_NTA` 保护 L3 缓存。
 2. **调动 4090 闲置 Tensor Core (`ZipScale-FP16` / `ZipScale-FP8` / `ZipMP-4Pipe`)**：通过按块 2 的幂次指数平移，把数据安全送进 4090 满速的 FP16 累加 Tensor Core（BF16 330T、FP8 660T），算完一小块再汇总到 FP32，消除溢出并显著加快预填充。
 3. **动态统一显存池 (`UnifiedVMMPool`) 与 Radix 下的按层预填充**：基于 2 MiB CUDA VMM 物理页和固定虚拟地址，KV 缓存、MoE 专家缓存和 Prefill 临时残差共享显存池，扩缩容过程零 CUDA Graph 重录，显存不足时冷 KV 页自动溢流到主机内存。同时打通 Radix 缓存下的 Layer-First 扫描，长上下文只需扫一遍权重，且残差留在显存里不走 PCIe。
 4. **面向 Agent 的稀疏预填充与视觉加速**：去掉每层清理缓存时的隐式主机同步，将 CPU/GPU 三路稀疏分流扩展到 FP8 和 BF16（覆盖到 4096 token），让多轮缓存命中的短增量请求不再全量搬运冷专家；Decode 跨 64 token 边界自动写回状态快照；视觉编码器支持无损流式搬运、多图 Varlen 注意力和 256 MB Host LRU 缓存。

@@ -9,7 +9,7 @@ hide:
 # ZipInfer
 
 <p class="zi-subtitle">
-<strong>Single-GPU lossless-weight LLM, Multimodal, and Agent inference engine built on FreeToken.</strong> Runs <strong>27B to 335.3 GiB</strong> BF16/FP8 models across <strong>4K to 1M contexts</strong> on 1× RTX 4090 (24 GiB), with automatic scaling down to 12–16 GiB VRAM and 32–64 GiB host RAM.
+<strong>Single-GPU high-fidelity compressed LLM, Multimodal, and Agent inference engine built on FreeToken.</strong> Runs <strong>27B to 335.3 GiB</strong> BF16/FP8 models across <strong>4K to 1M contexts</strong> on 1× RTX 4090 (24 GiB) without low-bit weight quantization, with automatic scaling down to 12–16 GiB VRAM and 32–64 GiB host RAM.
 </p>
 
 <div class="zi-badges">
@@ -54,7 +54,7 @@ hide:
 
 ## Core Architectural Pillars
 
-Built on the open-source [FreeToken](https://github.com/FlashML-org/FreeToken) runtime, **ZipInfer** stores model weights and KV caches strictly **0-bit lossless** (`OS-ZipFloat`, `~11.47 bits/param`, `-28%` to `-30%` bytes) and unifies nine production-verified subsystems under a **single zero-config knob (`ZIPINFER_MODE=auto | deterministic | off`)**:
+Built on the open-source [FreeToken](https://github.com/FlashML-org/FreeToken) runtime, **ZipInfer** uses compact weight/KV encoding (`OS-ZipFloat`, `~11.47 bits/param`, `-28%` to `-30%` bytes) and high-fidelity Tensor Core kernels to preserve numerical accuracy as closely as possible without low-bit weight quantization, all controlled through a **single knob (`ZIPINFER_MODE=auto | deterministic | off`)**:
 
 <div class="zi-grid">
   <div class="zi-card">
@@ -143,8 +143,7 @@ Built on the open-source [FreeToken](https://github.com/FlashML-org/FreeToken) r
 
 !!! info "Hardware Scope &amp; Precision Transparency"
     - **Hybrid CPU+GPU Mode (`--moe-strategy hybrid`)**: Hybrid runs hot experts on the GPU and computes cold expert misses in-place on the host CPU. Our hybrid numbers were measured on 1× RTX 4090 with a 64-core Threadripper CPU; on desktop CPUs with fewer cores, pure GPU offload (`0T`) is also supported and benchmarked separately in [Benchmarks](BENCHMARKS.md).
-    - **Weight &amp; KV Storage (`OS-ZipFloat` / `ZipKV`)**: Strictly **0-bit lossless** (bit-exact BF16/FP8 restoration).
-    - **Default Compute (`ZIPINFER_MODE=auto`)**: Pairs 0-bit lossless storage with high-fidelity `ZipScale-FP16` / `ZipScale-FP8` Tensor Core prefill (`cos_sim >= 0.9999`, lowest full 248K-vocab $D_{\text{KL}}$ across all baselines). Switch to `ZIPINFER_MODE=deterministic` for 0-ULP batch-invariant `ZipDet` dense prefill, or `ZIPINFER_MODE=off` for unmodified upstream FreeToken.
+    - **Precision Note (`ZIPINFER_MODE=auto`)**: `OS-ZipFloat` / `ZipKV` compress stored weights and KV caches without low-bit weight quantization (~28–30% smaller), while accelerated Tensor Core prefill (`ZipScale-FP16` / `ZipScale-FP8`) still introduces minor numerical differences compared to unaccelerated BF16 reference (preserving numerical accuracy as closely as possible: `cos_sim >= 0.9999`, lowest full 248K-vocab $D_{\text{KL}}$ across baselines). Use `ZIPINFER_MODE=deterministic` for deterministic dense prefill, or `ZIPINFER_MODE=off` for unmodified FreeToken.
     - **`MiniMax-H3` Video DiT**: Accelerated diffusion modes use approximate compute (`mp4_bit_exact=false`, audited with PSNR / SSIM / Audio MAD in [MiniMax-H3 Guide](DIFFUSION_H3.md)).
 
 ---

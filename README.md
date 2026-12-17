@@ -2,7 +2,7 @@
 
 # ZipInfer
 
-**Single-GPU lossless-weight inference engine built on FreeToken (27B–335.3 GiB models, 4K–1M context, Multimodal & Agent serving)**
+**Single-GPU high-fidelity compressed inference engine built on FreeToken (27B–335.3 GiB models, 4K–1M context, Multimodal & Agent serving)**
 
 [![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-0A66C2.svg)](https://koi2000.github.io/ZipInfer/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -14,7 +14,7 @@
 
 </div>
 
-**ZipInfer** is a single-GPU inference engine built on [FreeToken](https://github.com/FlashML-org/FreeToken). It stores model weights and KV caches strictly 0-bit lossless (`OS-ZipFloat` and `ZipKV`, cutting footprint by ~28–30% with zero bit loss) so a single RTX 4090 (24 GiB) can run 52–335.3 GiB BF16/FP8 models across 4K to 1M contexts without lossy 4-bit quantization, while also adapting down to 12–16 GiB VRAM cards and 32–64 GiB host RAM.
+**ZipInfer** is a single-GPU inference engine built on [FreeToken](https://github.com/FlashML-org/FreeToken). It compresses stored weights and KV caches (`OS-ZipFloat` and `ZipKV`, reducing footprint by ~28–30% without low-bit weight quantization) and pairs them with high-fidelity Tensor Core prefill so a single RTX 4090 (24 GiB) can serve 52–335.3 GiB BF16/FP8 models across 4K to 1M contexts while preserving numerical accuracy as closely as possible (note that accelerated end-to-end compute still has minor numerical differences vs. unaccelerated BF16 reference). It also adapts down to 12–16 GiB VRAM cards and 32–64 GiB host RAM.
 
 > **Hardware note on `--moe-strategy hybrid` vs. pure GPU offload (`0T`)**: Hybrid mode computes hot experts on the GPU and runs cold misses on the host multi-core CPU (our hybrid numbers below were measured on 1× RTX 4090 with a 64-core Threadripper CPU, so hybrid decode speed scales with host CPU cores and DRAM bandwidth). On desktop CPUs with fewer cores, use pure GPU offload (`0T`), which is also benchmarked separately below. All optimizations default ON through a single master knob (`ZIPINFER_MODE=auto | deterministic | off`).
 
