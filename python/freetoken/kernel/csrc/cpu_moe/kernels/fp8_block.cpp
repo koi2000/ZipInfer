@@ -137,7 +137,7 @@ void dot_multi_fp8_block_avx2(const uint8_t* w,
   alignas(32) float wo_blk[64];
   int b = 0, k0 = 0;
   for (; k0 + FP8_BLK <= K; k0 += FP8_BLK, ++b) {
-    _mm_prefetch(reinterpret_cast<const char*>(w + k0) + PF_AHEAD, _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(w + k0) + PF_AHEAD, _MM_HINT_NTA);
     for (int j = 0; j < FP8_BLK; j += 32) {
       const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k0 + j));
       const __m256i odd = _mm256_and_si256(_mm256_srai_epi16(v, 1), keep);

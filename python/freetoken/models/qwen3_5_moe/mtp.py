@@ -138,6 +138,10 @@ class Qwen3_5MTPDraft(BaseOP):
         # not the root: it reaches the target's embedding, which the target finalized already
         finalize_quant(draft.fc)
         finalize_quant(draft.layers)
+        if not gguf:
+            from freetoken.spec.mtp.zip_draft import compress_bf16_mtp_draft
+
+            compress_bf16_mtp_draft(draft, device)
         return draft
 
     @property

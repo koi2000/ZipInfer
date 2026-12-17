@@ -30,7 +30,7 @@ def _write_tap(dst: torch.Tensor, col: int, x: torch.Tensor, residual: torch.Ten
     out = dst[: x.shape[0], col * hidden : (col + 1) * hidden]
     if num_streams > 1:
         x = x if residual is None else x + residual
-        out.copy_(x.view(x.shape[0], num_streams, hidden).float().mean(1))
+        out.copy_(x.reshape(x.shape[0], num_streams, hidden).float().mean(1))
     elif residual is None:
         out.copy_(x)
     else:
@@ -89,6 +89,10 @@ class DFlashProposer(Proposer):
     @classmethod
     def adjust_config(cls, config, override) -> None:
         super().adjust_config(config, override)
+        if getattr(config, "spec_adaptive_k", False):
+            raise ValueError(
+                "--spec-adaptive-k is not supported with --speculative-algorithm dflash (DFlash 2 uses a fixed block_size)"
+            )
         if config.speculative_token_map:
             raise ValueError("--speculative-token-map only works with --speculative-algorithm mtp")
         module, name = _draft_entry(config)
@@ -100,7 +104,7 @@ class DFlashProposer(Proposer):
         if archs[:1] != [name]:
             raise ValueError(f"{path}: expected a {name} checkpoint, got architectures {archs}")
         draft, target, arch = cls._draft_config(config), config.model_config, config.hf_config.architectures[0]
-        if draft.num_target_layers != target.num_layers or max(draft.target_layer_ids) >= target.num_layers:
+        if (draft.num_target_layers is not None and draft.num_target_layers != target.num_layers) or max(draft.target_layer_ids) >= target.num_layers:
             raise ValueError(
                 f"{path} reads layers {list(draft.target_layer_ids)} of a {draft.num_target_layers}-layer target, but {arch} has {target.num_layers} layers"
             )
@@ -121,6 +125,29 @@ class DFlashProposer(Proposer):
 
         module, _ = _draft_entry(config)
         return _load_attr(module, "parse_config")(cached_load_hf_config(config.speculative_draft_model_path))
+
+    @classmethod
+    def weight_bytes(cls, config) -> int:
+        """Exact resident VRAM footprint of the DFlash 2 draft weights in ``config.dtype``."""
+        c = cls._draft_config(config)
+        h, inter, num_groups = c.hidden_size, c.intermediate_size, c.hidden_size // c.conv_group_size
+        per_layer = (
+            (c.num_heads + 2 * c.num_kv_heads) * c.head_dim * h
+            + (c.num_heads * c.head_dim) * h
+            + 2 * c.head_dim
+            + 3 * inter * h
+            + 2 * h
+            + 2 * (2 * c.conv_kernel_size * h + 2 * c.conv_kernel_size * num_groups * h)
+        )
+        total_elems = (
+            len(c.target_layer_ids) * h * h
+            + h
+            + c.num_layers * per_layer
+            + h
+            + c.selector_rank * h
+            + 2 * c.vocab_size * c.selector_rank
+        )
+        return total_elems * config.dtype.itemsize
 
     @classmethod
     def budget(cls, config) -> tuple[int, int]:
@@ -162,7 +189,7 @@ class DFlashProposer(Proposer):
         params = sum(t.numel() for t in self.draft.state_dict().values())
         logger.info_rank0(
             f"speculative decoding: DFlash 2 draft {path} resident ({params / 1e6:.0f}M params, {c.num_layers} layers, "
-            f"window {c.window}, block {self.block}, top-{c.selector_top_k} selector, features of target layers {list(self.taps)})"
+            f"window {c.window}, block {self.block}, causal={c.is_causal}, top-{c.selector_top_k} selector, features of target layers {list(self.taps)})"
         )
 
     # ------------------------------------------------------------------ lifecycle
@@ -208,6 +235,9 @@ class DFlashProposer(Proposer):
             return
         ctx, dev, k, top_k = self.ctx, self.ctx.device, self.k, self.draft_config.selector_top_k
         max_bs, dummy = max(bs_list), ctx.dummy_req.table_idx
+        assert max_bs <= self.config.max_running_req, (
+            f"DFlash capture max_bs {max_bs} exceeds max_running_req {self.config.max_running_req}"
+        )
         self._in = (
             torch.zeros(max_bs, dtype=torch.int64, device=dev),                 # bonus
             torch.zeros(max_bs, dtype=torch.int64, device=dev),                 # starts
@@ -253,7 +283,7 @@ class DFlashProposer(Proposer):
         greedy = [r.sampling_params.is_greedy for r in reqs]
         padded = next((b for b in sorted(self._graphs) if b >= bs), None)
         pad = (padded or bs) - bs
-        pin = dict(pin_memory=True)
+        pin = dict(pin_memory=self.device.type == "cuda")
         starts = torch.tensor([r.cached_len for r in reqs] + [0] * pad, dtype=torch.int64, **pin)
         flags = torch.tensor(greedy + [True] * pad, dtype=torch.bool, **pin)
         temps = torch.tensor([1.0 if g else max(r.sampling_params.temperature, 1e-5) for r, g in zip(reqs, greedy)] + [1.0] * pad, dtype=torch.float32, **pin)
@@ -296,7 +326,13 @@ class DFlashProposer(Proposer):
         """Every verify row's context into the ring and the window; the rows past the accepted ones are overwritten by the next block before anything reads them."""
         padded, block = batch.padded_size, self.block
         n = padded * block
-        rows = batch.active_table_idx.repeat_interleave(block)
+        assert n <= self.aux_buf.shape[0], f"DFlash verify rows {n} exceed aux_buf capacity {self.aux_buf.shape[0]}"
+        if batch.active_table_idx is not None:
+            rows = batch.active_table_idx[:padded].to(torch.int64).repeat_interleave(block)
+        else:
+            rows = torch.tensor(
+                [r.table_idx for r in batch.padded_reqs], dtype=torch.int64, pin_memory=self.device.type == "cuda"
+            ).to(self.device, non_blocking=True).repeat_interleave(block)
         slots = None
         if self.window is not None:
             slots = make_device_tensor([gdn_slot(r) for r in batch.padded_reqs], torch.int64, self.device).repeat_interleave(block)

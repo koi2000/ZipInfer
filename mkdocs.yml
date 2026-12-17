@@ -1,0 +1,128 @@
+site_name: ZipInfer
+site_description: >-
+  Single-GPU lossless-weight LLM, Multimodal, Agent, and DiT inference engine
+  for 27B–335.3 GiB frontier models across 4K–1M contexts.
+site_url: https://koi2000.github.io/ZipInfer/
+repo_url: https://github.com/koi2000/ZipInfer
+repo_name: koi2000/ZipInfer
+edit_uri: edit/main/docs/
+copyright: Copyright &copy; 2026 ZipInfer Contributors &middot; Apache-2.0 License
+exclude_docs: |
+  README.md
+
+theme:
+  name: material
+  language: en
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  font:
+    text: Inter
+    code: JetBrains Mono
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - navigation.indexes
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - content.action.edit
+
+plugins:
+  - search
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.betterem
+  - pymdownx.caret
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.mark
+  - pymdownx.smartsymbols
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.tilde
+
+extra_css:
+  - stylesheets/extra.css
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/koi2000/ZipInfer
+      name: ZipInfer on GitHub
+
+nav:
+  - Home:
+      - Overview: index.md
+      - 简体中文主页: zh/index.md
+  - Getting Started:
+      - Installation: install.md
+      - Quickstart: quickstart.md
+      - Hardware Compatibility & Planner: hardware_compatibility.md
+      - Supported Models: models.md
+      - AMD ROCm (WIP): install_amd.md
+  - Architecture:
+      - System Architecture: ARCHITECTURE.md
+      - Lossless OS-ZipFloat & Conversion: MODEL_CONVERSION.md
+      - Speculative Decoding (MTP & DFlash2): SPECULATIVE_DECODING.md
+      - MiniMax-H3 Audio-Video DiT: DIFFUSION_H3.md
+      - GGML Kernels: ggml-kernels.md
+  - Guides & Reference:
+      - Agent & Multimodal Integration: AGENT_INTEGRATION.md
+      - Profiling & Zero-Restart Hot-Reload: PROFILING_AND_HOTRELOAD.md
+      - CLI Reference: cli.md
+      - Environment & Python API: ENV_REFERENCE.md
+  - Benchmarks:
+      - Performance & Accuracy Hub: BENCHMARKS.md
+      - Low-VRAM & RAM Report (E1–E4): EXPERIMENT_PLAN.md
+      - Changelog: changelog.md

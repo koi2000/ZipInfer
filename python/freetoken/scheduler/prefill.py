@@ -151,8 +151,8 @@ class PrefillAdder:
         remain_len = pending_req.input_len - cached_len
         consume_all_budget = (
             allow_full_layer_first
-            and cached_len == 0
             and not pending_req.mm_items
+            and pending_req.mrope_positions_full is None
             and not self.cache_manager.swa_paged
             and remain_len > self.token_budget
         )

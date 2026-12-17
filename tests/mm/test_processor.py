@@ -500,10 +500,13 @@ def test_dsv4_apply_passes_each_block_the_offset_it_lands_at():
     assert second.start == second.offsets[0][0]
     assert first.num_tokens == len(build_image_block(12, 16, first.start)[0])
     assert second.num_tokens == len(build_image_block(12, 16, second.start)[0])
-    # apply fills the embedding slots with each block's content pad id, not the placeholder
+    # apply fills the embedding slots with each block's 62-bit content hash span, not the placeholder
+    from freetoken.mm import mm_pad_span
+
     for item in (first, second):
         lo, hi = item.offsets[0]
-        assert set(out.input_ids[lo:hi].tolist()) == {item.pad_value}
+        assert out.input_ids[lo:hi].tolist() == mm_pad_span(item.hash, hi - lo)
+        assert all(tid >= MM_PAD_SHIFT_VALUE for tid in out.input_ids[lo:hi].tolist())
     assert IMAGE_TOKEN_ID not in out.input_ids.tolist()
 
 

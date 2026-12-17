@@ -74,17 +74,17 @@ def plan_cache_budget(
     assert cache_per_page > 0, "cache_per_page must be positive (owned-KV models unsupported here)"
 
     hi = min(total_experts, max_slots)
+    kv_reserve_bytes = kv_reserve_pages * cache_per_page
+    raw = (budget_bytes - kv_reserve_bytes) // per_expert_bytes
     # Prefill overlap borrows two full expert-layer buffers, so it needs >= 2*num_experts
-    # slots; disable it (and lower the floor) if the cap cannot fit that.
-    overlap = prefill_overlap and hi >= 2 * num_experts
+    # slots; gracefully disable it (and lower the floor to num_experts) if the cap or
+    # available budget cannot fit 2*num_experts alongside kv_reserve_pages.
+    overlap = prefill_overlap and hi >= 2 * num_experts and raw >= 2 * num_experts
     lo = 2 * num_experts if overlap else num_experts
     assert hi >= lo, f"slot cap {hi} below the minimum {lo} slots"
 
-    kv_reserve_bytes = kv_reserve_pages * cache_per_page
     # MoE-priority: reserve KV first, then experts greedily take the remaining budget.
-    raw = (budget_bytes - kv_reserve_bytes) // per_expert_bytes
     moe_cache_size = max(lo, min(raw, hi))
-    # A tiny budget may have forced moe_cache_size below 2*num_experts even with overlap on.
     overlap = overlap and moe_cache_size >= 2 * num_experts
 
     remaining = budget_bytes - moe_cache_size * per_expert_bytes

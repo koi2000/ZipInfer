@@ -116,6 +116,7 @@ class GenDone:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    reasoning_tokens: int = 0
 
 
 GenEvent = ReasoningDelta | ContentDelta | ToolCallStart | ToolCallArgsDelta | ToolCallsDelta | GenDone
@@ -128,6 +129,7 @@ class GenUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
+    reasoning_tokens: int = 0
     timings: dict[str, Any] | None = None
 
 
@@ -142,6 +144,7 @@ class GenResult:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    reasoning_tokens: int = 0
 
 
 def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -181,6 +184,8 @@ def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] 
     if timings.get("draft_n", 0) > 0:
         block["draft_n"] = timings["draft_n"]
         block["draft_n_accepted"] = timings["draft_n_accepted"]
+    if timings.get("vmm_stage") is not None:
+        block["vmm_stage"] = timings["vmm_stage"]
     return block
 
 
@@ -273,9 +278,9 @@ def _render_message(message: dict[str, Any]) -> dict[str, Any]:
         # what the user saw, and every other family reads `content` too.
         if not (m.get("tool_calls") and m.get("content")):
             m.setdefault("thinking", reasoning)
-        if m.get("role") == "assistant" and m.get("content") is None:
-            # gpt-oss templates concatenate message.content unconditionally.
-            m["content"] = ""
+    if m.get("role") == "assistant" and m.get("content") is None:
+        # Strict templates (e.g. gpt-oss / Qwen tool-only assistant turns) concatenate message.content.
+        m["content"] = ""
     tool_calls = m.get("tool_calls")
     if tool_calls:
         rendered = []
@@ -651,6 +656,44 @@ async def generate_full(
         )
 
 
+def _credit_reasoning_tokens(
+    tok_delta: int,
+    reasoning_delta: str,
+    content_delta: str,
+    was_in_reasoning: bool,
+    now_in_reasoning: bool,
+    held_tokens: int,
+) -> tuple[int, int]:
+    """Attribute decoded tokens between reasoning and answer accurately even when a chunk
+    crosses ``</think>`` or partial tag markers are held in the parser buffer.
+
+    Returns ``(credited_reasoning_tokens, updated_held_tokens)``.
+    """
+    if tok_delta <= 0:
+        return 0, held_tokens
+    if reasoning_delta and not content_delta:
+        return tok_delta + held_tokens, 0
+    if content_delta and not reasoning_delta:
+        # Held residue flushed as answer content (not reasoning).
+        return 0, 0
+    if reasoning_delta and content_delta:
+        # Chunk spans the </think> boundary: split proportionally by UTF-8 length, keeping
+        # at least 1 token for content when tok_delta > 1.
+        total_toks = tok_delta + held_tokens
+        r_len = len(reasoning_delta)
+        c_len = len(content_delta)
+        r_toks = round(total_toks * r_len / max(r_len + c_len, 1))
+        if total_toks > 1:
+            r_toks = max(1, min(total_toks - 1, r_toks))
+        else:
+            r_toks = 1 if r_len >= c_len else 0
+        return r_toks, 0
+    # Nothing emitted yet (marker buffered): hold token count until resolved by next delta or flush.
+    if was_in_reasoning or now_in_reasoning:
+        return 0, held_tokens + tok_delta
+    return 0, held_tokens
+
+
 async def _generate_events_impl(
     uid: int, spec: GenSpec, state: Any, usage: GenUsage
 ) -> AsyncIterator[GenEvent]:
@@ -755,6 +798,7 @@ async def _generate_events_impl(
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
+    held_reasoning_tokens = 0
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -766,7 +810,17 @@ async def _generate_events_impl(
             usage.timings = timings
         content_delta = ack.incremental_output
         if reasoning_parser is not None and content_delta:
+            was_in_reasoning = reasoning_parser.in_reasoning
             reasoning_delta, content_delta = reasoning_parser.parse_stream_chunk(content_delta)
+            credited, held_reasoning_tokens = _credit_reasoning_tokens(
+                ack.completion_tokens_delta,
+                reasoning_delta,
+                content_delta,
+                was_in_reasoning,
+                reasoning_parser.in_reasoning,
+                held_reasoning_tokens,
+            )
+            usage.reasoning_tokens += credited
             if reasoning_delta:
                 stripped_reasoning = strip_special_tokens(reasoning_delta, specials)
                 if stripped_reasoning:  # a bare special token must not open a thinking block
@@ -788,6 +842,9 @@ async def _generate_events_impl(
     # trailing partial token) so it is not silently dropped.
     if reasoning_parser is not None:
         flush_reasoning, flush_content = reasoning_parser.flush()
+        if flush_reasoning and held_reasoning_tokens > 0:
+            usage.reasoning_tokens += held_reasoning_tokens
+            held_reasoning_tokens = 0
         if flush_reasoning:
             stripped_reasoning = strip_special_tokens(flush_reasoning, specials)
             if stripped_reasoning:
@@ -846,7 +903,7 @@ async def _generate_events_impl(
     yield GenDone(
         finish_reason, usage.prompt_tokens, usage.completion_tokens,
         matched_stop=engine_matched_stop, cached_tokens=usage.cached_tokens,
-        timings=timings,
+        timings=timings, reasoning_tokens=usage.reasoning_tokens,
     )
 
 
@@ -857,9 +914,12 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     prompt_tokens = 0
     completion_tokens = 0
     cached_tokens = 0
+    reasoning_tokens = 0
     timings: dict[str, Any] | None = None
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
+    stream_rp = _make_reasoning_parser(spec, state)
+    held_reasoning_tokens = 0
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -868,11 +928,28 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         cached_tokens += ack.cached_tokens
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
-        full_content += ack.incremental_output
+        delta_txt = ack.incremental_output
+        if stream_rp is not None and delta_txt:
+            was_r = stream_rp.in_reasoning
+            r_part, c_part = stream_rp.parse_stream_chunk(delta_txt)
+            credited, held_reasoning_tokens = _credit_reasoning_tokens(
+                ack.completion_tokens_delta,
+                r_part,
+                c_part,
+                was_r,
+                stream_rp.in_reasoning,
+                held_reasoning_tokens,
+            )
+            reasoning_tokens += credited
+        full_content += delta_txt
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
             engine_matched_stop = getattr(ack, "matched_stop", None)
             break
+    if stream_rp is not None and held_reasoning_tokens > 0:
+        f_r, _ = stream_rp.flush()
+        if f_r:
+            reasoning_tokens += held_reasoning_tokens
 
     reasoning_text, content_text = _split_reasoning(full_content, spec, state)
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
@@ -895,4 +972,5 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         matched_stop=engine_matched_stop,
         cached_tokens=cached_tokens,
         timings=timings,
+        reasoning_tokens=reasoning_tokens,
     )

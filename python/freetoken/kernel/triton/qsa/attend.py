@@ -416,4 +416,262 @@ def qsa_sparse_paged_attention(
     return out
 
 
-__all__ = ["qsa_sparse_paged_attention"]
+@triton.jit
+def _qsa_prefill_qb4_triton_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    qb_blocks_ptr,
+    positions_ptr,
+    block_table_ptr,
+    out_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_k_page,
+    stride_k_tok,
+    stride_k_head,
+    stride_v_page,
+    stride_v_tok,
+    stride_v_head,
+    stride_qb_row,
+    stride_out_row,
+    stride_out_head,
+    T,
+    seq_len,
+    num_pages,
+    page_table_width,
+    NTOP: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BN_BLKS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+) -> None:
+    """Q_Block=4 sparse paged GQA over decoded BF16 K/V pages.
+
+    Shares one KV load across all 4 queries in a Q_Block (4x fewer KV loads and
+    zero Tensor Core M-padding waste for G=8 M=32 / G=12 M=48) while enforcing
+    exact per-query causal block visibility and exact 0..3-token open causal tails.
+    """
+    qgrp = tl.program_id(0).to(tl.int64)
+    kvh = tl.program_id(1)
+    q_off = qgrp * 4
+
+    row_ids = tl.arange(0, BLOCK_M)
+    M_ACTIVE: tl.constexpr = 4 * GROUP
+    r_in_qb = row_ids // GROUP
+    h_in_g = row_ids % GROUP
+    q_row_idx = q_off + r_in_qb
+    row_valid = (row_ids < M_ACTIVE) & (q_row_idx < T)
+
+    dim_offs = tl.arange(0, HEAD_DIM)
+    first_head = kvh * GROUP
+    q = tl.load(
+        q_ptr
+        + tl.minimum(q_row_idx, T - 1)[:, None] * stride_q_row
+        + (first_head + h_in_g[:, None]) * stride_q_head
+        + dim_offs[None, :],
+        mask=row_valid[:, None],
+        other=0.0,
+    )
+
+    pos_r = tl.load(
+        positions_ptr + tl.minimum(q_row_idx, T - 1),
+        mask=row_valid,
+        other=-1,
+    )
+    vis_r = tl.minimum((pos_r + 1) // 4, seq_len // 4)
+    tstart_r = vis_r * 4
+
+    max_val = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+    norm = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
+
+    BN: tl.constexpr = BN_BLKS * 4
+    blk_offs = tl.arange(0, BN_BLKS)
+    tok_offs = tl.arange(0, BN)
+    sub_t = tok_offs % 4
+    qb_base = qb_blocks_ptr + qgrp * stride_qb_row
+
+    for b0 in range(0, NTOP, BN_BLKS):
+        b_idx = b0 + blk_offs
+        lb = tl.load(qb_base + b_idx, mask=b_idx < NTOP, other=-1)
+        lb_tok = tl.reshape(tl.broadcast_to(lb[:, None], (BN_BLKS, 4)), (BN,))
+        safe_lb = tl.maximum(lb_tok, 0)
+        ltok = safe_lb * 4 + sub_t
+        lp = ltok // 64
+        po = ltok % 64
+        tok_ok = (lb_tok >= 0) & (lp < page_table_width)
+        pp = tl.load(
+            block_table_ptr + tl.minimum(lp, page_table_width - 1),
+            mask=tok_ok,
+            other=-1,
+        )
+        tok_ok &= (pp >= 0) & (pp < num_pages)
+        safe_pp = tl.maximum(pp, 0).to(tl.int64)
+
+        k_tile = tl.load(
+            k_ptr
+            + safe_pp[None, :] * stride_k_page
+            + po[None, :] * stride_k_tok
+            + kvh * stride_k_head
+            + dim_offs[:, None],
+            mask=tok_ok[None, :],
+            other=0.0,
+        )
+        v_tile = tl.load(
+            v_ptr
+            + safe_pp[:, None] * stride_v_page
+            + po[:, None] * stride_v_tok
+            + kvh * stride_v_head
+            + dim_offs[None, :],
+            mask=tok_ok[:, None],
+            other=0.0,
+        )
+
+        valid_mn = tok_ok[None, :] & (lb_tok[None, :] < vis_r[:, None]) & row_valid[:, None]
+        scores = tl.dot(q, k_tile) * scale_log2
+        scores = tl.where(valid_mn, scores, -1.0e20)
+        tile_max = tl.max(scores, axis=1)
+        has_any = tile_max > -1.0e19
+        next_max = tl.where(has_any, tl.maximum(max_val, tile_max), max_val)
+        alpha = tl.where(has_any, tl.math.exp2(max_val - next_max), 1.0)
+        probs = tl.where(valid_mn, tl.math.exp2(scores - next_max[:, None]), 0.0)
+        acc = tl.dot(probs.to(v_tile.dtype), v_tile, acc=acc * alpha[:, None])
+        norm = norm * alpha + tl.sum(probs, axis=1)
+        max_val = next_max
+
+    # Exact per-query open causal tail (0..3 tokens per query; <=7 unique tokens across Q_Block=4).
+    pos0 = tl.load(positions_ptr + tl.minimum(q_off, T - 1))
+    vis0 = tl.minimum((pos0 + 1) // 4, seq_len // 4)
+    base_tpos = vis0 * 4
+    tail_offs = tl.arange(0, 16)
+    gpos = base_tpos + tail_offs
+    tlp = gpos // 64
+    tpo = gpos % 64
+    t_ok = (gpos >= 0) & (gpos < seq_len) & (tlp < page_table_width)
+    tpp = tl.load(
+        block_table_ptr + tl.minimum(tlp, page_table_width - 1),
+        mask=t_ok,
+        other=-1,
+    )
+    t_ok &= (tpp >= 0) & (tpp < num_pages)
+    safe_tpp = tl.maximum(tpp, 0).to(tl.int64)
+
+    kt = tl.load(
+        k_ptr
+        + safe_tpp[None, :] * stride_k_page
+        + tpo[None, :] * stride_k_tok
+        + kvh * stride_k_head
+        + dim_offs[:, None],
+        mask=t_ok[None, :],
+        other=0.0,
+    )
+    vt = tl.load(
+        v_ptr
+        + safe_tpp[:, None] * stride_v_page
+        + tpo[:, None] * stride_v_tok
+        + kvh * stride_v_head
+        + dim_offs[None, :],
+        mask=t_ok[:, None],
+        other=0.0,
+    )
+    t_valid_mn = (
+        t_ok[None, :]
+        & row_valid[:, None]
+        & (gpos[None, :] >= tstart_r[:, None])
+        & (gpos[None, :] <= pos_r[:, None])
+    )
+    t_scores = tl.dot(q, kt) * scale_log2
+    t_scores = tl.where(t_valid_mn, t_scores, -1.0e20)
+    t_max = tl.max(t_scores, axis=1)
+    t_any = t_max > -1.0e19
+    next_max = tl.where(t_any, tl.maximum(max_val, t_max), max_val)
+    alpha = tl.where(t_any, tl.math.exp2(max_val - next_max), 1.0)
+    t_probs = tl.where(t_valid_mn, tl.math.exp2(t_scores - next_max[:, None]), 0.0)
+    acc = tl.dot(t_probs.to(vt.dtype), vt, acc=acc * alpha[:, None])
+    norm = norm * alpha + tl.sum(t_probs, axis=1)
+
+    out_vals = tl.where(norm[:, None] > 0.0, acc / tl.maximum(norm[:, None], 1.0e-20), 0.0)
+    tl.store(
+        out_ptr
+        + tl.minimum(q_row_idx, T - 1)[:, None] * stride_out_row
+        + (first_head + h_in_g[:, None]) * stride_out_head
+        + dim_offs[None, :],
+        out_vals,
+        mask=row_valid[:, None],
+    )
+
+
+def qsa_sparse_paged_attention_qb4(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    qb_blocks: torch.Tensor,
+    positions: torch.Tensor,
+    block_table_1d: torch.Tensor,
+    seq_len: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Q_Block=4 sparse paged GQA over decoded BF16/FP16 K/V pages (single-request prefill)."""
+    T, nq, hd = q.shape
+    num_pages, page_size, nkv, k_hd = k_cache.shape
+    assert page_size == 64 and k_hd == hd and v_cache.shape == k_cache.shape
+    assert nq % nkv == 0 and q.dtype == k_cache.dtype == v_cache.dtype
+    assert qb_blocks.dtype == torch.int32 and positions.dtype == torch.int32 and block_table_1d.dtype == torch.int32
+    assert q.stride(2) == k_cache.stride(3) == v_cache.stride(3) == 1
+    assert qb_blocks.stride(1) == 1 and positions.stride(0) == 1 and block_table_1d.stride(0) == 1
+    if out is None:
+        out = torch.empty_like(q)
+    assert out.shape == q.shape and out.dtype == q.dtype and out.stride(2) == 1
+    if T == 0:
+        return out
+
+    group = nq // nkv
+    num_qblocks = (T + 3) // 4
+    assert qb_blocks.shape[0] == num_qblocks
+    block_m = triton.next_power_of_2(4 * group)
+    # SM89 L0-tuned configs (Qwen4-35B G=8: 3.15x-3.67x; Qwen3.8 G=12: 2.06x-2.10x; 0 smem overflow!)
+    if group <= 8:
+        if seq_len >= 65536:
+            bn_blks, num_warps, num_stages = 16, 8, 2
+        else:
+            bn_blks, num_warps, num_stages = 8, 4, 1
+    else:
+        bn_blks, num_warps, num_stages = 8, 4, 2
+
+    _qsa_prefill_qb4_triton_kernel[(num_qblocks, nkv)](
+        q,
+        k_cache,
+        v_cache,
+        qb_blocks,
+        positions,
+        block_table_1d,
+        out,
+        q.stride(0),
+        q.stride(1),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        v_cache.stride(2),
+        qb_blocks.stride(0),
+        out.stride(0),
+        out.stride(1),
+        T,
+        int(seq_len),
+        num_pages,
+        block_table_1d.shape[0],
+        NTOP=qb_blocks.shape[1],
+        GROUP=group,
+        BLOCK_M=block_m,
+        BN_BLKS=bn_blks,
+        HEAD_DIM=hd,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return out
+
+
+__all__ = ["qsa_sparse_paged_attention", "qsa_sparse_paged_attention_qb4"]

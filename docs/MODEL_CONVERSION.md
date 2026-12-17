@@ -4,7 +4,7 @@
 
 This guide explains:
 1. When conversion happens automatically vs. offline.
-2. How to use [`scripts/convert_to_zipfloat.py`](../scripts/convert_to_zipfloat.py) for MoE and Dense checkpoints (GPU or CPU-only).
+2. How to use [`scripts/convert_to_zipfloat.py`](https://github.com/koi2000/ZipInfer/blob/main/scripts/convert_to_zipfloat.py) for MoE and Dense checkpoints (GPU or CPU-only).
 3. Exact `OS-ZipFloat` byte layout used by both CUDA and CPU codecs.
 4. Optional FreeToken FTW fast-load checkpoint conversion.
 
@@ -47,12 +47,11 @@ CUDA_VISIBLE_DEVICES="" python scripts/convert_to_zipfloat.py \
 **Resume & partial layer ranges:**
 Every layer is written atomically (`layer_XX_{gu,dn}.bin.tmp` → `layer_XX_{gu,dn}.bin`). If a run is interrupted, re-running the exact same command skips already-completed layers. You can also encode subsets via `--layers 0-19`.
 
-When serving, point `FREETOKEN_Q38_ZIP_BF16_CACHE_DIR` at the same `--cache-dir`:
+When serving, point `ZIPINFER_CACHE_DIR` at the same `--cache-dir` (no per-kernel env vars needed under default `ZIPINFER_MODE=auto`):
 
 ```bash
-FREETOKEN_Q38_ZIP_BF16_MOE=1 \
-FREETOKEN_Q38_ZIP_BF16_CACHE_DIR=~/.cache/freetoken/zf_bf16_cache \
-ft serve /path/to/Qwen4-35B-A3B --mem-ratio 0.85 --moe-strategy offload
+ZIPINFER_CACHE_DIR=~/.cache/freetoken/zf_bf16_cache \
+ft serve /path/to/Qwen4-35B-A3B --mem-ratio 0.85 --moe-strategy hybrid --moe-cache-auto
 ```
 
 ### (b) Lossless Dense BF16 Compression (`--mode dense`) & Restoration (`--decompress`)

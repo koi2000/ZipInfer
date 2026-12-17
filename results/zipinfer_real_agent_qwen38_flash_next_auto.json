@@ -1,0 +1,504 @@
+{
+  "model": "Qwen3.8-Flash-Next",
+  "mode": "auto",
+  "base_url": "http://127.0.0.1:19191",
+  "timestamp_utc": "2026-12-15T19:41:04Z",
+  "git_head": "ae062c8fedf0dc5cba60e5df3fd6498d1c852252",
+  "git_dirty": true,
+  "S1_bfcl": {
+    "suite": "S1_BFCL_ToolCalling_LongSystemPrefix",
+    "passed": 11,
+    "total": 12,
+    "accuracy_pct": 91.7,
+    "system_prompt_tokens": 12857,
+    "cold_turn0_ttft_ms": 15014.8,
+    "mean_cached_turn_ttft_ms": 700.24,
+    "cached_prefix_speedup_x": 21.44,
+    "tasks": [
+      {
+        "id": "bfcl_01_single_read",
+        "category": "single_tool",
+        "passed": false,
+        "prompt_tokens": 12857,
+        "cached_tokens": 0,
+        "actual_prefill_tokens": 12857,
+        "client_ttft_ms": 15014.8,
+        "client_decode_tps": 32.2,
+        "tool_calls": [
+          "read_file"
+        ]
+      },
+      {
+        "id": "bfcl_02_typed_deploy",
+        "category": "typed_params",
+        "passed": true,
+        "prompt_tokens": 12865,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 65,
+        "client_ttft_ms": 724.01,
+        "client_decode_tps": 30.46,
+        "tool_calls": [
+          "deploy_service"
+        ]
+      },
+      {
+        "id": "bfcl_03_parallel_weather",
+        "category": "parallel_tools",
+        "passed": true,
+        "prompt_tokens": 12855,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 55,
+        "client_ttft_ms": 677.38,
+        "client_decode_tps": 29.49,
+        "tool_calls": [
+          "get_weather",
+          "get_weather"
+        ]
+      },
+      {
+        "id": "bfcl_04_parallel_mixed",
+        "category": "parallel_tools",
+        "passed": true,
+        "prompt_tokens": 12873,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 73,
+        "client_ttft_ms": 775.3,
+        "client_decode_tps": 29.31,
+        "tool_calls": [
+          "query_metrics",
+          "fetch_logs"
+        ]
+      },
+      {
+        "id": "bfcl_05_nested_array",
+        "category": "array_params",
+        "passed": true,
+        "prompt_tokens": 12860,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 60,
+        "client_ttft_ms": 691.91,
+        "client_decode_tps": 28.15,
+        "tool_calls": [
+          "create_ticket"
+        ]
+      },
+      {
+        "id": "bfcl_06_irrelevance_math",
+        "category": "irrelevance_rejection",
+        "passed": true,
+        "prompt_tokens": 12861,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 61,
+        "client_ttft_ms": 687.32,
+        "client_decode_tps": 27.74,
+        "tool_calls": []
+      },
+      {
+        "id": "bfcl_07_irrelevance_concept",
+        "category": "irrelevance_rejection",
+        "passed": true,
+        "prompt_tokens": 12861,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 61,
+        "client_ttft_ms": 698.79,
+        "client_decode_tps": 29.39,
+        "tool_calls": []
+      },
+      {
+        "id": "bfcl_08_grep_bool",
+        "category": "typed_params",
+        "passed": true,
+        "prompt_tokens": 12857,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 57,
+        "client_ttft_ms": 678.82,
+        "client_decode_tps": 30.06,
+        "tool_calls": [
+          "grep_search"
+        ]
+      },
+      {
+        "id": "bfcl_09_sql_query",
+        "category": "single_tool",
+        "passed": true,
+        "prompt_tokens": 12861,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 61,
+        "client_ttft_ms": 702.08,
+        "client_decode_tps": 30.09,
+        "tool_calls": [
+          "sql_query"
+        ]
+      },
+      {
+        "id": "bfcl_10_cron_schedule",
+        "category": "typed_params",
+        "passed": true,
+        "prompt_tokens": 12860,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 60,
+        "client_ttft_ms": 698.68,
+        "client_decode_tps": 28.66,
+        "tool_calls": [
+          "schedule_job"
+        ]
+      },
+      {
+        "id": "bfcl_11_git_diff",
+        "category": "single_tool",
+        "passed": true,
+        "prompt_tokens": 12855,
+        "cached_tokens": 12800,
+        "actual_prefill_tokens": 55,
+        "client_ttft_ms": 668.13,
+        "client_decode_tps": 29.72,
+        "tool_calls": [
+          "git_diff"
+        ]
+      },
+      {
+        "id": "bfcl_12_multiturn_chain",
+        "category": "multiturn_tool_chain",
+        "passed": true,
+        "turn1_ttft_ms": 809.14,
+        "turn1_cached": 12800,
+        "turn1_prompt": 12884,
+        "turn2_ttft_ms": 641.14,
+        "turn2_cached": 12864,
+        "turn2_prompt": 12951,
+        "turn2_actual_prefill": 87
+      }
+    ]
+  },
+  "S2_swe_agent": {
+    "suite": "S2_Interactive_SWE_CodingAgent_Anthropic",
+    "passed": 3,
+    "total": 3,
+    "pass_at_1_pct": 100.0,
+    "message_start_usage_populated": "16/16",
+    "repos": [
+      {
+        "id": "swe_01_rate_limiter",
+        "pytest_passed": true,
+        "turns": 5,
+        "mean_prev_turn_cache_retention_pct": 96.9,
+        "turns_telemetry": [
+          {
+            "turn": 0,
+            "prompt_tokens": 571,
+            "cached_tokens": 0,
+            "actual_prefill_tokens": 571,
+            "completion_tokens": 47,
+            "client_ttft_ms": 1579.5,
+            "client_decode_tps": 31.78,
+            "msg_start_input_tokens": 571,
+            "msg_start_cache_read": null,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 1,
+            "prompt_tokens": 643,
+            "cached_tokens": 576,
+            "actual_prefill_tokens": 67,
+            "completion_tokens": 81,
+            "client_ttft_ms": 520.27,
+            "client_decode_tps": 29.9,
+            "msg_start_input_tokens": 67,
+            "msg_start_cache_read": 576,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 1134,
+            "cached_tokens": 704,
+            "actual_prefill_tokens": 430,
+            "completion_tokens": 1012,
+            "client_ttft_ms": 1210.0,
+            "client_decode_tps": 30.85,
+            "msg_start_input_tokens": 430,
+            "msg_start_cache_read": 704,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 2167,
+            "cached_tokens": 2112,
+            "actual_prefill_tokens": 55,
+            "completion_tokens": 36,
+            "client_ttft_ms": 574.76,
+            "client_decode_tps": 28.84,
+            "msg_start_input_tokens": 55,
+            "msg_start_cache_read": 2112,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 4,
+            "prompt_tokens": 2241,
+            "cached_tokens": 2176,
+            "actual_prefill_tokens": 65,
+            "completion_tokens": 295,
+            "client_ttft_ms": 598.8,
+            "client_decode_tps": 29.71,
+            "msg_start_input_tokens": 65,
+            "msg_start_cache_read": 2176,
+            "stop_reason": "end_turn"
+          }
+        ]
+      },
+      {
+        "id": "swe_02_lru_ttl_cache",
+        "pytest_passed": true,
+        "turns": 5,
+        "mean_prev_turn_cache_retention_pct": 95.3,
+        "turns_telemetry": [
+          {
+            "turn": 0,
+            "prompt_tokens": 576,
+            "cached_tokens": 512,
+            "actual_prefill_tokens": 64,
+            "completion_tokens": 54,
+            "client_ttft_ms": 540.24,
+            "client_decode_tps": 29.69,
+            "msg_start_input_tokens": 64,
+            "msg_start_cache_read": 512,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 1,
+            "prompt_tokens": 884,
+            "cached_tokens": 576,
+            "actual_prefill_tokens": 308,
+            "completion_tokens": 43,
+            "client_ttft_ms": 1057.93,
+            "client_decode_tps": 28.65,
+            "msg_start_input_tokens": 308,
+            "msg_start_cache_read": 576,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 1179,
+            "cached_tokens": 896,
+            "actual_prefill_tokens": 283,
+            "completion_tokens": 339,
+            "client_ttft_ms": 988.1,
+            "client_decode_tps": 29.9,
+            "msg_start_input_tokens": 283,
+            "msg_start_cache_read": 896,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 1539,
+            "cached_tokens": 1472,
+            "actual_prefill_tokens": 67,
+            "completion_tokens": 56,
+            "client_ttft_ms": 656.09,
+            "client_decode_tps": 28.39,
+            "msg_start_input_tokens": 67,
+            "msg_start_cache_read": 1472,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 4,
+            "prompt_tokens": 1633,
+            "cached_tokens": 1536,
+            "actual_prefill_tokens": 97,
+            "completion_tokens": 353,
+            "client_ttft_ms": 734.2,
+            "client_decode_tps": 30.6,
+            "msg_start_input_tokens": 97,
+            "msg_start_cache_read": 1536,
+            "stop_reason": "end_turn"
+          }
+        ]
+      },
+      {
+        "id": "swe_03_graph_topo",
+        "pytest_passed": true,
+        "turns": 6,
+        "mean_prev_turn_cache_retention_pct": 97.1,
+        "turns_telemetry": [
+          {
+            "turn": 0,
+            "prompt_tokens": 569,
+            "cached_tokens": 512,
+            "actual_prefill_tokens": 57,
+            "completion_tokens": 49,
+            "client_ttft_ms": 509.75,
+            "client_decode_tps": 31.49,
+            "msg_start_input_tokens": 57,
+            "msg_start_cache_read": 512,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 1,
+            "prompt_tokens": 641,
+            "cached_tokens": 576,
+            "actual_prefill_tokens": 65,
+            "completion_tokens": 79,
+            "client_ttft_ms": 523.96,
+            "client_decode_tps": 30.67,
+            "msg_start_input_tokens": 65,
+            "msg_start_cache_read": 576,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 1063,
+            "cached_tokens": 704,
+            "actual_prefill_tokens": 359,
+            "completion_tokens": 620,
+            "client_ttft_ms": 1104.83,
+            "client_decode_tps": 30.89,
+            "msg_start_input_tokens": 359,
+            "msg_start_cache_read": 704,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 1702,
+            "cached_tokens": 1664,
+            "actual_prefill_tokens": 38,
+            "completion_tokens": 82,
+            "client_ttft_ms": 442.79,
+            "client_decode_tps": 29.91,
+            "msg_start_input_tokens": 38,
+            "msg_start_cache_read": 1664,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 4,
+            "prompt_tokens": 1822,
+            "cached_tokens": 1728,
+            "actual_prefill_tokens": 94,
+            "completion_tokens": 188,
+            "client_ttft_ms": 713.06,
+            "client_decode_tps": 32.26,
+            "msg_start_input_tokens": 94,
+            "msg_start_cache_read": 1728,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 5,
+            "prompt_tokens": 2314,
+            "cached_tokens": 1984,
+            "actual_prefill_tokens": 330,
+            "completion_tokens": 634,
+            "client_ttft_ms": 1164.47,
+            "client_decode_tps": 31.0,
+            "msg_start_input_tokens": 330,
+            "msg_start_cache_read": 1984,
+            "stop_reason": "end_turn"
+          }
+        ]
+      }
+    ]
+  },
+  "S3_multimodal": {
+    "suite": "S3_Multimodal_VisionAgent_ImageCache_ViTBatch",
+    "passed": 8,
+    "total": 8,
+    "accuracy_pct": 100.0,
+    "tasks": {
+      "V1_dashboard_to_tool": {
+        "passed": true,
+        "cold_ttft_ms": 7558.95,
+        "args": {
+          "incident_code": "ERR-7429-OMEGA",
+          "service": "billing-worker",
+          "rate_limit": 512
+        }
+      },
+      "V1_t2_image_radix_hit": {
+        "passed": true,
+        "t2_ttft_ms": 891.22,
+        "cached_tokens": 1984,
+        "prompt_tokens": 2127
+      },
+      "V1_lru_encoder_cache_hit": {
+        "passed": true,
+        "lru_ttft_ms": 1630.56,
+        "cached_tokens": 0
+      },
+      "V1_anti_alias_modified_img": {
+        "passed": true,
+        "ttft_ms": 1640.19,
+        "reply": "\n\nERR-9183-DELTA"
+      },
+      "V2_traceback_png_to_pytest": {
+        "passed": true,
+        "turns": 4
+      },
+      "V3_barchart_anomaly_qa": {
+        "passed": true,
+        "ttft_ms": 1644.79,
+        "reply": "\n\nThe latency spike occurs at node **N4**, with an exact latency of **890 ms**.\n\nThis is the clear outlier in the chart:"
+      },
+      "V4_multi_image_3x_vit_batch": {
+        "passed": true,
+        "ttft_ms_3imgs": 1756.55,
+        "prompt_tokens": 734,
+        "reply": "\n\n1. KEY-ALPHA-101\n2. KEY-BETA-202\n3. KEY-GAMMA-303"
+      },
+      "V5_openai_tool_role_image": {
+        "passed": true,
+        "ttft_ms": 1216.86,
+        "reply": "\n\nThe screenshot of region **US-EAST** has been captured. The KEY code is:\n\n**KEY-ALPHA-101**"
+      }
+    }
+  },
+  "S4_real_clis": {
+    "suite": "S4_Real_ClaudeCode_and_CodexCLI_Multimodal_E2E",
+    "claude_code": {
+      "cli_version": "2.1.197 (Claude Code)",
+      "exit_code": 0,
+      "subtype": "success",
+      "num_turns": 8,
+      "wall_ms": 70885.4,
+      "ocr_code_matched": true,
+      "pytest_passed": true,
+      "usage": {
+        "input_tokens": 2607,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 12416,
+        "output_tokens": 1409,
+        "server_tool_use": {
+          "web_search_requests": 0,
+          "web_fetch_requests": 0
+        },
+        "service_tier": "standard",
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 0,
+          "ephemeral_5m_input_tokens": 0
+        },
+        "inference_geo": "",
+        "iterations": [],
+        "speed": "standard"
+      },
+      "passed": true
+    },
+    "codex_cli": {
+      "cli_version": "codex-cli 0.171.0",
+      "exit_code": 0,
+      "wall_ms": 58980.6,
+      "ocr_code_matched": true,
+      "pytest_passed": true,
+      "turn_usages": [
+        {
+          "input_tokens": 25785,
+          "cached_input_tokens": 20352,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 1372,
+          "reasoning_output_tokens": 351
+        }
+      ],
+      "reasoning_tokens_reported": true,
+      "passed": true
+    }
+  },
+  "server_vmhwm_mib": 176799.0,
+  "gpu_used_mib": 24047,
+  "total_eval_wall_s": 409.91,
+  "server_boot_s": 281.0
+}

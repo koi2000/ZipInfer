@@ -17,6 +17,7 @@ def fused_experts_fp8_block(
     hidden_states, gate_up, gate_up_scale, down, down_scale,
     topk_weights, topk_ids, num_experts, activation="silu",
     apply_router_weight_on_input=False, act_alpha=1.0, act_limit=float("inf"),
+    has_masked_routes: bool = False,
 ):
     """Prefill: W8A8 fused grouped GEMM over the materialized-layer banks
     (``[num_experts, ...]``, position == expert id)."""
@@ -26,6 +27,7 @@ def fused_experts_fp8_block(
     return fused_experts_fp8_blockscale(
         hidden_states, gate_up, gate_up_scale, down, down_scale,
         topk_weights, topk_ids, num_experts, activation, act_alpha, act_limit,
+        has_masked_routes=has_masked_routes,
     )
 
 

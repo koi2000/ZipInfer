@@ -34,7 +34,9 @@ _LAYER_KEY = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
 def zipmp_swap_enabled() -> bool:
-    return os.environ.get(ZIPMP_SWAP_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+    from freetoken.zip_config import dense_swap_zip_enabled
+
+    return dense_swap_zip_enabled()
 
 
 def _select_zf_blk(k: int) -> int | None:
@@ -222,7 +224,13 @@ class DenseLayerSwapper:
         zf_ext = None
         _LinearTPImpl = None
         if self._zipmp_swap:
-            from freetoken.kernel.zipmp import zipmp_linear_from_zf, zipmp_min_m, zipmp_peel_frac, zipmp_zf_gemv
+            from freetoken.kernel.zipmp import (
+                zf_tc_small_m_supported,
+                zipmp_linear_from_zf,
+                zipmp_min_m,
+                zipmp_peel_frac,
+                zipmp_zf_gemv,
+            )
             from freetoken.layers.linear import _LinearTPImpl as _LTP
             from freetoken.models.qwen4_exp.zip_mega_q38 import load_zip_mega_ext
             zf_ext = load_zip_mega_ext()
@@ -231,16 +239,25 @@ class DenseLayerSwapper:
             min_m = zipmp_min_m()
 
             def _make_swap_zf_fwd(n_dim: int, k_dim: int, blk_sz: int):
+                has_tc = zf_tc_small_m_supported(k_dim, blk_sz)
+
                 def _swap_zf_fwd(op_self, x: torch.Tensor) -> torch.Tensor:
                     zf_gpu = getattr(op_self, "_swap_zf_gpu", None)
                     assert zf_gpu is not None, "ZipMP swapper did not bind _swap_zf_gpu before layer forward"
+                    orig_shape = x.shape
                     T = int(x.numel() // k_dim)
                     bias = getattr(op_self, "bias", None)
                     if T == 1:
                         return zipmp_zf_gemv(x, zf_gpu, n_dim, k_dim, blk_sz, bias)
+                    if 2 <= T <= 16 and has_tc and bias is None:
+                        y = torch.empty((T, n_dim), dtype=x.dtype, device=x.device)
+                        zf_ext.zf_tc_gemm_small_m(x.reshape(T, k_dim).contiguous(), zf_gpu, y, n_dim, k_dim)
+                        return y.reshape(*orig_shape[:-1], n_dim)
                     if T >= min_m:
                         return zipmp_linear_from_zf(x, zf_gpu, n_dim, k_dim, blk_sz, bias, peel_frac=peel_f)
-                    w_tmp = torch.empty((n_dim, k_dim), dtype=torch.bfloat16, device=x.device)
+                    from freetoken.kernel.zipscale import _get_shared_bf16_scratch
+
+                    w_tmp = _get_shared_bf16_scratch(x.device, n_dim * k_dim).view(n_dim, k_dim)
                     zf_ext.zf_decode_to_bf16(zf_gpu, w_tmp, blk_sz)
                     return F.linear(x, w_tmp, bias)
                 return _swap_zf_fwd

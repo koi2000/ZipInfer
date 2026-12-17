@@ -94,6 +94,7 @@ class Scheduler(SchedulerIOMixin):
                 None,
             ) or getattr(self.engine.kv_cache, "sliding_window_size", None),
             radix_lookahead=self.spec is not None and self.spec.radix_lookahead,
+            vmm_controller=getattr(self.engine, "vmm_controller", None),
         )
         token_headroom = config.decode_rows_per_req - 1
         self.decode_manager = DecodeManager(config.page_size, token_headroom=token_headroom)
@@ -106,6 +107,8 @@ class Scheduler(SchedulerIOMixin):
             keep_images_whole=self._bidirectional_mm,
             token_headroom=token_headroom,
         )
+        if getattr(self.engine, "vmm_controller", None) is not None:
+            self.engine.vmm_controller.set_protected_pages_provider(self._active_kv_pages)
 
         # some alias for easy access
         self.finished_reqs: Set[Req] = set()
@@ -129,6 +132,13 @@ class Scheduler(SchedulerIOMixin):
         self._pending_rebuild: CacheRebuildBackendMsg | None = None
         # A /v1/cache/flush waiting for the idle safe point, with its time.monotonic() deadline.
         self._pending_flush: Tuple[FlushCacheBackendMsg, float] | None = None
+        self._dev_hotreload = None
+        self._preparing_reqs: list[Req] = []
+        if not config.offline_mode and os.environ.get("ZIPINFER_DEV_HOTRELOAD", "").strip().lower() in ("1", "true", "yes", "on"):
+            from freetoken.dev_hotreload import DevHotReloadController
+
+            self._dev_hotreload = DevHotReloadController(self.engine)
+            self._dev_hotreload.start_socket_listener()
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_ids = load_eos_token_ids(config.model_path, self.tokenizer)
         self.toolcall_anchor_id = None
@@ -173,10 +183,67 @@ class Scheduler(SchedulerIOMixin):
                 self.moe_telemetry.snapshot()
             return self.engine.moe_offload_cache.decode_stats_line()
 
+    def _active_kv_pages(self) -> set[int]:
+        """Return physical page IDs owned by currently running / prefilling / chunked requests (for VMM protection)."""
+        pages: set[int] = set()
+        ps = self.config.page_size
+        pt = self.engine.page_table
+        prep_list = getattr(self, "_preparing_reqs", ())
+        prep_ids = {id(r) for r in prep_list}
+        seen_tidx: set[int] = set()
+
+        def _collect(req, length: int) -> None:
+            tidx = int(getattr(req, "table_idx", -1))
+            if tidx < 0 or length <= 0 or tidx in seen_tidx:
+                return
+            seen_tidx.add(tidx)
+            n_p = (length + ps - 1) // ps
+            locs = pt[tidx, : n_p * ps : ps].detach().to("cpu").tolist()
+            if ps >= 4:
+                pages.update(int(x) // ps for x in locs)
+            else:
+                pages.update(int(x) for x in locs)
+
+        # Requests currently inside allocate_paged: protect all pages ALREADY written into page_table (:cached_len).
+        # Newly allocated pages for this chunk are unioned in UnifiedVMMController.on_kv_pages_allocated().
+        for req in prep_list:
+            _collect(req, int(getattr(req, "cached_len", 0)))
+        for req in self.decode_manager.running_reqs:
+            length = int(getattr(req, "cached_len", 0)) if id(req) in prep_ids else int(getattr(req, "device_len", 0))
+            _collect(req, length)
+        # In-flight chunked prefills waiting in PrefillManager.pending_list for their next chunk
+        for pr in getattr(self.prefill_manager, "pending_list", ()):
+            creq = getattr(pr, "chunked_req", None)
+            if creq is not None:
+                _collect(creq, int(getattr(creq, "cached_len", 0)))
+        return pages
+
+    def _active_kv_page_count(self) -> int:
+        """O(B) host-only count of KV pages held by active running/chunked requests (0 GPU sync)."""
+        ps = self.config.page_size
+        tot = 0
+        for req in self.decode_manager.running_reqs:
+            dlen = int(getattr(req, "device_len", 0))
+            if dlen > 0:
+                tot += (dlen + ps - 1) // ps
+        for pr in getattr(self.prefill_manager, "pending_list", ()):
+            creq = getattr(pr, "chunked_req", None)
+            if creq is not None:
+                clen = max(int(getattr(creq, "cached_len", 0)), int(getattr(creq, "device_len", 0)))
+                if clen > 0:
+                    tot += (clen + ps - 1) // ps
+        if ps < 4:
+            # Convert token count to 64-token VMM chunks for ZipMHAKVCache
+            tot = (tot + 63) // 64
+        return tot
+
     def run_when_idle(self) -> None:
         """Called when the scheduler is idle to perform background tasks."""
         logger.info_rank0("Scheduler is idle, waiting for new reqs...")
         self.cache_manager.check_integrity()
+        vmm_ctrl = getattr(getattr(self, "engine", None), "vmm_controller", None)
+        if vmm_ctrl is not None:
+            vmm_ctrl.maybe_reclaim_kv_to_moe(0, is_idle=True)
 
     @torch.inference_mode()
     def rebuild_cache(
@@ -237,14 +304,17 @@ class Scheduler(SchedulerIOMixin):
         # before the message loop is what makes the check airtight: the batch launched later
         # this iteration can only be probed by messages of the NEXT iteration, which sees it here.
         self._last_data = last_data
-        blocking = not (
-            last_data is not None  # don't block if we have a batch to be processed
-            or self.prefill_manager.runnable
-            or self.decode_manager.runnable
-            or self._pending_rebuild is not None  # a queued rebuild to drain toward + execute
-            or self._pending_flush is not None  # a deferred flush to run at idle or time out
+        dev_hr = getattr(self, "_dev_hotreload", None)
+        idle_now = (
+            last_data is None
+            and not self.prefill_manager.runnable
+            and not self.decode_manager.runnable
+            and self._pending_rebuild is None
+            and self._pending_flush is None
         )
-        for msg in self.receive_msg(blocking=blocking):
+        blocking = idle_now and (dev_hr is None)
+        msgs = self.receive_msg(blocking=blocking)
+        for msg in msgs:
             self._process_one_msg(msg)
 
         # Execute a queued cache rebuild once the scheduler is fully idle (the safe point):
@@ -254,6 +324,12 @@ class Scheduler(SchedulerIOMixin):
             self.prefill_manager.runnable or self.decode_manager.runnable
         ):
             self._execute_pending_rebuild()
+        if dev_hr is not None and last_data is None and not (
+            self.prefill_manager.runnable or self.decode_manager.runnable
+        ):
+            # When completely idle with no incoming scheduler messages, sleep up to 10 ms on
+            # the Unix socket select() so hot-reload RPCs wake immediately without busy-spinning.
+            dev_hr.poll_once(0.01 if (idle_now and not msgs) else 0.0)
         self._check_pending_flush()
 
         # Order this iteration's host->device token_pool copies (issued on ``self.stream``
@@ -285,13 +361,16 @@ class Scheduler(SchedulerIOMixin):
         return ongoing_data
 
     def normal_loop(self) -> None:
-        blocking = not (
+        dev_hr = getattr(self, "_dev_hotreload", None)
+        idle_now = not (
             self.prefill_manager.runnable
             or self.decode_manager.runnable
             or self._pending_rebuild is not None  # a queued rebuild to execute at idle
             or self._pending_flush is not None  # a deferred flush to run at idle or time out
         )
-        for msg in self.receive_msg(blocking=blocking):
+        blocking = idle_now and (dev_hr is None)
+        msgs = self.receive_msg(blocking=blocking)
+        for msg in msgs:
             self._process_one_msg(msg)
 
         # Non-overlap mode has no last_data to drain; execute a queued rebuild as soon as
@@ -301,6 +380,10 @@ class Scheduler(SchedulerIOMixin):
             self.prefill_manager.runnable or self.decode_manager.runnable
         ):
             self._execute_pending_rebuild()
+        if dev_hr is not None and not (
+            self.prefill_manager.runnable or self.decode_manager.runnable
+        ):
+            dev_hr.poll_once(0.01 if (idle_now and not msgs) else 0.0)
         self._check_pending_flush()
 
         forward_input = self._schedule_next_batch()
@@ -335,6 +418,8 @@ class Scheduler(SchedulerIOMixin):
                 data = self.overlap_loop(data)
 
     def shutdown(self) -> None:
+        if getattr(self, "_dev_hotreload", None) is not None:
+            self._dev_hotreload.close()
         torch.cuda.synchronize(self.device)
         self.sync_all_ranks()
         self.engine.shutdown()
@@ -347,7 +432,7 @@ class Scheduler(SchedulerIOMixin):
         _, next_tokens_cpu, copy_done = output[:3]
         copy_done.synchronize()
         # Host-side overflow guard before committing any token or KV metadata.
-        _kv_chk = getattr(self.engine.kv_cache, "check_overflow_bounds", None)
+        _kv_chk = getattr(getattr(getattr(self, "engine", None), "kv_cache", None), "check_overflow_bounds", None)
         if _kv_chk is not None:
             _kv_chk()
         # tokens are on the host from here: the per-request timings' token stamps
@@ -410,6 +495,24 @@ class Scheduler(SchedulerIOMixin):
                         self.cache_manager.cache_req(req, finished=False)
 
         self.finished_reqs = new_finished_reqs
+        vmm_ctrl = getattr(getattr(self, "engine", None), "vmm_controller", None)
+        any_finished = any(getattr(m, "finished", False) for m in reply)
+        vmm_stage_snap = (
+            self.engine.vmm_pool_status(include_moe_hit_rate=any_finished)
+            if vmm_ctrl is not None
+            else None
+        )
+        if vmm_ctrl is not None:
+            active_pages = self._active_kv_page_count()
+            is_idle_now = (not self.decode_manager.running_reqs) and (not self.prefill_manager.runnable)
+            vmm_ctrl.maybe_reclaim_kv_to_moe(active_pages, is_idle=is_idle_now)
+        vmm_post_snap = (
+            self.engine.vmm_pool_status(include_moe_hit_rate=False)
+            if vmm_ctrl is not None
+            else None
+        )
+        if vmm_post_snap is not None and vmm_stage_snap is not None and "moe_hit_rate" in vmm_stage_snap:
+            vmm_post_snap["moe_hit_rate"] = vmm_stage_snap["moe_hit_rate"]
         # Stamp each reply with the post-batch KV page occupancy so the frontend (shell
         # status bar) can show live KV usage without a separate query.
         used, total = self._kv_usage_pages()
@@ -427,6 +530,10 @@ class Scheduler(SchedulerIOMixin):
                 m.swa_used_tokens = swa_used
                 m.swa_total_tokens = swa_total
                 m.gpu_mem_bytes = mem
+                if vmm_post_snap is not None:
+                    m.vmm_status = vmm_post_snap
+                if m.finished and m.timings is not None and vmm_stage_snap is not None:
+                    m.timings["vmm_stage"] = vmm_stage_snap
         self.status_reporter.report_batch(
             batch,
             running_reqs=len(self.decode_manager.running_reqs),
@@ -728,7 +835,7 @@ class Scheduler(SchedulerIOMixin):
         # page_table[req.table_idx], so free the table entry after).
         old_slot = int(req.table_idx)
         self.cache_manager.cache_req(req, finished=True)
-        kv = getattr(self.engine, "kv_cache", None)
+        kv = getattr(getattr(self, "engine", None), "kv_cache", None)
         if kv is not None:
             # Clear per-request uncompressed tail / open-page buffers before returning the slot so
             # subsequent requests reusing old_slot never inherit stale partial-block state.
@@ -872,6 +979,9 @@ class Scheduler(SchedulerIOMixin):
             self._pending_flush = None
             freed = self.cache_manager.flush()
             self.cache_manager.check_integrity()
+            vmm_ctrl = getattr(getattr(self, "engine", None), "vmm_controller", None)
+            if vmm_ctrl is not None:
+                vmm_ctrl.maybe_reclaim_kv_to_moe(0, is_idle=True, force=True)
             kv = getattr(self.engine, "kv_cache", None)
             if kv is not None and hasattr(kv, "reset_overflow_and_tails"):
                 kv.reset_overflow_and_tails()
@@ -971,7 +1081,11 @@ class Scheduler(SchedulerIOMixin):
                 req.widen_pending(batch.rows_per_req - 1)
         # Polymorphic page allocation: DSV4 allocates window pages + cmp/idx blocks into its
         # slot maps; the generic manager allocates KV pages into the page table.
-        self.cache_manager.allocate_paged(batch.reqs)
+        self._preparing_reqs = list(batch.reqs)
+        try:
+            self.cache_manager.allocate_paged(batch.reqs)
+        finally:
+            self._preparing_reqs = []
         if batch.phase == "verify":
             # the drafts run on the GPU while the host builds this batch's metadata below
             self.spec.propose_into(batch.reqs, self.token_pool)
@@ -983,13 +1097,15 @@ class Scheduler(SchedulerIOMixin):
         input_mapping = _make_input_tuple(batch, self.device)
         write_mapping = None if batch.phase == "verify" else _make_write_tuple(batch, self.device)
         batch.out_loc = self.engine.page_table[input_mapping]
-        if self.engine.linear_backend is not None:
-            self.engine.linear_backend.prepare_metadata(batch)
-        if not batch.is_prefill:
-            # This batch's padded per-row page-table rows. Backends that snapshot the table for
-            # a captured replay (DSV4) read them in prepare_metadata / prepare_for_replay.
-            batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
-        self.engine.attn_backend.prepare_metadata(batch)
+        is_lf = self._can_use_layer_first_prefill(batch)
+        if not is_lf:
+            if self.engine.linear_backend is not None:
+                self.engine.linear_backend.prepare_metadata(batch)
+            if not batch.is_prefill:
+                # This batch's padded per-row page-table rows. Backends that snapshot the table for
+                # a captured replay (DSV4) read them in prepare_metadata / prepare_for_replay.
+                batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
+            self.engine.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
             sample_args=sample_args,
@@ -1018,26 +1134,22 @@ class Scheduler(SchedulerIOMixin):
 
         if not (getattr(self, "enable_layer_first_prefill", False) or layer_first_prefill_enabled()):
             return False
-        # Must stay strictly in sync with _can_use_layer_first_prefill: under hybrid_radix + GDN,
-        # PrefillManager must keep normal chunking (<= max_extend_tokens) rather than admitting an
-        # unchunked >8K batch that would overflow PLE disk eager staging buffers.
-        if (
-            (self.config.cache_type in {"radix", "hybrid_radix"} or self.cache_manager.is_hybrid)
-            and self.engine.linear_state_pool is not None
-        ):
+        engine = getattr(self, "engine", None)
+        if engine is None:
             return False
-        lm = getattr(self.engine.model, "language_model", self.engine.model)
+        lm = getattr(engine.model, "language_model", engine.model)
         inner = getattr(lm, "model", None)
         return inner is not None and hasattr(inner, "hc_count") and hasattr(inner, "layers")
 
     def _schedule_next_batch(self) -> ForwardInput | None:
         # TODO: support other policies: e.g. DECODE first
-        batch = (
-            self.prefill_manager.schedule_next_batch(
-                self.prefill_budget, allow_layer_first=self._supports_layer_first_prefill()
+        if self._supports_layer_first_prefill():
+            batch = self.prefill_manager.schedule_next_batch(
+                self.prefill_budget, allow_layer_first=True
             )
-            or self.decode_manager.schedule_next_batch()
-        )
+        else:
+            batch = self.prefill_manager.schedule_next_batch(self.prefill_budget)
+        batch = batch or self.decode_manager.schedule_next_batch()
         if batch is None:
             return None
         forward_input = self._prepare_batch(batch)
@@ -1070,33 +1182,22 @@ class Scheduler(SchedulerIOMixin):
     def _can_use_layer_first_prefill(self, batch: Batch) -> bool:
         """Optional single-request layer-first prefill dispatch eligibility check.
 
-        Activates only when explicitly enabled (``enable_layer_first_prefill`` or
-        ``FREETOKEN_Q38_LAYER_FIRST_PREFILL=1``) on a fresh unchunked single-request
-        prefill whose model exposes the hyper-connection layer-first layout.
-        Multi-request batches (``B_req > 1``) and chunked/cached requests remain on
-        ``PrefillManager``'s standard ``engine.forward_batch`` path.
+        Activates on a single-request prefill whose remaining extend exceeds
+        ``prefill_budget`` (both fresh prompts and partial HybridRadixCache hits)
+        for models exposing the hyper-connection layer-first layout.
         """
-        from freetoken.models.qwen4_exp.layer_first_prefill import layer_first_prefill_enabled
-
-        if not (getattr(self, "enable_layer_first_prefill", False) or layer_first_prefill_enabled()):
+        if not self._supports_layer_first_prefill():
             return False
         if not batch.is_prefill or len(batch.reqs) != 1 or batch.mm_gather_plan:
             return False
         req = batch.reqs[0]
         if (
-            req.cached_len != 0
-            or req.device_len != req.prompt_len
-            or req.device_len <= int(self.prefill_budget)
+            req.device_len != req.prompt_len
+            or req.extend_len <= int(self.prefill_budget)
             or getattr(req, "mrope_positions_full", None) is not None
-            or (
-                (self.config.cache_type in {"radix", "hybrid_radix"} or self.cache_manager.is_hybrid)
-                and self.engine.linear_state_pool is not None
-            )
         ):
             return False
-        lm = getattr(self.engine.model, "language_model", self.engine.model)
-        inner = getattr(lm, "model", None)
-        return inner is not None and hasattr(inner, "hc_count") and hasattr(inner, "layers")
+        return True
 
     def _forward_layer_first_single_req(
         self, batch: Batch, sample_args: BatchSamplingArgs
@@ -1122,6 +1223,8 @@ class Scheduler(SchedulerIOMixin):
                 else int(req.table_idx)
             ),
             spec_runner=self.spec,
+            start_offset=int(req.cached_len),
+            outer_req=req,
         )
         req.complete_one()
         next_tokens_gpu = self.engine.sampler.sample(last_logits[:1], sample_args).to(torch.int32)
@@ -1134,8 +1237,10 @@ class Scheduler(SchedulerIOMixin):
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
         batch.input_ids = self.token_pool[input_mapping]
-        if self.toolcall_anchor_id is not None and not batch.is_prefill:
-            self.cache_manager.snapshot_toolcall_anchor(batch.reqs)
+        if not batch.is_prefill:
+            if self.toolcall_anchor_id is not None:
+                self.cache_manager.snapshot_toolcall_anchor(batch.reqs)
+            self.cache_manager.snapshot_decode_boundary(batch.reqs)
         if batch.phase == "verify":
             return self.spec.verify_step(batch, sample_args)
         if self._can_use_layer_first_prefill(batch):

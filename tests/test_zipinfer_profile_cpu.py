@@ -52,8 +52,9 @@ def test_dense_vram_scaling_12_16_24():
     p16 = resolve_zipinfer_plan(m, HostHardware(vram_gib=16, host_ram_gib=64, sm_count=76), target_ctx=16384, concurrency=2)
     p12 = resolve_zipinfer_plan(m, HostHardware(vram_gib=12, host_ram_gib=32, sm_count=46), target_ctx=4096, concurrency=1)
 
-    assert p24.env["FREETOKEN_ZIPMP_MODE"] == "zipscale"
-    assert p24.env["FREETOKEN_ZIPMP_STREAM_LOAD"] == "1"
+    assert p24.env["ZIPINFER_MODE"] == "auto"
+    assert p24.env["ZIPINFER_GREEN_PD"] == "80:48"
+    assert len(p24.env) <= 4, f"Too many env vars emitted: {p24.env}"
     assert "FREETOKEN_ZIP_L2_PERSIST" not in p24.env  # opt-in only!
     p24_l2 = resolve_zipinfer_plan(m, HostHardware(vram_gib=24, host_ram_gib=128), target_ctx=4096, concurrency=1, enable_l2_persist=True)
     assert p24_l2.env["FREETOKEN_ZIP_L2_PERSIST"] == "1"
@@ -70,6 +71,9 @@ def test_moe_low_vram_and_constrained_ram_and_1m_context():
     p_4k = resolve_zipinfer_plan(m, HostHardware(vram_gib=24, host_ram_gib=256, cpu_cores=64), target_ctx=4096, concurrency=1)
     assert p_4k.moe_strategy == "hybrid"
     assert p_4k.kv_tier == "vram_zip"
+    assert p_4k.env["ZIPINFER_MODE"] == "auto"
+    assert p_4k.env["ZIPINFER_KV_TIER"] == "vram_zip"
+    assert len(p_4k.env) <= 3, f"Expected minimal env vars, got {p_4k.env}"
     assert p_4k.spec_recommended is True
     assert "FREETOKEN_ZIP_L2_PERSIST" not in p_4k.env
     assert "--moe-cache-auto" in p_4k.cli_flags
@@ -77,9 +81,8 @@ def test_moe_low_vram_and_constrained_ram_and_1m_context():
 
     p_1m = resolve_zipinfer_plan(m, HostHardware(vram_gib=24, host_ram_gib=256, cpu_cores=64), target_ctx=1048576, concurrency=1)
     assert p_1m.kv_tier == "host_zip"
-    assert p_1m.env["FREETOKEN_Q38_LAYER_FIRST_PREFILL"] == "1"
-    assert p_1m.env["FREETOKEN_Q38_TC_PAGEMAX"] == "1"
-    assert p_1m.env["FREETOKEN_Q38_ZIP_ACT"] == "1"
+    assert p_1m.env["ZIPINFER_MODE"] == "auto"
+    assert p_1m.env["ZIPINFER_KV_TIER"] == "host_zip"
 
     p_low = resolve_zipinfer_plan(m, HostHardware(vram_gib=16, host_ram_gib=64, sm_count=76, cpu_cores=16), target_ctx=65536, concurrency=8, enable_green_pd=True)
     assert p_low.moe_strategy == "offload"
@@ -91,13 +94,12 @@ def test_moe_low_vram_and_constrained_ram_and_1m_context():
 def test_datacenter_deterministic_and_byteweave_generic():
     m = _q38_flash()
     p_h100 = resolve_zipinfer_plan(m, HostHardware(vram_gib=80, host_ram_gib=512, sm_count=132, compute_capability=(9, 0)), target_ctx=65536, concurrency=4, cache_dir="memory")
-    assert p_h100.env["FREETOKEN_ZIPMP_MODE"] == "dualspw_g256"
-    assert p_h100.env["FREETOKEN_Q38_ZIP_BF16_MOE"] == "1"
-    assert p_h100.env["FREETOKEN_Q38_ZIP_BF16_CACHE_DIR"] == "memory"
+    assert p_h100.env["ZIPINFER_MODE"] == "auto"
+    assert p_h100.env["ZIPINFER_CACHE_DIR"] == "memory"
+    assert any("ZipMP-4Pipe" in w for w in p_h100.warnings)
 
     p_det = resolve_zipinfer_plan(_q4_moe(), HostHardware(vram_gib=24, host_ram_gib=128), deterministic=True, multimodal=False)
-    assert p_det.env["FREETOKEN_ZIPMP_MODE"] == "zipdet"
-    assert p_det.env["FREETOKEN_ZIPMP_MOE"] == "0"
+    assert p_det.env["ZIPINFER_MODE"] == "deterministic"
     assert p_det.moe_strategy == "offload"
     assert "--router-batch-invariant" in p_det.cli_flags
     assert "--text-model-only" in p_det.cli_flags
@@ -145,8 +147,7 @@ def test_launcher_dry_run_redacts_api_key_and_respects_flags():
         assert "super-secret-token-12345" not in out, "API key leaked in --dry-run JSON!"
         data = json.loads(out)
         assert "***" in data["cmd"]
-        assert data["env"]["FREETOKEN_ZIPMP_MODE"] == "zipdet"
-        assert data["env"]["FREETOKEN_ZIPMP_MOE"] == "0"
+        assert data["env"]["ZIPINFER_MODE"] == "deterministic"
         assert "FREETOKEN_ZIP_L2_PERSIST" not in data["env"]
 
 
@@ -190,11 +191,107 @@ def test_launcher_build_launch_env_overrides_stale_env_and_trust_default():
     )
     assert out_env["CUDA_VISIBLE_DEVICES"] == "1"
     assert out_env["FREETOKEN_ZIP_L2_PERSIST"] == "0", out_env["FREETOKEN_ZIP_L2_PERSIST"]
-    assert out_env["FREETOKEN_ZIPMP"] == "1"
-    assert out_env["FREETOKEN_ZIPMP_MODE"] == "zipdet"
-    assert out_env["FREETOKEN_ZIPMP_MOE"] == "0"
-    assert out_env["FREETOKEN_Q38_ZIP_DENSE"] == "1"
-    assert "FREETOKEN_ZIPMP_MOE_SUPERBATCH" not in out_env
+    assert out_env["ZIPINFER_MODE"] == "deterministic"
+    for scrubbed in ("FREETOKEN_ZIPMP_MODE", "FREETOKEN_ZIPMP_MOE", "FREETOKEN_Q38_ZIP_DENSE", "FREETOKEN_ZIPMP_MOE_SUPERBATCH"):
+        assert scrubbed not in out_env, f"Stale legacy env var {scrubbed} was not scrubbed!"
+
+
+def test_embed_weights_auto_resolution_cpu():
+    """Verify U5: embed_weights='auto' resolves to 'host' for untied MoE offload under ZIPINFER_MODE=auto
+    and stays 'gpu' under ZIPINFER_MODE=off, tied embeddings, dense models, or explicit override."""
+    import os
+    from types import SimpleNamespace
+    from freetoken.engine.engine import _adjust_config
+
+    def _make_cfg(*, embed_weights="auto", is_moe=True, moe_strategy="hybrid", tied=False):
+        mc = SimpleNamespace(
+            model_type="qwen4_moe",
+            is_moe=is_moe,
+            num_layers=40,
+            num_moe_layers=40 if is_moe else 0,
+            num_experts=256 if is_moe else 0,
+            num_experts_per_tok=8 if is_moe else 0,
+            expert_quant="none",
+            tie_word_embeddings=tied,
+            single_stream_only=False,
+            dsv4_args=None,
+            dsv41_args=None,
+            has_swa_attention=False,
+            has_linear_attention=False,
+            hidden_act="silu",
+            rotary_config=None,
+        )
+        return SimpleNamespace(
+            model_config=mc,
+            embed_weights=embed_weights,
+            moe_strategy=moe_strategy,
+            attention_backend="triton",
+            page_size=1,
+            max_running_req=4,
+            max_seq_len=4096,
+            cuda_graph_max_bs=4,
+            cuda_graph_bs=None,
+            moe_cache_size=0,
+            moe_cache_rate=None,
+            moe_cache_mem=None,
+            moe_cache_auto=True,
+            moe_cpu_layers=None,
+            moe_prefill_hit_d2d=False,
+            moe_prefill_overlap=True,
+            online_quant=None,
+            use_dummy_weight=False,
+            num_token_override=None,
+            num_page_override=None,
+            speculative_algorithm=None,
+            cache_type="radix",
+        )
+
+    prev = os.environ.get("ZIPINFER_MODE")
+    try:
+        os.environ["ZIPINFER_MODE"] = "auto"
+        c_auto = _make_cfg(embed_weights="auto", is_moe=True, moe_strategy="hybrid", tied=False)
+        _adjust_config(c_auto)
+        assert c_auto.embed_weights == "host", f"Expected host under auto, got {c_auto.embed_weights}"
+
+        c_tied = _make_cfg(embed_weights="auto", is_moe=True, moe_strategy="hybrid", tied=True)
+        _adjust_config(c_tied)
+        assert c_tied.embed_weights == "gpu"
+
+        c_dense = _make_cfg(embed_weights="auto", is_moe=False, moe_strategy="auto", tied=False)
+        _adjust_config(c_dense)
+        assert c_dense.embed_weights == "gpu"
+
+        c_explicit = _make_cfg(embed_weights="gpu", is_moe=True, moe_strategy="hybrid", tied=False)
+        _adjust_config(c_explicit)
+        assert c_explicit.embed_weights == "gpu"
+
+        os.environ["ZIPINFER_MODE"] = "off"
+        c_off = _make_cfg(embed_weights="auto", is_moe=True, moe_strategy="hybrid", tied=False)
+        _adjust_config(c_off)
+        assert c_off.embed_weights == "gpu", f"Expected gpu under off, got {c_off.embed_weights}"
+    finally:
+        if prev is None:
+            os.environ.pop("ZIPINFER_MODE", None)
+        else:
+            os.environ["ZIPINFER_MODE"] = prev
+
+
+def test_zipscale_fp8_mode_gate_cpu():
+    """Verify ZipScale-FP8 is strictly gated under ZIPINFER_MODE (off/deterministic -> False, 0 new env vars)."""
+    import os
+    from freetoken.zip_config import zipscale_fp8_enabled
+
+    prev = os.environ.get("ZIPINFER_MODE")
+    try:
+        os.environ["ZIPINFER_MODE"] = "off"
+        assert zipscale_fp8_enabled() is False
+        os.environ["ZIPINFER_MODE"] = "deterministic"
+        assert zipscale_fp8_enabled() is False
+    finally:
+        if prev is None:
+            os.environ.pop("ZIPINFER_MODE", None)
+        else:
+            os.environ["ZIPINFER_MODE"] = prev
 
 
 if __name__ == "__main__":
@@ -203,4 +300,6 @@ if __name__ == "__main__":
     test_datacenter_deterministic_and_byteweave_generic()
     test_launcher_dry_run_redacts_api_key_and_respects_flags()
     test_launcher_build_launch_env_overrides_stale_env_and_trust_default()
+    test_embed_weights_auto_resolution_cpu()
+    test_zipscale_fp8_mode_gate_cpu()
     print("[PASS] All ZipInfer hardware auto-compatibility, multimodal, agent, redaction, env-precedence & trust tests passed!")

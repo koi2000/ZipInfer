@@ -1,0 +1,14 @@
+{
+  "model": "Qwen3.8-Flash-Next",
+  "mode": "off",
+  "status": "OOM_INIT",
+  "error": "AssertionError: cache budget too small: minimum plan (moe=1024 slots, kv=384 pages) needs 10689183744 B > budget 10536003998 B",
+  "protocol": {
+    "memory_ratio": 0.9,
+    "kv_reserve_tokens": 24576,
+    "max_running_req": 4,
+    "moe_strategy": "hybrid",
+    "moe_cache_auto": true,
+    "ple_backend": "disk"
+  }
+}

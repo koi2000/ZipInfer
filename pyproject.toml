@@ -10,12 +10,12 @@ build-backend = "setuptools.build_meta"
 name = "freetoken"
 # Single source of truth: python/freetoken/version.py (read via the attr directive below).
 dynamic = ["version"]
-description = "Local MoE-offload LLM inference runtime with OpenAI- and Anthropic-compatible APIs"
+description = "Single-GPU lossless-weight LLM, Multimodal, Agent, and DiT inference runtime built on FreeToken"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-authors = [{ name = "FlashML Team" }]
+authors = [{ name = "ZipInfer Contributors" }, { name = "FlashML Team" }]
 # No License:: classifier: setuptools>=77 rejects mixing one with the SPDX string above.
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -65,9 +65,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/FlashML-org/FreeToken"
-Repository = "https://github.com/FlashML-org/FreeToken"
-Issues = "https://github.com/FlashML-org/FreeToken/issues"
+Homepage = "https://github.com/koi2000/ZipInfer"
+Documentation = "https://koi2000.github.io/ZipInfer/"
+Repository = "https://github.com/koi2000/ZipInfer"
+Issues = "https://github.com/koi2000/ZipInfer/issues"
 
 [project.scripts]
 ft = "freetoken.cli:main"
@@ -75,6 +76,7 @@ zipinfer = "freetoken.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=6.0"]
+docs = ["mkdocs>=1.6", "mkdocs-material>=9.5", "pymdown-extensions>=10.7"]
 # Native fused-kernel packages. Without them the runtime falls back to the pure-Triton
 # kernels in freetoken.kernel.triton (and the 'triton' attention backend). Install
 # `freetoken[accel]` for the full native fast path.

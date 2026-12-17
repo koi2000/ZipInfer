@@ -198,7 +198,12 @@ class DFlash2DraftModel(BaseOP):
                 k_norms=self._k_norms, cos_sin=dflash_ring.cos_sin, positions=positions, rows=token_rows,
                 ring_k=dflash_ring.k, ring_v=dflash_ring.v, layer0=i, eps=c.rms_norm_eps,
             )
-            o = attn.o_proj.forward(ring_attention(q, dflash_ring.k, dflash_ring.v, i, rows, starts, c.window, scale, dflash_ring.workspace))
+            o = attn.o_proj.forward(
+                ring_attention(
+                    q, dflash_ring.k, dflash_ring.v, i, rows, starts, c.window, scale, dflash_ring.workspace,
+                    is_causal=c.is_causal,
+                )
+            )
             o = layer.attention_conv.finish(o, conv, block)
             h, residual = layer.post_attention_layernorm.forward(o, residual)
             h, conv = layer.mlp_conv.prepare(h, block)
@@ -209,6 +214,20 @@ class DFlash2DraftModel(BaseOP):
 
     def compute_candidates(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The target head's top-K token ids and their fp32 logits over ``hidden [..., H]``, best first, so a tie in the walk takes the first."""
-        vals, ids = self._top_k(self._lm_head.logits(hidden.reshape(-1, hidden.shape[-1])), self.config.selector_top_k)
+        flat = hidden.reshape(-1, hidden.shape[-1])
+        top_k = self.config.selector_top_k
+        # OS-ZipFloat LM heads run SM89 TC small-M for T <= 32 (graph-safe, zero host syncs,
+        # single-pass B=4 DFlash2 block=8!) and fall back to chunked decode for T > 32.
+        # Top-K is row-independent, so <= 32-row chunking is 100% lossless and graph-safe.
+        if getattr(self._lm_head, "_zf_lm", None) is not None and flat.shape[0] > 32:
+            vals_parts, ids_parts = [], []
+            for start in range(0, flat.shape[0], 32):
+                v_i, id_i = self._top_k(self._lm_head.logits(flat[start : start + 32]), top_k)
+                vals_parts.append(v_i)
+                ids_parts.append(id_i)
+            vals = torch.cat(vals_parts, dim=0)
+            ids = torch.cat(ids_parts, dim=0)
+        else:
+            vals, ids = self._top_k(self._lm_head.logits(flat), top_k)
         shape = hidden.shape[:-1] + (-1,)
         return ids.long().view(shape), vals.float().view(shape)

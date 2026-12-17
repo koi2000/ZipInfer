@@ -1,61 +1,108 @@
-# Quick start
+# Quickstart
 
-Assumes FreeToken is installed — see [install.md](install.md).
+Assumes ZipInfer is installed — see [Installation](install.md).
 
-## Launch a server
+ZipInfer provides a **zero-configuration default experience** (`ZIPINFER_MODE=auto`): all lossless `OS-ZipFloat` / `ZipKV` codecs, `UnifiedVMMPool`, Layer-First + `HybridRadixCache`, 3-Way heavy-tail sparse prefill, SM89 Tensor-Core prefill (`ZipScale-FP16`/`ZipScale-FP8`/`ZipMP-4Pipe`), ViT streaming compression, and Agent protocol fixes activate automatically with no manual per-kernel flags.
 
-```bash
-ft serve --model ~/models/Qwen3.6-35B-A3B
-```
+---
 
-`--model` also takes a Hugging Face repo id or a local `.gguf` file ([GGUF](models.md#gguf)). Everything else — dtype, attention
-and MoE backends, cache sizes, tool-call and reasoning parsers — resolves from
-the checkpoint and the GPU; see [cli.md](cli.md) for the flags. The server is
-ready when the log reaches `API server is ready to serve on 127.0.0.1:1919`.
+## 1. Launch a Server
 
-## Send a request
+=== "Auto-Planner Launcher (Recommended)"
 
-Check what is being served:
+    ```bash
+    # Automatically configures VRAM (12/16/24 GiB), Host RAM (32-512 GiB), and 4K-1M context
+    python scripts/zipinfer_launch.py \
+      --model /path/to/Qwen4-35B-A3B \
+      --host 127.0.0.1 --port 1919 \
+      --ctx 131072 --concurrency 4
+    ```
+
+=== "Direct CLI (`Qwen3.8-Flash-Next-FP8`)"
+
+    ```bash
+    python -m freetoken \
+      --model-path /path/to/Qwen3.8-Flash-Next-FP8 \
+      --host 127.0.0.1 --port 1919 \
+      --moe-strategy hybrid --moe-cache-auto \
+      --num-tokens 131072 --max-running-req 4 \
+      --mm-encoder-weights host \
+      --tool-call-parser auto --reasoning-parser auto
+    ```
+
+=== "With Speculative Decode (`MTP k=1`)"
+
+    ```bash
+    # Full-chain Verify CUDA Graph (0 graph skips, up to 109.9 tok/s B=1 on Qwen4-35B)
+    python -m freetoken \
+      --model-path /path/to/Qwen4-35B-A3B \
+      --host 127.0.0.1 --port 1919 \
+      --moe-strategy hybrid --moe-cache-auto \
+      --num-tokens 131072 --max-running-req 4 \
+      --speculative-algorithm mtp --speculative-num-steps 1
+    ```
+
+The server is ready when the log prints `API server is ready to serve on 127.0.0.1:1919`.
+
+---
+
+## 2. Send a Request (OpenAI or Anthropic API)
+
+Check the served model ID:
 
 ```bash
 curl http://127.0.0.1:1919/v1/models
 ```
 
-Then use that id as the `model` field:
+=== "OpenAI `/v1/chat/completions`"
+
+    ```bash
+    curl http://127.0.0.1:1919/v1/chat/completions \
+      -H 'Content-Type: application/json' \
+      -d '{
+        "model": "Qwen4-35B-A3B",
+        "messages": [{"role": "user", "content": "Explain CUDA Virtual Memory Management in 3 bullets."}],
+        "max_tokens": 256,
+        "stream": true
+      }'
+    ```
+
+=== "Anthropic `/v1/messages`"
+
+    ```bash
+    curl http://127.0.0.1:1919/v1/messages \
+      -H 'Content-Type: application/json' \
+      -H 'x-api-key: zipinfer-local' \
+      -H 'anthropic-version: 2023-06-01' \
+      -d '{
+        "model": "Qwen4-35B-A3B",
+        "max_tokens": 256,
+        "messages": [{"role": "user", "content": "Write an iterative binary search in Python."}]
+      }'
+    ```
+
+---
+
+## 3. Chat in the Terminal or Connect Coding Agents
 
 ```bash
-curl http://127.0.0.1:1919/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "Qwen3.6-35B-A3B",
-    "messages": [{"role": "user", "content": "What is a Mixture-of-Experts model?"}],
-    "max_tokens": 256,
-    "stream": true
-  }'
+# Built-in terminal chat TUI
+zipinfer shell --server http://127.0.0.1:1919
+
+# One-click coding agent launchers (native OpenAI / Responses / Anthropic + Vision)
+zipinfer launch claude   --server http://127.0.0.1:1919
+zipinfer launch codex    --server http://127.0.0.1:1919
+zipinfer launch opencode --server http://127.0.0.1:1919
 ```
 
-FreeToken serves the OpenAI API (`/v1/chat/completions`, `/v1/responses`,
-`/v1/models`) and the Anthropic API (`/v1/messages`,
-`/v1/messages/count_tokens`), so a client library for either works by pointing
-its base URL at the server. 
+---
 
-## Chat in the terminal
+## 4. Runtime Modes (`ZIPINFER_MODE`)
 
-A simple TUI to interact with the server:
+| Mode | Behavior |
+| :--- | :--- |
+| **`ZIPINFER_MODE=auto`** *(default)* | Full verified ZipInfer stack: 0-bit lossless weight/KV storage + `UnifiedVMMPool` + Layer-First Radix + 3-Way sparse prefill + SM89 Tensor-Core prefill + ViT streaming + Verify CUDA Graphs |
+| **`ZIPINFER_MODE=deterministic`** | 0-ULP batch-invariant `ZipDet` dense TC prefill, disables non-deterministic MoE prefill and multi-image ViT batching (pair with `--deterministic` in `zipinfer_launch.py`) |
+| **`ZIPINFER_MODE=off`** | Restores unmodified baseline FreeToken behavior for clean A/B comparisons |
 
-```bash
-ft shell                                    # attach to the server above
-ft shell --model ~/models/Qwen3.6-35B-A3B   # start an engine and chat, one process
-```
-
-`/help` lists the in-shell commands. Attach mode needs no GPU, so it also drives
-a server on another machine (`--server URL`).
-
-## Use a coding agent
-
-```bash
-ft launch claude   # claude / codex / dsh / hermes / openclaw / opencode
-```
-
-Writes that agent's provider config, installs its CLI if missing, and starts it
-against your server. `--dry-run` previews the changes.
+Explore [Agent &amp; Multimodal Integration](AGENT_INTEGRATION.md), [Hardware Compatibility](hardware_compatibility.md), or [System Architecture](ARCHITECTURE.md) next.

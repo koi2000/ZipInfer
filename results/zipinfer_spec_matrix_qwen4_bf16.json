@@ -1,0 +1,331 @@
+{
+  "off": {
+    "model_tag": "qwen4_bf16",
+    "config": "off",
+    "mode": "off",
+    "extra_cli": [],
+    "parity": {
+      "short": {
+        "pt": 43,
+        "ttft_ms": 2605.7,
+        "text": "The user wants a concise iterative Fibonacci function. Let me write it.\n\nSimple:\n\n```python\ndef fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```\n\nThis returns"
+      },
+      "p2k": {
+        "pt": 3230,
+        "ttft_ms": 2658.75,
+        "text": "The user wants a concise Python binary search function plus 3 short bullets on complexity. The trace is just noise/filler — I should ignore it and answer the actual request. Maybe briefly note the trace contains no actionable content. Keep it concise.\n\nLet me write the function.\n\n```python\ndef binary_search(arr"
+      },
+      "p12k": {
+        "pt": 0,
+        "ttft_ms": 40.66,
+        "text": ""
+      },
+      "p12k_t1": {
+        "pt": 0,
+        "cached": 0,
+        "ttft_ms": 31.41,
+        "text": ""
+      }
+    },
+    "batch": {
+      "B1": {
+        "avg_ttft_ms": 2642.93,
+        "tpot_ms": 17.677,
+        "tok_s_per_req": 56.57,
+        "agg_tok_s": 56.57,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      },
+      "B2": {
+        "avg_ttft_ms": 3953.47,
+        "tpot_ms": 23.898,
+        "tok_s_per_req": 41.84,
+        "agg_tok_s": 83.69,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      },
+      "B4": {
+        "avg_ttft_ms": 4010.16,
+        "tpot_ms": 18.896,
+        "tok_s_per_req": 52.92,
+        "agg_tok_s": 211.69,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      }
+    },
+    "graph_skips": 0,
+    "errors": [],
+    "layer_first_count": 0,
+    "parity_vs_auto": {
+      "short": {
+        "exact": false,
+        "prefix_pct": 27.1
+      },
+      "p2k": {
+        "exact": false,
+        "prefix_pct": 43.1
+      },
+      "p12k": {
+        "exact": false,
+        "prefix_pct": 0.0
+      },
+      "p12k_t1": {
+        "exact": false,
+        "prefix_pct": 0.0
+      }
+    }
+  },
+  "auto": {
+    "model_tag": "qwen4_bf16",
+    "config": "auto",
+    "mode": "auto",
+    "extra_cli": [],
+    "parity": {
+      "short": {
+        "pt": 43,
+        "ttft_ms": 245.05,
+        "text": "The user wants a concise iterative Fibonacci function. Let me write it well.\n\nConsiderations: indexing convention — fib(0) = 0, fib(1) = 1 is standard. Should handle negative n? Keep concise but maybe mention. Let me write a clean version.\n\n```python\ndef fib"
+      },
+      "p2k": {
+        "pt": 3230,
+        "ttft_ms": 1062.39,
+        "text": "The user wants a concise Python binary search function plus 3 short bullets on complexity. The trace is just filler/noise — I should ignore it and answer the actual request.\n\nLet me write it.\n\ndef binary_search(arr, target):\n    lo, hi = 0, len(arr) - 1"
+      },
+      "p12k": {
+        "pt": 21910,
+        "ttft_ms": 2078.51,
+        "text": "The user asks for a binary search function and 3 bullet points. The trace is just filler noise. I should provide the answer concisely.\n\nLet me write a clean binary search.\n\nI should note the trace contains no actual technical content — it's just repeated tokens. But the request is simple; I"
+      },
+      "p12k_t1": {
+        "pt": 21924,
+        "cached": 21888,
+        "ttft_ms": 182.68,
+        "text": "The user pasted a huge \"technical trace\" that is just filler tokens, then asked for a binary search function with type hints, a 1-line docstring, and 3 bullet points on complexity. I should just answer the actual request. The trace is irrelevant noise — I can note briefly that it contains no"
+      }
+    },
+    "batch": {
+      "B1": {
+        "avg_ttft_ms": 714.95,
+        "tpot_ms": 11.473,
+        "tok_s_per_req": 87.16,
+        "agg_tok_s": 87.16,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      },
+      "B2": {
+        "avg_ttft_ms": 690.72,
+        "tpot_ms": 14.181,
+        "tok_s_per_req": 70.52,
+        "agg_tok_s": 141.03,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      },
+      "B4": {
+        "avg_ttft_ms": 1284.34,
+        "tpot_ms": 18.168,
+        "tok_s_per_req": 55.04,
+        "agg_tok_s": 220.17,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      }
+    },
+    "ctx32k": {
+      "pt": 54537,
+      "ttft_ms": 4985.39,
+      "prefill_tok_s": 10939.4,
+      "tpot_ms": 12.962,
+      "tok_s": 77.15
+    },
+    "graph_skips": 0,
+    "errors": [],
+    "layer_first_count": 2
+  },
+  "mtp_k1": {
+    "model_tag": "qwen4_bf16",
+    "config": "mtp_k1",
+    "mode": "auto",
+    "extra_cli": [
+      "--speculative-algorithm",
+      "mtp",
+      "--speculative-num-steps",
+      "1"
+    ],
+    "parity": {
+      "short": {
+        "pt": 43,
+        "ttft_ms": 261.55,
+        "text": "The user wants a concise iterative Fibonacci function. Let me write it.\n\nSimple:\n\n```python\ndef fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```\n\nThis returns"
+      },
+      "p2k": {
+        "pt": 3230,
+        "ttft_ms": 1078.21,
+        "text": "The user asks for a binary search function and 3 bullet points on complexity. The trace is a huge repetitive list of tokens — it's essentially noise/filler. I should just answer the actual request concisely. Maybe briefly note the trace contains no actionable content. Keep it short.\n\nLet me write the function"
+      },
+      "p12k": {
+        "pt": 21910,
+        "ttft_ms": 2088.0,
+        "text": "The user asks for a binary search function and 3 bullet points. The trace is just filler noise. I should provide the answer concisely.\n\nLet me write a clean binary search.\n\nI should note the trace contains no actual technical content — it's just repeated tokens. But the request is clear: write"
+      },
+      "p12k_t1": {
+        "pt": 21924,
+        "cached": 21888,
+        "ttft_ms": 187.15,
+        "text": "The user asks for a binary search function with type hints and a docstring, plus 3 bullet points on complexity. The huge \"technical trace\" is filler/noise — I should just answer the actual request. Maybe briefly note the trace contains no actionable content.\n\nLet me write clean code.\n\n```python\n"
+      }
+    },
+    "batch": {
+      "B1": {
+        "avg_ttft_ms": 721.58,
+        "tpot_ms": 9.096,
+        "tok_s_per_req": 109.94,
+        "agg_tok_s": 109.94,
+        "draft_n": 67,
+        "draft_acc": 61,
+        "al": 1.91
+      },
+      "B2": {
+        "avg_ttft_ms": 715.2,
+        "tpot_ms": 11.402,
+        "tok_s_per_req": 87.7,
+        "agg_tok_s": 175.4,
+        "draft_n": 130,
+        "draft_acc": 124,
+        "al": 1.954
+      },
+      "B4": {
+        "avg_ttft_ms": 1345.95,
+        "tpot_ms": 16.787,
+        "tok_s_per_req": 59.57,
+        "agg_tok_s": 238.27,
+        "draft_n": 267,
+        "draft_acc": 242,
+        "al": 1.906
+      }
+    },
+    "ctx32k": {
+      "pt": 54537,
+      "ttft_ms": 4958.81,
+      "prefill_tok_s": 10998.0,
+      "tpot_ms": 11.952,
+      "tok_s": 83.67
+    },
+    "graph_skips": 0,
+    "errors": [],
+    "layer_first_count": 2,
+    "parity_vs_auto": {
+      "short": {
+        "exact": false,
+        "prefix_pct": 27.1
+      },
+      "p2k": {
+        "exact": false,
+        "prefix_pct": 3.6
+      },
+      "p12k": {
+        "exact": false,
+        "prefix_pct": 96.9
+      },
+      "p12k_t1": {
+        "exact": false,
+        "prefix_pct": 3.1
+      }
+    }
+  },
+  "dflash2": {
+    "model_tag": "qwen4_bf16",
+    "config": "dflash2",
+    "mode": "auto",
+    "extra_cli": [
+      "--speculative-algorithm",
+      "dflash",
+      "--speculative-draft-model-path",
+      "Qwen4-35B-A3B-DFlash2"
+    ],
+    "parity": {
+      "short": {
+        "pt": 43,
+        "ttft_ms": 260.5,
+        "text": "The user wants a concise iterative Fibonacci function. Let me write it well.\n\nConsiderations: indexing convention — fib(0) = 0, fib(1) = 1 is standard. Handle negative n? Keep concise but maybe mention. Let me write a clean version.\n\n```python\ndef fib(n"
+      },
+      "p2k": {
+        "pt": 3230,
+        "ttft_ms": 1047.62,
+        "text": "The user wants a concise Python binary search function plus 3 bullet points on complexity. The trace is just filler/noise. I should just answer the actual request.\n\nLet me write it.\n\ndef binary_search(arr, target):\n    lo, hi = 0, len(arr) - 1\n   "
+      },
+      "p12k": {
+        "pt": 21910,
+        "ttft_ms": 2096.04,
+        "text": "The user asks for a binary search function and 3 bullet points. The trace is just filler noise. I should provide the answer concisely.\n\nLet me write a clean binary search.\n\nI should note the trace contains no actual technical content — it's just repeated tokens. I can briefly mention that, then"
+      },
+      "p12k_t1": {
+        "pt": 21924,
+        "cached": 21888,
+        "ttft_ms": 185.06,
+        "text": "The user wants a concise binary search function with type hints and a 1-line docstring, plus 3 bullet points on complexity. The huge trace is irrelevant filler — I should just answer the actual request.\n\nLet me write it.\n\n```python\nfrom typing import List, Optional\n\n\ndef binary_search(sorted_list"
+      }
+    },
+    "batch": {
+      "B1": {
+        "avg_ttft_ms": 711.14,
+        "tpot_ms": 11.308,
+        "tok_s_per_req": 88.43,
+        "agg_tok_s": 88.43,
+        "draft_n": 371,
+        "draft_acc": 74,
+        "al": 2.396
+      },
+      "B2": {
+        "avg_ttft_ms": 696.54,
+        "tpot_ms": 15.468,
+        "tok_s_per_req": 64.65,
+        "agg_tok_s": 129.3,
+        "draft_n": 539,
+        "draft_acc": 179,
+        "al": 3.325
+      },
+      "B4": {
+        "avg_ttft_ms": 1341.48,
+        "tpot_ms": 19.622,
+        "tok_s_per_req": 50.96,
+        "agg_tok_s": 203.85,
+        "draft_n": 1071,
+        "draft_acc": 359,
+        "al": 3.346
+      }
+    },
+    "ctx32k": {
+      "pt": 54537,
+      "ttft_ms": 4974.78,
+      "prefill_tok_s": 10962.7,
+      "tpot_ms": 14.036,
+      "tok_s": 71.25
+    },
+    "graph_skips": 0,
+    "errors": [],
+    "layer_first_count": 2,
+    "parity_vs_auto": {
+      "short": {
+        "exact": false,
+        "prefix_pct": 58.9
+      },
+      "p2k": {
+        "exact": false,
+        "prefix_pct": 24.5
+      },
+      "p12k": {
+        "exact": false,
+        "prefix_pct": 90.4
+      },
+      "p12k_t1": {
+        "exact": false,
+        "prefix_pct": 3.1
+      }
+    }
+  }
+}

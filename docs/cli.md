@@ -46,7 +46,7 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | `--max-running-requests` | 4 | Max concurrently running requests |
 | `--max-output-tokens` | 32768 | Default output budget for requests that omit one |
 | `--max-seq-len-override` | from checkpoint | Max sequence length |
-| `--max-prefill-length` | 8192 | Chunked-prefill chunk size in tokens; with offloaded experts see [performance/prefill.md](performance/prefill.md) |
+| `--max-prefill-length` | 8192 | Chunked-prefill chunk size in tokens; with offloaded experts see [System Architecture](ARCHITECTURE.md) |
 | `--cuda-graph-max-bs`, `--graph` | = max running requests | Max batch size captured as CUDA graphs |
 | `--decode-log-interval` | 40 | Scheduler status line every N decode steps |
 
@@ -81,7 +81,7 @@ ft serve --model ... --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefi
 
 ### MoE offload
 
-See [models.md](models.md#moe-strategies) for what each strategy does, [performance/prefill.md](performance/prefill.md) for prefill speed, and [performance/decode.md](performance/decode.md) for decode speed.
+See [models.md](models.md#moe-strategies) for what each strategy does, [System Architecture](ARCHITECTURE.md) for prefill/decode design, and [Benchmarks](BENCHMARKS.md) for measured speeds.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -232,7 +232,7 @@ always packed into expert banks, which serve the fused and the offload
 strategies alike (DeepSeek-V4 experts serve offload only);
 `--moe-backend` is kept for compatibility. See the FTW caveats in
 [models.md](models.md#notes); FTW files from older builds can be repaired with
-[scripts/ftw_hotfix.py](ftw-hotfix.md) instead of reconverting.
+[`scripts/ftw_hotfix.py`](https://github.com/koi2000/ZipInfer/blob/main/scripts/ftw_hotfix.py) instead of reconverting.
 
 ## ft bench bw
 

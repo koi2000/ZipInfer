@@ -22,15 +22,21 @@ _TRUE = {"1", "true", "yes", "on"}
 
 
 def zip_dense_q36_enabled() -> bool:
-    return os.getenv("FREETOKEN_Q36_ZIP_DENSE", "").strip().lower() in _TRUE
+    from freetoken.zip_config import dense_zip_enabled
+
+    return dense_zip_enabled("qwen36")
 
 
 def q36_layer_first_enabled() -> bool:
-    return os.getenv("FREETOKEN_Q36_LAYER_FIRST", "1").strip().lower() in _TRUE
+    from freetoken.zip_config import layer_first_enabled_cfg
+
+    return layer_first_enabled_cfg("qwen36")
 
 
 def moe_superbatch_enabled() -> bool:
-    return os.getenv("FREETOKEN_ZIPMP_MOE_SUPERBATCH", "").strip().lower() in _TRUE
+    from freetoken.zip_config import moe_superbatch_enabled_cfg
+
+    return moe_superbatch_enabled_cfg()
 
 
 def _zf_nbytes(zf: list[torch.Tensor]) -> int:
@@ -68,6 +74,21 @@ def _patch_q36_linear(ext, op, scratch: _Q36Scratch, *, is_lmhead: bool = False)
     raw_bytes = w.numel() * 2
     zf = ext.zf_encode(w.contiguous(), blk)
     comp_bytes = _zf_nbytes(zf)
+    if is_lmhead:
+        from freetoken.zip_config import certlod_lmhead_enabled
+
+        if (
+            certlod_lmhead_enabled()
+            and N >= 65536
+            and (K % 256 == 0)
+            and getattr(op, "bias", None) is None
+            and getattr(op, "tp_size", 1) == 1
+        ):
+            from freetoken.kernel.certlod import CertLODZipFloatLMHead
+
+            cert = CertLODZipFloatLMHead(w.contiguous(), zf, blk)
+            op._certlod_zf = cert
+            comp_bytes += cert.index_bytes
     op._zf = zf
     op._zf_shape = (N, K)
     op._zf_blk = blk
@@ -191,6 +212,9 @@ def run_q36_batched_layer_first_prefill(
     row_locs: list[torch.Tensor],
     ctx_len: int,
     chunk_size: int = 4096,
+    *,
+    req_slots: list[int] | None = None,
+    linear_slots: list[int] | None = None,
 ) -> tuple[list[torch.Tensor], int]:
     """Multi-Request Batched Layer-First Prefill for Qwen3.5/3.6 MoE:
     Streams each layer's 256 experts over PCIe ONCE across ALL requests and ALL chunks!
@@ -200,7 +224,7 @@ def run_q36_batched_layer_first_prefill(
 
     dev = engine.device
     config = engine.config
-    model = engine.model
+    model = getattr(engine.model, "language_model", engine.model)
     cache = engine.moe_offload_cache
     conc = len(prompt_bufs)
     tot_tok = conc * ctx_len
@@ -210,7 +234,9 @@ def run_q36_batched_layer_first_prefill(
     chunks: list[tuple[int, int, int, int, int, Batch]] = []
     pos_all = torch.arange(ctx_len, dtype=torch.int32, device=dev)
     for ri in range(conc):
-        active_tbl = torch.tensor([ri], dtype=torch.int32, device=dev)
+        r_slot = int(req_slots[ri]) if req_slots is not None else ri
+        l_slot = int(linear_slots[ri]) if linear_slots is not None else r_slot
+        active_tbl = torch.tensor([r_slot], dtype=torch.int32, device=dev)
         p_ids = prompt_bufs[ri][:ctx_len]
         for c0 in range(0, ctx_len, chunk_size):
             c1 = min(c0 + chunk_size, ctx_len)
@@ -218,14 +244,14 @@ def run_q36_batched_layer_first_prefill(
             goff1 = ri * ctx_len + c1
             req = Req(
                 input_ids=p_ids[:c1],
-                table_idx=ri,
+                table_idx=r_slot,
                 cached_len=c0,
                 output_len=1,
-                uid=ri + 1,
+                uid=r_slot + 1,
                 sampling_params=None,  # type: ignore[arg-type]
                 cache_handle=None,     # type: ignore[arg-type]
                 prompt_len=ctx_len,
-                linear_slot_idx=ri,
+                linear_slot_idx=l_slot,
             )
             req.device_len = c1
             b = Batch(reqs=[req], phase="prefill")

@@ -49,7 +49,9 @@ class _CudaStreamAttrValue(ctypes.Union):
 
 
 def zip_l2_persist_enabled() -> bool:
-    return os.getenv("FREETOKEN_ZIP_L2_PERSIST", "").strip().lower() in _TRUE
+    from freetoken.zip_config import zip_l2_persist_enabled_cfg
+
+    return zip_l2_persist_enabled_cfg()
 
 
 def _load_cudart() -> ctypes.CDLL | None:

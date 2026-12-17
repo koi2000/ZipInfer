@@ -24,6 +24,7 @@ from .function_call_parser import ToolCallItem
 from .request_logger import log_request
 from .generation import (
     DEFAULT_MAX_OUTPUT_TOKENS,
+    KEEPALIVE,
     ContentDelta,
     GenDone,
     GenerationError,
@@ -40,7 +41,10 @@ from .generation import (
     resolve_sampling,
     timings_block,
     submit_generation,
+    with_keepalive,
 )
+
+KEEPALIVE_INTERVAL_S = 15.0
 
 #: The wire superset plus "off", DeepSeek's disable synonym that
 #: effort_toggle_kwargs has always honored.
@@ -58,6 +62,36 @@ def _thinking_type(req: Any) -> str | None:
 
 
 
+def _lift_tool_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Chat templates render ``role: 'tool'`` messages as plain text; lift any multimodal
+    image parts out of contiguous ``role: 'tool'`` runs onto ONE coalesced follow-up
+    ``role: 'user'`` turn (so parallel tool calls never interleave ``tool, user, tool, user``
+    and strict chat templates always accept the message sequence)."""
+    out: list[dict[str, Any]] = []
+    pending_images: list[dict[str, Any]] = []
+    for m in messages:
+        content = m.get("content")
+        if m.get("role") == "tool":
+            if isinstance(content, list):
+                images = [p for p in content if isinstance(p, dict) and p.get("type") == "image"]
+                if images:
+                    text = "".join(p.get("text") or "" for p in content if isinstance(p, dict) and p.get("type") == "text")
+                    tool_copy = dict(m)
+                    tool_copy["content"] = text
+                    out.append(tool_copy)
+                    pending_images.extend(images)
+                    continue
+            out.append(m)
+            continue
+        if pending_images:
+            out.append({"role": "user", "content": pending_images})
+            pending_images = []
+        out.append(m)
+    if pending_images:
+        out.append({"role": "user", "content": pending_images})
+    return out
+
+
 def chat_request_to_genspec(
     req: ChatCompletionRequest,
     model_sampling: dict[str, Any],
@@ -71,8 +105,9 @@ def chat_request_to_genspec(
     thinking_type = _thinking_type(req)
     if req.reasoning_effort or thinking_type:
         ctk = effort_toggle_kwargs(req.reasoning_effort, ctk, thinking_type=thinking_type)
+    rendered = _lift_tool_images(render_messages([m.model_dump(exclude_none=True) for m in req.messages]))
     return GenSpec(
-        messages=render_messages([m.model_dump(exclude_none=True) for m in req.messages]),
+        messages=rendered,
         sampling_params=resolve_sampling(
             temperature=req.temperature,
             top_k=req.top_k,
@@ -109,7 +144,10 @@ def _maintenance_gate(state: Any) -> JSONResponse | None:
         msg = "server unavailable: maintenance failed (restart required)"
     else:
         msg = "server unavailable: cache rebuild in progress"
-    return JSONResponse({"error": msg}, status_code=503)
+    return JSONResponse(
+        {"error": {"message": msg, "type": "server_error", "code": "service_unavailable"}},
+        status_code=503,
+    )
 
 
 def register_openai_routes(
@@ -224,7 +262,11 @@ async def handle_chat_completion(
         chunks = stream_chat_completion_chunks(uid, req, state, spec)
         if request is not None:
             chunks = state.stream_with_cancellation(chunks, request, uid)
-        return StreamingResponse(chunks, media_type="text/event-stream")
+        return StreamingResponse(
+            chunks,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     try:
         result = await generate_full(uid, spec, state, source="/v1/chat/completions")
@@ -295,7 +337,10 @@ async def stream_chat_completion_chunks(
 
     tool_calls_sent = 0
     open_tool: dict[str, Any] | None = None
-    events = generate_events(uid, spec, state, source="/v1/chat/completions", usage=usage)
+    events = with_keepalive(
+        generate_events(uid, spec, state, source="/v1/chat/completions", usage=usage),
+        KEEPALIVE_INTERVAL_S,
+    )
     while True:
         try:
             ev = await events.__anext__()
@@ -308,6 +353,14 @@ async def stream_chat_completion_chunks(
                 {"error": {"message": str(exc), "type": "invalid_request_error", "code": exc.code}}
             )
             break
+        except Exception as exc:  # noqa: BLE001 — never drop an SSE stream silently
+            yield _sse(
+                {"error": {"message": str(exc), "type": "server_error", "code": "internal_error"}}
+            )
+            break
+        if ev is KEEPALIVE:
+            yield b": keepalive\n\n"
+            continue
         if isinstance(ev, ReasoningDelta):
             yield emit(
                 _chat_chunk(

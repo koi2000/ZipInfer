@@ -17,10 +17,15 @@ import torch.nn.functional as F
 from freetoken.kernel.triton.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
+    hc_combine_and_rmsnorm,
     hc_gate_mix,
     hc_silu,
+    hc_silu_up_gate_mix,
+    hc_silu_up_gate_mix_prefill,
 )
 from freetoken.layers import BaseOP, LinearReplicated
+from freetoken.layers.quantization import QuantKind
+from freetoken.zip_config import zipinfer_active, zipinfer_deterministic
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -120,20 +125,68 @@ class GatedResidual(BaseOP):
         # both slices keep unit inner stride, so the kernels read them without a copy
         return down[:, : self.lowrank], down[:, self.lowrank : self.lowrank + self.hc_count]
 
-    def _mix_kernel(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
-        rn = grouped_gemma_rmsnorm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
+    def _can_fuse_up_gate_mix(self, rn: torch.Tensor) -> bool:
+        """True when ``input_mix_weight_up`` is an unpatched, unquantized dense BF16/FP16 linear."""
+        up = self.input_mix_weight_up
+        if getattr(up, "_zf", None) is not None:
+            return False
+        if getattr(up.forward, "__func__", None) is not LinearReplicated.forward:
+            return False
+        w = getattr(up, "weight", None)
+        if (
+            w is None
+            or not isinstance(w, torch.Tensor)
+            or not w.is_cuda
+            or w.ndim != 2
+            or w.dtype != rn.dtype
+            or w.dtype not in (torch.bfloat16, torch.float16)
+            or getattr(up, "bias", None) is not None
+        ):
+            return False
+        qm = getattr(up, "quant_method", None)
+        if qm is not None and getattr(qm, "kind", QuantKind.NONE) is not QuantKind.NONE:
+            return False
+        return w.shape == (self.hc_count * self.hidden_size, self.lowrank) and w.stride(1) == 1
+
+    def _mix_from_normed_kernel(self, rn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
         lora, s = self._down(rn)
+        T = int(rn.shape[0])
+        if zipinfer_active() and not zipinfer_deterministic():
+            up = self.input_mix_weight_up
+            if T == 1 and self._can_fuse_up_gate_mix(rn):
+                return hc_silu_up_gate_mix(lora, rn, up.weight, self.hc_count), s
+            if T >= 64 and self.hc_count == 4 and rn.dtype in (torch.bfloat16, torch.float16):
+                zf = getattr(up, "_zf", None)
+                scratch = getattr(up, "_zf_scratch", None)
+                if zf is not None and scratch is not None and lora.stride(1) == 1 and rn.stride(1) == 1:
+                    n, k = up._zf_shape
+                    tmp = scratch.decode_linear_weight(up._zf_ext, zf, n, k, up._zf_blk)
+                    return (
+                        hc_silu_up_gate_mix_prefill(
+                            lora, rn, tmp, 4, perm_w=bool(getattr(up, "_zf_perm_hc_up", False))
+                        ),
+                        s,
+                    )
+                if self._can_fuse_up_gate_mix(rn):
+                    return hc_silu_up_gate_mix_prefill(lora, rn, up.weight, 4, perm_w=False), s
         gate = self.input_mix_weight_up.forward(hc_silu(lora, self.hc_count))
         return hc_gate_mix(rn, gate, self.hc_count), s
 
-    def _mix_torch(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
-        rn = grouped_plus_one_rms_norm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
+    def _mix_from_normed_torch(self, rn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
         lora, s = self._down(rn)
         lora = F.silu(lora.float() / self.hc_count)
-        gate = self.input_mix_weight_up.forward(lora.to(R.dtype))
+        gate = self.input_mix_weight_up.forward(lora.to(rn.dtype))
         mixed = torch.sigmoid(gate.float()).unflatten(-1, (self.hc_count, self.hidden_size))
         mixed = mixed * rn.float().unflatten(-1, (self.hc_count, self.hidden_size))
-        return mixed.mean(-2).to(R.dtype), s
+        return mixed.mean(-2).to(rn.dtype), s
+
+    def _mix_kernel(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        rn = grouped_gemma_rmsnorm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
+        return self._mix_from_normed_kernel(rn)
+
+    def _mix_torch(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        rn = grouped_plus_one_rms_norm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
+        return self._mix_from_normed_torch(rn)
 
     def _combine_torch(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         inject = 2.0 * torch.sigmoid(s.float() / self.hc_count)
@@ -145,11 +198,41 @@ class GatedResidual(BaseOP):
         """Return the block input ``x [T, hidden]`` and the inject logits ``s [T, hc_count]`` (None if no combine)."""
         return self._mix_kernel(R) if R.is_cuda else self._mix_torch(R)
 
+    def mix_from_normed(self, rn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        """Like :meth:`mix`, skipping ``grouped_gemma_rmsnorm`` when ``rn`` was pre-computed by :meth:`combine_and_rmsnorm`."""
+        return self._mix_from_normed_kernel(rn) if rn.is_cuda else self._mix_from_normed_torch(rn)
+
     def combine(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         """Inject the block output ``y [T, hidden]`` back into every stream of ``R``."""
         if R.is_cuda:
             return hc_combine(R, y, s, self.hc_count)
         return self._combine_torch(R, y, s)
+
+    def combine_and_rmsnorm(
+        self,
+        R: torch.Tensor,
+        y: torch.Tensor,
+        s: torch.Tensor,
+        next_norm_w: torch.Tensor | GroupedPlusOneRMSNorm,
+        eps: float | None = None,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fused ``combine(R, y, s)`` + next block's ``grouped_gemma_rmsnorm`` in one pass over ``R``."""
+        if isinstance(next_norm_w, GroupedPlusOneRMSNorm):
+            assert next_norm_w.num_groups == self.hc_count
+            norm_eps = next_norm_w.eps if eps is None else eps
+            weight = next_norm_w.weight
+        else:
+            norm_eps = self.hc_norm.eps if eps is None else eps
+            weight = next_norm_w
+        if R.is_cuda:
+            return hc_combine_and_rmsnorm(R, y, s, weight, norm_eps, self.hc_count, out=out)
+        r_next = self._combine_torch(R, y, s)
+        if out is not None:
+            out.copy_(r_next)
+            r_next = out
+        return r_next, grouped_plus_one_rms_norm(r_next, weight, norm_eps, self.hc_count)
 
 
 __all__ = ["GatedResidual", "GroupedPlusOneRMSNorm", "grouped_plus_one_rms_norm"]

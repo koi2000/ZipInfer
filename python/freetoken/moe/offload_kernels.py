@@ -31,13 +31,13 @@ _HYBRID_EVICT_CHUNK = 8192
 def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
     """Make this layer's routed experts resident; rewrite ``expert_ids`` to slot ids.
 
-    Delegates to flashlib's slot cache. ``id_base`` maps this layer's expert ids into the
-    flat ``layer * num_experts + expert`` space the cache indexes by, and maps
-    ``src_indices`` back, so ``copy_missing`` still resolves against this layer's own host
-    tensor. ``out_indices`` aliases the input, preserving the in-place rewrite every
-    downstream GEMM depends on.
+    Delegates to flashlib's slot cache when static, or our dynamic ``active_slots_gpu``
+    LRU kernel when a ``UnifiedVMMPool`` backs this cache (0 Graph recapture on shrink/grow).
     """
     id_of_slot, usage = cache.pool_state(layer_id)
+    if getattr(cache, "vmm_pool", None) is not None and len(cache.pool_sizes) == 1:
+        _ensure_experts_gpu_vmm(cache, layer_id, expert_ids, id_of_slot, usage)
+        return
     lru_ensure(
         expert_ids,
         cache.slot_for_id.view(-1),
@@ -98,18 +98,16 @@ def ensure_experts_hybrid(
 def prefill_hit_compact(cache, layer_id: int) -> None:
     """Compact this layer's cache-resident experts into gather indices, device-side.
 
-    hit = slot_for_id[layer_id][e] >= the pool's staging threshold (the double buffer owns the
-    slots below, so those bytes are volatile within a prefill chunk and classify
-    as miss). Writes fixed-shape ``_prefill_hit_dst``/``_prefill_hit_src`` (buffer
-    row / pool-local slot) and the count into ``_prefill_hit_num``; one launch on the
-    current stream, no host sync. Safe against the concurrent buffer invalidation
-    on the copy stream: that only rewrites entries already below the threshold."""
+    hit = slot_for_id[layer_id][e] in [threshold, active_slots_gpu) (the double buffer owns
+    slots below threshold, and VMM shrink unmaps slots >= active_slots_gpu).
+    """
     num_experts = cache.num_experts
     _prefill_hit_compact_kernel[(1,)](
         cache.slot_for_id[layer_id],
         cache._prefill_hit_dst,
         cache._prefill_hit_src,
         cache._prefill_hit_num,
+        cache.active_slots_gpu,
         cache._pool_stable_from[cache.pool_of_layer[layer_id]],
         num_experts,
         BLOCK=triton.next_power_of_2(num_experts),
@@ -137,6 +135,41 @@ def reset_cache(cache) -> None:
 
 
 
+def _ensure_experts_gpu_vmm(
+    cache,
+    layer_id: int,
+    expert_ids: torch.Tensor,
+    id_of_slot: torch.Tensor,
+    usage: torch.Tensor,
+) -> None:
+    num_slots = id_of_slot.numel()
+    block_e = triton.next_power_of_2(cache.num_experts)
+    chunk = min(_HYBRID_EVICT_CHUNK, triton.next_power_of_2(num_slots))
+    num_warps = 8 if chunk >= 4096 else 4
+    stats_ptr = cache.lru_stats[layer_id] if cache.collect_stats else expert_ids
+    _ensure_experts_gpu_vmm_kernel[(1,)](
+        expert_ids,
+        cache.slot_for_id,
+        id_of_slot,
+        usage,
+        cache.step,
+        cache.evict_slots,
+        cache.src_indices,
+        cache.num_indices,
+        cache.active_slots_gpu,
+        stats_ptr,
+        layer_id,
+        expert_ids.numel(),
+        cache.num_experts,
+        num_slots,
+        BLOCK_E=block_e,
+        CHUNK=chunk,
+        SMALL=num_slots <= chunk,
+        STATS=cache.collect_stats,
+        num_warps=num_warps,
+    )
+
+
 def _ensure_experts_hybrid_gpu(
     cache,
     layer_id: int,
@@ -148,12 +181,25 @@ def _ensure_experts_hybrid_gpu(
     frac_q16: int,
     fetch_cap: int,
 ) -> None:
+    from freetoken.zip_config import zipinfer_active, zipinfer_deterministic
+
     id_of_slot, usage = cache.pool_state(layer_id)
     num_slots = id_of_slot.numel()
     block_e = triton.next_power_of_2(cache.num_experts)
     chunk = min(_HYBRID_EVICT_CHUNK, triton.next_power_of_2(num_slots))
     # with 4 warps a 4096+ chunk spills on sm80-sm89
     num_warps = 8 if chunk >= 4096 else 4
+    small = num_slots <= chunk
+    expert_freq = getattr(cache, "_expert_freq", None)
+    tiny_lfu_bip = (
+        zipinfer_active()
+        and (not zipinfer_deterministic())
+        and _HYBRID_FETCH_BY_RECENCY
+        and len(cache.pool_sizes) == 1
+        and small
+        and expert_freq is not None
+        and expert_ids.numel() >= 32
+    )
     _ensure_experts_hybrid_kernel[(1,)](
         expert_ids,
         cache.slot_for_id,
@@ -166,25 +212,29 @@ def _ensure_experts_hybrid_gpu(
         cache.num_indices,
         cache.num_missing_full,
         cache.expert_recency,
+        expert_freq if expert_freq is not None else cache.active_mask,
         weights,
         routes.cpu_ids,
         routes.gpu_w,
         *(cache.hybrid_stats if cache.collect_stats else (expert_ids,) * 2),
+        cache.active_slots_gpu,
         layer_id,
         expert_ids.numel(),
         int(max_fetch),
         int(frac_q16),
         int(fetch_cap),
         cache.num_experts,
+        cache.num_layers,
         num_slots,
         _HYBRID_FETCH_SEED,
         BLOCK_E=block_e,
         CHUNK=chunk,
-        SMALL=num_slots <= chunk,
+        SMALL=small,
         BY_RECENCY=_HYBRID_FETCH_BY_RECENCY,
         ROUND=_HYBRID_FETCH_ROUND,
         CLAMP=clamp,
         STATS=cache.collect_stats,
+        TINY_LFU_BIP=tiny_lfu_bip,
         num_warps=num_warps,
     )
 
@@ -199,6 +249,7 @@ def _materialize_layer_gpu(cache, layer_id: int) -> None:
         cache.evict_slots,
         cache.src_indices,
         cache.num_indices,
+        cache.active_slots_gpu,
         layer_id,
         cache.num_experts,
         cache.cache_size,
@@ -217,6 +268,7 @@ def _reset_cache_gpu(cache) -> None:
         cache.step,
         cache.active_mask,
         cache.num_indices,
+        cache.active_slots_gpu,
         total_ids,
         cache.num_experts,
         cache.cache_size,
@@ -232,15 +284,19 @@ def _reset_cache_kernel(
     step_ptr,
     active_mask_ptr,
     num_indices_ptr,
+    active_slots_ptr,
     total_ids: tl.constexpr,
     num_experts: tl.constexpr,
     cache_size: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    eff_active = tl.minimum(tl.load(active_slots_ptr), cache_size)
     tl.store(slot_for_id_ptr + off, -1, mask=off < total_ids)
     tl.store(id_of_slot_ptr + off, -1, mask=off < cache_size)
-    tl.store(usage_ptr + off, 0, mask=off < cache_size)
+    # Keep unmapped VMM tail slots [eff_active, cache_size) permanently locked at INT64_MAX!
+    u_init = tl.where(off < eff_active, tl.zeros((BLOCK,), dtype=tl.int64), 9223372036854775807)
+    tl.store(usage_ptr + off, u_init, mask=off < cache_size)
     tl.store(active_mask_ptr + off, 0, mask=off < num_experts)
     if tl.program_id(0) == 0:
         tl.store(step_ptr, 0)
@@ -256,14 +312,16 @@ def _materialize_layer_kernel(
     evict_slots_ptr,
     src_indices_ptr,
     num_indices_ptr,
+    active_slots_ptr,
     layer_id: tl.constexpr,
     num_experts: tl.constexpr,
     cache_size: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     off = tl.arange(0, BLOCK)
+    eff_active = tl.minimum(tl.load(active_slots_ptr), cache_size)
     expert_mask = off < num_experts
-    slot_mask = off < cache_size
+    slot_mask = off < eff_active
     slot = off
 
     base = layer_id * num_experts
@@ -286,6 +344,94 @@ def _materialize_layer_kernel(
     tl.store(num_indices_ptr, num_experts)
 
 
+@triton.jit(do_not_specialize=["layer_id", "num_active", "cache_size", "id_of_slot_ptr", "usage_ptr"])
+def _ensure_experts_gpu_vmm_kernel(
+    expert_ids_ptr,
+    slot_for_id_ptr,
+    id_of_slot_ptr,
+    usage_ptr,
+    step_ptr,
+    evict_slots_ptr,
+    src_indices_ptr,
+    num_indices_ptr,
+    active_slots_ptr,
+    stats_ptr,
+    layer_id,
+    num_active,
+    num_experts: tl.constexpr,
+    cache_size,
+    BLOCK_E: tl.constexpr,
+    CHUNK: tl.constexpr,
+    SMALL: tl.constexpr,
+    STATS: tl.constexpr,
+):
+    """Pure-GPU LRU ensure respecting dynamic ``active_slots_gpu`` (0 Graph recapture on VMM shrink/grow)."""
+    step = tl.load(step_ptr) + 1
+    tl.store(step_ptr, step)
+    eff_cache_size = tl.minimum(tl.load(active_slots_ptr), cache_size)
+    base = layer_id * num_experts
+
+    off_e = tl.arange(0, BLOCK_E)
+    e_mask = off_e < num_experts
+    is_active = tl.zeros((BLOCK_E,), dtype=tl.int1)
+    for i in tl.range(num_active):
+        e = tl.load(expert_ids_ptr + i)
+        is_active = is_active | (off_e == e)
+    slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)
+    is_hit = is_active & (slot >= 0) & (slot < eff_cache_size)
+    is_missing = is_active & (~is_hit) & e_mask
+    num_missing = tl.sum(is_missing.to(tl.int32))
+    tl.store(num_indices_ptr, num_missing.to(tl.int64))
+    tl.store(usage_ptr + slot, step, mask=is_hit)
+
+    missing_rank = tl.cumsum(is_missing.to(tl.int32)) - 1
+    if num_missing > 0:
+        off_k = tl.arange(0, CHUNK)
+        tl.debug_barrier()
+        if SMALL:
+            u_reg = tl.load(usage_ptr + off_k, mask=off_k < eff_cache_size, other=9223372036854775807).to(tl.int64)
+        for i in tl.range(num_missing):
+            if SMALL:
+                victim = tl.argmin(u_reg, axis=0).to(tl.int32)
+                u_reg = tl.where(off_k == victim, step, u_reg)
+            else:
+                best_u = tl.full((), 9223372036854775807, tl.int64)
+                best_s = tl.full((), 0, tl.int32)
+                for c0 in tl.range(0, eff_cache_size, CHUNK):
+                    offs = c0 + off_k
+                    uu = tl.load(usage_ptr + offs, mask=offs < eff_cache_size, other=9223372036854775807).to(tl.int64)
+                    cmin = tl.min(uu, axis=0)
+                    carg = (tl.argmin(uu, axis=0) + c0).to(tl.int32)
+                    take = cmin < best_u
+                    best_s = tl.where(take, carg, best_s)
+                    best_u = tl.where(take, cmin, best_u)
+                victim = best_s
+            old_id = tl.load(id_of_slot_ptr + victim)
+            if old_id >= 0:
+                tl.store(slot_for_id_ptr + old_id, -1)
+            e = tl.sum(tl.where((missing_rank == i) & is_missing, off_e, 0))
+            tl.store(id_of_slot_ptr + victim, base + e)
+            tl.store(slot_for_id_ptr + base + e, victim)
+            tl.store(usage_ptr + victim, step)
+            tl.store(evict_slots_ptr + i, victim)
+            tl.store(src_indices_ptr + i, e)
+            tl.debug_barrier()
+    tl.debug_barrier()
+
+    for i in tl.range(num_active):
+        e = tl.load(expert_ids_ptr + i)
+        s = tl.load(slot_for_id_ptr + base + e)
+        tl.debug_barrier()
+        tl.store(expert_ids_ptr + i, s)
+
+    # flashlib Stat column layout: [0]=ACTIVE, [1]=MISS, [2]=CALLS
+    if STATS:
+        n_active = tl.sum((is_active & e_mask).to(tl.int64))
+        tl.store(stats_ptr + 0, tl.load(stats_ptr + 0) + n_active)
+        tl.store(stats_ptr + 1, tl.load(stats_ptr + 1) + num_missing)
+        tl.store(stats_ptr + 2, tl.load(stats_ptr + 2) + 1)
+
+
 
 
 @triton.jit(do_not_specialize=["layer_id", "num_active", "max_fetch", "fetch_frac_q16", "fetch_cap", "cache_size", "id_of_slot_ptr", "usage_ptr"])
@@ -301,17 +447,20 @@ def _ensure_experts_hybrid_kernel(
     num_indices_ptr,
     num_missing_full_ptr,
     expert_recency_ptr,
+    expert_freq_ptr,
     weights_ptr,
     cpu_ids_ptr,
     gpu_w_ptr,
     stats_ptr,
     stats_layer_ptr,
+    active_slots_ptr,
     layer_id,
     num_active,
     max_fetch,
     fetch_frac_q16,
     fetch_cap,
     num_experts: tl.constexpr,
+    num_layers: tl.constexpr,
     cache_size,
     seed,
     BLOCK_E: tl.constexpr,
@@ -321,42 +470,33 @@ def _ensure_experts_hybrid_kernel(
     ROUND: tl.constexpr,
     CLAMP: tl.constexpr,
     STATS: tl.constexpr,
+    TINY_LFU_BIP: tl.constexpr,
 ):
-    """Capped-fetch timestamp-LRU (hybrid backend).
-
-    Same as ``_ensure_experts_lru_v2_kernel`` but only ``min(num_missing, max_fetch)``
-    missing experts are evicted-into / scheduled for copy; the overflow misses stay
-    non-resident, so Phase 3 rewrites their positions to -1 (the layer computes those on
-    the CPU). ``fetch_frac_q16`` > 0 (Q16 fixed point) replaces the fixed cap with the
-    bandwidth-matched split ``~frac * num_missing`` (see the Phase-1 comment), computed
-    in-kernel because ``num_missing`` only exists device-side (CUDA graph). ``num_indices``
-    = the capped fetch count (copy_missing), ``num_missing_full`` = the pre-cap miss count
-    (stats).
-
-    Which misses to fetch is the cap policy. ``BY_RECENCY`` (default) fetches the experts
-    most-recently active before this step (LRU on the expert, via ``expert_recency``),
-    breaking ties toward the lower expert id -- this prioritizes *recurring* misses for
-    caching, lowering the steady miss rate. Otherwise the lowest expert ids are fetched
-    (``missing_rank``), the original routing-blind heuristic.
-
-    Victims are the least-used slots, ties to the lowest slot. Every usage is at most the
-    step before this launch, so the hit slots stamped with ``step`` in Phase 1 are never
-    picked. A pool of at most CHUNK slots stays in registers (SMALL); a larger one is scanned
-    from memory in CHUNK tiles per victim."""
+    """Capped-fetch timestamp-LRU (hybrid backend) with dynamic ``active_slots_gpu`` upper bound
+    and optional TinyLFU-BIP scan-resistant bypass insertion for multi-token verify/batch."""
     step = tl.load(step_ptr) + 1
     tl.store(step_ptr, step)
+    eff_cache_size = tl.minimum(tl.load(active_slots_ptr), cache_size)
     base = layer_id * num_experts
 
     # ---- Phase 1: active + missing over experts ----
     off_e = tl.arange(0, BLOCK_E)
     e_mask = off_e < num_experts
-    is_active = tl.zeros((BLOCK_E,), dtype=tl.int1)
-    for i in tl.range(num_active):
-        e = tl.load(expert_ids_ptr + i)
-        is_active = is_active | (off_e == e)
+    if TINY_LFU_BIP:
+        tok_cnt = tl.zeros((BLOCK_E,), dtype=tl.int32)
+        for i in tl.range(num_active):
+            e = tl.load(expert_ids_ptr + i)
+            tok_cnt += (off_e == e).to(tl.int32)
+        is_active = tok_cnt > 0
+    else:
+        is_active = tl.zeros((BLOCK_E,), dtype=tl.int1)
+        for i in tl.range(num_active):
+            e = tl.load(expert_ids_ptr + i)
+            is_active = is_active | (off_e == e)
     tl.store(active_mask_ptr + off_e, is_active.to(tl.int32), mask=e_mask)
     slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)
-    is_missing = is_active & (slot == -1) & e_mask
+    is_hit = is_active & (slot >= 0) & (slot < eff_cache_size)
+    is_missing = is_active & (~is_hit) & e_mask
     num_missing = tl.sum(is_missing.to(tl.int32))
     # Cap the fetches; the overflow misses are computed on the CPU (left non-resident).
     if fetch_frac_q16 > 0:
@@ -377,17 +517,28 @@ def _ensure_experts_hybrid_kernel(
                 (lo + 1) * ((1 << 16) - fetch_frac_q16), (num_missing - lo - 1) * fetch_frac_q16
             )
             max_fetch = tl.where(cost_lo <= cost_hi, lo, lo + 1)
-    is_hit = is_active & (slot >= 0)
     # a pool smaller than num_experts may hold fewer free slots than misses
-    num_fetch = tl.minimum(tl.minimum(num_missing, tl.minimum(max_fetch, fetch_cap)), cache_size - tl.sum(is_hit.to(tl.int32)))
+    num_fetch = tl.minimum(tl.minimum(num_missing, tl.minimum(max_fetch, fetch_cap)), eff_cache_size - tl.sum(is_hit.to(tl.int32)))
     tl.store(num_missing_full_ptr, num_missing.to(tl.int64))
     tl.store(num_indices_ptr, num_fetch.to(tl.int64))
-    tl.store(usage_ptr + slot, step, mask=is_hit)
+    mru_stamp = step + 1 if TINY_LFU_BIP else step
+    tl.store(usage_ptr + slot, mru_stamp, mask=is_hit)
 
-    # Fetch-selection priority: encode (recency desc, id asc) into one strictly-ordered
-    # score so argmax has no ties (rec deltas are multiples of num_experts; the id term
-    # spans only [0, num_experts), so it can only break exact-recency ties).
-    if BY_RECENCY:
+    # Fetch-selection priority: encode (recency desc, id asc) -- or (decayed_freq desc, recency desc, id asc)
+    # under TINY_LFU_BIP -- into one strictly-ordered int64 score so argmax has no ties.
+    if TINY_LFU_BIP:
+        rec = tl.load(expert_recency_ptr + base + off_e, mask=e_mask, other=-1).to(tl.int64)
+        freq = tl.load(expert_freq_ptr + base + off_e, mask=e_mask, other=0).to(tl.int64)
+        age_passes = tl.where(rec >= 0, (step - rec) // num_layers, 64)
+        decayed_freq = tl.where(age_passes >= 32, freq >> 2, tl.where(age_passes >= 12, freq >> 1, freq))
+        new_freq = tl.minimum(decayed_freq + tok_cnt.to(tl.int64), 255)
+        score = tl.where(
+            is_missing,
+            (new_freq << 42) + ((rec + 2) * num_experts) + (num_experts - 1 - off_e),
+            -1152921504606846976,
+        ).to(tl.int64)
+        is_thrashing = (num_fetch * num_layers * 4) > eff_cache_size
+    elif BY_RECENCY:
         rec = tl.load(expert_recency_ptr + base + off_e, mask=e_mask, other=-1).to(tl.int64)
         score = tl.where(
             is_missing, rec * num_experts + (num_experts - 1 - off_e), -1152921504606846976
@@ -395,22 +546,22 @@ def _ensure_experts_hybrid_kernel(
     else:
         missing_rank = tl.cumsum(is_missing.to(tl.int32)) - 1
 
-    # ---- Phase 2: evict victims by argmin(usage), only for the capped fetches ----
+    # ---- Phase 2: evict victims by argmin(usage), strictly within [0, eff_cache_size) ----
     if num_fetch > 0:
         off_k = tl.arange(0, CHUNK)
         tl.debug_barrier()  # the scan below must see the hit stamps
         if SMALL:
-            u_reg = tl.load(usage_ptr + off_k, mask=off_k < cache_size, other=9223372036854775807).to(tl.int64)
+            u_reg = tl.load(usage_ptr + off_k, mask=off_k < eff_cache_size, other=9223372036854775807).to(tl.int64)
         for i in tl.range(num_fetch):
             if SMALL:
                 victim = tl.argmin(u_reg, axis=0).to(tl.int32)
-                u_reg = tl.where(off_k == victim, step, u_reg)
+                u_reg = tl.where(off_k == victim, mru_stamp, u_reg)
             else:
                 best_u = tl.full((), 9223372036854775807, tl.int64)
                 best_s = tl.full((), 0, tl.int32)
-                for c0 in tl.range(0, cache_size, CHUNK):
+                for c0 in tl.range(0, eff_cache_size, CHUNK):
                     offs = c0 + off_k
-                    uu = tl.load(usage_ptr + offs, mask=offs < cache_size, other=9223372036854775807).to(tl.int64)
+                    uu = tl.load(usage_ptr + offs, mask=offs < eff_cache_size, other=9223372036854775807).to(tl.int64)
                     cmin = tl.min(uu, axis=0)
                     carg = (tl.argmin(uu, axis=0) + c0).to(tl.int32)
                     take = cmin < best_u
@@ -418,16 +569,39 @@ def _ensure_experts_hybrid_kernel(
                     best_u = tl.where(take, cmin, best_u)
                 victim = best_s
             old_id = tl.load(id_of_slot_ptr + victim)
+            if TINY_LFU_BIP:
+                old_u = tl.load(usage_ptr + victim)
             if old_id >= 0:
                 tl.store(slot_for_id_ptr + old_id, -1)
-            if BY_RECENCY:
+            if TINY_LFU_BIP:
+                e = tl.argmax(score, axis=0).to(tl.int32)
+                e_score = tl.max(score, axis=0)
+                score = tl.where(off_e == e, -1152921504606846976, score)
+            elif BY_RECENCY:
                 e = tl.argmax(score, axis=0).to(tl.int32)
                 score = tl.where(off_e == e, -1152921504606846976, score)
             else:
                 e = tl.sum(tl.where((missing_rank == i) & is_missing, off_e, 0))
             tl.store(id_of_slot_ptr + victim, base + e)
             tl.store(slot_for_id_ptr + base + e, victim)
-            tl.store(usage_ptr + victim, step)
+            if TINY_LFU_BIP:
+                # TinyLFU-BIP bypass insertion: in cyclic-thrashing regimes, stamp cold 1-hit scan
+                # misses with usage=1 (bypass) so the next layer reuses these transient slots instead
+                # of evicting other layers' hot experts. u_reg already holds mru_stamp so this layer
+                # never picks victim twice (SMALL=True is guaranteed whenever TINY_LFU_BIP=True).
+                if is_thrashing & (old_u >= 1):
+                    e_freq = (e_score >> 42) & 0xFFFF
+                    safe_oid = tl.maximum(old_id, 0)
+                    old_f = tl.where(old_id >= 0, tl.load(expert_freq_ptr + safe_oid).to(tl.int64), 0)
+                    old_r = tl.where(old_id >= 0, tl.load(expert_recency_ptr + safe_oid).to(tl.int64), -1)
+                    old_age = tl.where(old_r >= 0, (step - old_r) // num_layers, 64)
+                    old_df = tl.where(old_age >= 32, old_f >> 2, tl.where(old_age >= 12, old_f >> 1, old_f))
+                    admit = tl.where(old_u == 1, (i == 0) & (e_freq >= 4), e_freq > old_df)
+                    tl.store(usage_ptr + victim, tl.where(admit, mru_stamp, 1))
+                else:
+                    tl.store(usage_ptr + victim, mru_stamp)
+            else:
+                tl.store(usage_ptr + victim, mru_stamp)
             tl.store(evict_slots_ptr + i, victim)
             tl.store(src_indices_ptr + i, e)  # layer-local row
             tl.debug_barrier()  # the next scan must see this victim's stamp
@@ -459,9 +633,12 @@ def _ensure_experts_hybrid_kernel(
         tl.store(row + 2, tl.load(row + 2) + n_active)
         tl.store(row + 3, tl.load(row + 3) + 1)
 
-    # Bump every active expert's recency to this step (LRU on the expert): an overflow miss
-    # computed on the CPU now ranks high if it recurs, so it gets fetched next time.
-    if BY_RECENCY:
+    # Bump every active expert's recency (and decayed frequency under TINY_LFU_BIP) to this step.
+    if TINY_LFU_BIP:
+        tl.store(expert_freq_ptr + base + off_e, new_freq.to(tl.int32), mask=is_active & e_mask)
+        step_vec = tl.zeros((BLOCK_E,), dtype=tl.int64) + step
+        tl.store(expert_recency_ptr + base + off_e, step_vec, mask=is_active & e_mask)
+    elif BY_RECENCY:
         step_vec = tl.zeros((BLOCK_E,), dtype=tl.int64) + step
         tl.store(expert_recency_ptr + base + off_e, step_vec, mask=is_active & e_mask)
 
@@ -472,15 +649,93 @@ def _prefill_hit_compact_kernel(
     dst_ptr,      # [num_experts] int32 out: buffer rows (expert ids), compacted
     src_ptr,      # [num_experts] int32 out: pool-local slots, compacted
     num_ptr,      # [1] int64 out: hit count
+    active_slots_ptr,  # [1] int32: dynamic VMM active upper bound
     threshold,    # first pool-local slot outside the staging buffers
     num_experts,
     BLOCK: tl.constexpr,
 ):
     offs = tl.arange(0, BLOCK)
     lane = offs < num_experts
+    eff_active = tl.load(active_slots_ptr)
     slots = tl.load(slot_ptr + offs, mask=lane, other=-1)
-    is_hit = lane & (slots >= threshold)
+    is_hit = lane & (slots >= threshold) & (slots < eff_active)
     pos = tl.cumsum(is_hit.to(tl.int32)) - 1
     tl.store(dst_ptr + pos, offs.to(tl.int32), mask=is_hit)
     tl.store(src_ptr + pos, slots, mask=is_hit)
     tl.store(num_ptr, tl.sum(is_hit.to(tl.int64)))
+
+
+@triton.jit
+def _invalidate_slice_kernel(
+    slot_for_id_ptr,
+    id_of_slot_ptr,
+    usage_ptr,
+    start,
+    count,
+    total_ids,
+    BLOCK: tl.constexpr,
+):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = off < count
+    s = start + off
+    old_id = tl.load(id_of_slot_ptr + s, mask=m, other=-1)
+    valid = m & (old_id >= 0) & (old_id < total_ids)
+    tl.store(slot_for_id_ptr + old_id, -1, mask=valid)
+    tl.store(id_of_slot_ptr + s, -1, mask=m)
+    tl.store(usage_ptr + s, 0, mask=m)
+
+
+@triton.jit
+def _invalidate_idx_kernel(
+    slot_for_id_ptr,
+    id_of_slot_ptr,
+    usage_ptr,
+    slots_ptr,
+    count,
+    total_ids,
+    BLOCK: tl.constexpr,
+):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = off < count
+    s = tl.load(slots_ptr + off, mask=m, other=0)
+    old_id = tl.load(id_of_slot_ptr + s, mask=m, other=-1)
+    valid = m & (old_id >= 0) & (old_id < total_ids)
+    tl.store(slot_for_id_ptr + old_id, -1, mask=valid)
+    tl.store(id_of_slot_ptr + s, -1, mask=m)
+    tl.store(usage_ptr + s, 0, mask=m)
+
+
+def invalidate_prefill_slots(cache, slots: slice | torch.Tensor) -> None:
+    """Zero-sync GPU invalidation of prefill staging slots (avoids PyTorch nonzero() host sync)."""
+    total_ids = int(cache.slot_for_id.numel())
+    if isinstance(slots, slice):
+        start, stop, step = slots.indices(int(cache.id_of_slot.numel()))
+        if step == 1:
+            count = max(0, stop - start)
+            if count == 0:
+                return
+            block = 256
+            _invalidate_slice_kernel[(triton.cdiv(count, block),)](
+                cache.slot_for_id.view(-1),
+                cache.id_of_slot,
+                cache.usage,
+                start,
+                count,
+                total_ids,
+                BLOCK=block,
+            )
+            return
+        slots = torch.arange(start, stop, step, dtype=torch.int64, device=cache.device)
+    count = int(slots.numel())
+    if count == 0:
+        return
+    block = 256
+    _invalidate_idx_kernel[(triton.cdiv(count, block),)](
+        cache.slot_for_id.view(-1),
+        cache.id_of_slot,
+        cache.usage,
+        slots,
+        count,
+        total_ids,
+        BLOCK=block,
+    )

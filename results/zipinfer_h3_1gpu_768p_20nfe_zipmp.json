@@ -1,0 +1,112 @@
+{
+  "model": "MiniMax-H3",
+  "mode": "zipmp",
+  "gpus": "1",
+  "num_gpus": 1,
+  "gpu_name": "NVIDIA GeForce RTX 4090",
+  "torch_version": "2.14.1+cu130",
+  "cuda_version": "13.0",
+  "short_edge": 768,
+  "steps": 20,
+  "computed_steps": 20,
+  "cached_steps": 0,
+  "resident_layers": 2,
+  "adaln_mode": "cache_path",
+  "prompt_sha256": "0c2b067fe30257b3",
+  "seed": 1101,
+  "returncode": 0,
+  "proc_wall_s": 806.37,
+  "timing_note": "stages.perf_total_s measures all pipeline generation stages reported by perf.json (dominated by TextEncoding + Denoising + Decoding plus validation/latent prep); proc_wall_s additionally includes cold checkpoint load & online INT8 quantization.",
+  "stages": {
+    "InputValidationStage": 0.0,
+    "MiniMaxH3PartitionAdmissionStage": 0.0,
+    "MiniMaxH3TextEncodingStage": 3.186,
+    "MiniMaxH3VisualEncodingStage": 0.001,
+    "MiniMaxH3AudioEncodingStage": 0.0,
+    "MiniMaxH3LatentPreparationStage": 0.048,
+    "MiniMaxH3TimestepPreparationStage": 0.023,
+    "MiniMaxH3DenoisingStage": 232.066,
+    "MiniMaxH3DecodingStage": 16.137,
+    "Scheduler.return_result.spill_arrays": 0.0,
+    "Scheduler.return_result.spill_cuda": 0.0,
+    "SchedulerClient.materialize_file_refs": 0.0,
+    "perf_total_s": 251.561,
+    "denoise_steps_s": [
+      32.71,
+      10.236,
+      10.283,
+      10.312,
+      10.328,
+      10.341,
+      10.355,
+      10.37,
+      10.377,
+      10.39,
+      10.402,
+      10.401,
+      10.409,
+      10.408,
+      10.409,
+      10.412,
+      10.411,
+      10.419,
+      10.413,
+      10.412
+    ],
+    "step0_s": 32.71,
+    "median_step_s": 10.402,
+    "peak_reserved_mb": 18020.0,
+    "peak_allocated_mb": 15874.2,
+    "TextEncoding_s": 3.186,
+    "Denoising_s": 232.065,
+    "Decoding_s": 16.137
+  },
+  "plugin_stats": {
+    "attn": {
+      "exact_calls": 0,
+      "ring_v3_calls": 0,
+      "ring_v5_calls": 0,
+      "v3_calls": 1002,
+      "v5_calls": 0
+    },
+    "gemm": {
+      "quantized_layers": 208,
+      "raw_bytes": 40076574720,
+      "zip_bytes": 32574889984
+    }
+  },
+  "env_snapshot": {
+    "ZIPH3_ATTN": "v3_bk128",
+    "ZIPH3_FUSED_QKROPE": "0",
+    "ZIPH3_GEMM": "zipmp_dualspw",
+    "ZIPH3_M_CHUNK": "16384",
+    "ZIPH3_RING_V3": "0",
+    "ZIPH3_SHM_RING": "0",
+    "ZIPH3_V3_PV_SKIP_TAU": "0.0"
+  },
+  "git_head": "ae062c8fedf0dc5cba60e5df3fd6498d1c852252",
+  "git_dirty": true,
+  "quality": {
+    "cand_sha256": "7bb6583bc92fa08baf0fbced0b2eda222793ae8cdbabeb384b91588bc232d305",
+    "ref_sha256": "2f62c69ff8fc9be84a1e2120b5175661fd415c85b44a316f8cfa1b87991f8f09",
+    "mp4_bit_exact": false,
+    "video": {
+      "frames": 107,
+      "shape": [
+        768,
+        1344,
+        3
+      ],
+      "max_abs_diff": 225,
+      "mean_abs_diff": 9.4439,
+      "global_psnr_db": 21.761,
+      "mean_frame_psnr_db": 22.637,
+      "mean_ssim": 0.8082
+    },
+    "audio": {
+      "max_abs_diff": 0.073221,
+      "mean_abs_diff": 0.003944
+    },
+    "ref_basename": "raw20.mp4"
+  }
+}

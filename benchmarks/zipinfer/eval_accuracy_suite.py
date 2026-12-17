@@ -50,6 +50,7 @@ MODELS = {
                 "label": "BF16 Reference",
                 "path": os.path.join(_MODEL_ROOT, "Qwen3.8-27B"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_DENSE_STAGE_LAYERS": "18-63",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_ZIPMP_SWAP": "0",
@@ -95,6 +96,7 @@ MODELS = {
                 "label": "Official FP8 (E4M3)",
                 "path": os.path.join(_MODEL_ROOT, "Qwen3.8-27B-FP8"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_DENSE_STAGE_LAYERS": "32-63",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_ZIPMP_SWAP": "0",
@@ -104,6 +106,7 @@ MODELS = {
                 "label": "Official NVFP4 (4-bit)",
                 "path": os.path.join(_MODEL_ROOT, "Qwen3.8-27B-NVFP4"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_DENSE_STAGE_LAYERS": "48-63",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_ZIPMP_SWAP": "0",
@@ -123,6 +126,7 @@ MODELS = {
                 "label": "BF16 Reference",
                 "path": os.path.join(_MODEL_ROOT, "Qwen4-35B-A3B"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_Q38_ZIP_MEGA": "0",
                     "FREETOKEN_Q38_ZIP_BF16_MOE": "0",
@@ -170,6 +174,7 @@ MODELS = {
                 "label": "Official FP8 (E4M3)",
                 "path": os.path.join(_MODEL_ROOT, "Qwen4-35B-A3B-FP8"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_Q38_ZIP_MEGA": "0",
                     "FREETOKEN_Q38_ZIP_BF16_MOE": "0",
@@ -208,6 +213,7 @@ MODELS = {
                 "label": "BF16 Reference",
                 "path": os.path.join(_MODEL_ROOT, "Qwen3.6-35B-A3B"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_Q38_ZIP_MEGA": "0",
                     "FREETOKEN_Q38_ZIP_BF16_MOE": "0",
@@ -273,6 +279,7 @@ MODELS = {
                 "label": "Official FP8 (E4M3)",
                 "path": os.path.join(_MODEL_ROOT, "Qwen3.6-35B-A3B-FP8"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_Q38_ZIP_MEGA": "0",
                     "FREETOKEN_Q38_ZIP_BF16_MOE": "0",
@@ -283,6 +290,7 @@ MODELS = {
                 "label": "Official NVFP4 (4-bit)",
                 "path": os.path.join(_MODEL_ROOT, "Qwen3.6-35B-A3B-NVFP4"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_Q38_ZIP_MEGA": "0",
                     "FREETOKEN_Q38_ZIP_BF16_MOE": "0",
@@ -321,6 +329,7 @@ MODELS = {
                 "label": "Official FP8 (E4M3)",
                 "path": os.path.join(_MODEL_ROOT, "Qwen3.8-Flash-Next-FP8"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_Q38_ZIP_MEGA": "0",
                     "FREETOKEN_Q38_ZIP_BF16_MOE": "0",
@@ -331,6 +340,7 @@ MODELS = {
                 "label": "Official NVFP4 (4-bit)",
                 "path": os.path.join(_MODEL_ROOT, "Qwen3.8-Flash-Next-NVFP4"),
                 "env": {
+                    "ZIPINFER_MODE": "off",
                     "FREETOKEN_ZIPMP": "0",
                     "FREETOKEN_Q38_ZIP_MEGA": "0",
                     "FREETOKEN_Q38_ZIP_BF16_MOE": "0",
@@ -984,9 +994,12 @@ def run_model_suite(model_key: str, gpu: int, precisions: list[str] | None = Non
 
         env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-        env["CUDA_HOME"] = "/usr/local/cuda-13.2"
-        if "/usr/local/cuda-13.2/bin" not in env.get("PATH", ""):
-            env["PATH"] = "/usr/local/cuda-13.2/bin:" + env.get("PATH", "")
+        cuda_home = env.get("CUDA_HOME") or ("/usr/local/cuda" if os.path.isdir("/usr/local/cuda") else "")
+        if cuda_home:
+            env["CUDA_HOME"] = cuda_home
+            cuda_bin = os.path.join(cuda_home, "bin")
+            if os.path.isdir(cuda_bin) and cuda_bin not in env.get("PATH", ""):
+                env["PATH"] = cuda_bin + ":" + env.get("PATH", "")
         env["PYTHONPATH"] = OURS_PYTHONPATH
         env["FREETOKEN_DISTRIBUTED_ADDR"] = f"tcp://127.0.0.1:{29930 + gpu * 20 + idx}"
         for k in list(env.keys()):

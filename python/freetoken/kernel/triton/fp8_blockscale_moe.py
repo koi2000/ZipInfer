@@ -15,7 +15,15 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.e4m3_compat import e4m3_kernel_view, e4m3_native_cx, e4m3_u8_to_f32
+from freetoken.kernel.triton.e4m3_compat import (
+    e4m3_act_dtype,
+    e4m3_kernel_view,
+    e4m3_native,
+    e4m3_native_cx,
+    e4m3_u8_to_f32,
+    f32_to_e4m3,
+    round_e4m3,
+)
 
 _TL = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16, torch.float32: tl.float32}
 
@@ -159,7 +167,7 @@ def _prefill_fp8_moe_kernel(
     a_ptr, w_ptr, s_ptr, c_ptr,
     topk_weights_ptr, sorted_token_ids_ptr, expert_ids_ptr, num_tokens_post_padded_ptr,
     a_scale_ptr,
-    N, K, EM, num_valid_tokens,
+    N, K, EM, num_valid_tokens, num_experts,
     stride_am, stride_ak,
     stride_we, stride_wn, stride_wk,
     stride_se, stride_sn, stride_sk,
@@ -168,7 +176,7 @@ def _prefill_fp8_moe_kernel(
     stride_tw,
     BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr, MUL_ROUTED_WEIGHT: tl.constexpr, top_k: tl.constexpr,
-    compute_type: tl.constexpr,
+    compute_type: tl.constexpr, USE_F16_ACC: tl.constexpr = False,
 ):
     """W8A8: ``a`` is fp8 (per-128-K-group act scale ``a_scale``), ``w`` fp8 (per-128x128
     block scale ``s``); ``tl.dot`` runs on fp8 tensor cores, both scales applied per K-block."""
@@ -194,6 +202,8 @@ def _prefill_fp8_moe_kernel(
     a_rows = offs_token // top_k
     a_ptrs = a_ptr + (a_rows[:, None] * stride_am + offs_k[None, :] * stride_ak)
     slot = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    if slot < 0 or slot >= num_experts:
+        return
     w_base = w_ptr + slot * stride_we + offs_bn[None, :] * stride_wn
     sn = pid_n  # BLOCK_SIZE_N == 128 -> one weight-scale N-block per tile
     s_base = s_ptr + slot * stride_se + sn * stride_sn
@@ -210,7 +220,10 @@ def _prefill_fp8_moe_kernel(
             w = e4m3_u8_to_f32(tl.load(w_base + offs_k[:, None] * stride_wk, mask=w_mask, other=0)).to(tl.bfloat16)
         wsc = tl.load(s_base + kb * stride_sk).to(tl.float32)
         asc = tl.load(as_base + kb * stride_ask, mask=token_mask, other=0.0).to(tl.float32)
-        acc += tl.dot(a, w) * asc[:, None] * wsc
+        if USE_F16_ACC:
+            acc += tl.dot(a, w, out_dtype=tl.float16).to(tl.float32) * asc[:, None] * wsc
+        else:
+            acc += tl.dot(a, w, out_dtype=tl.float32) * asc[:, None] * wsc
         a_ptrs += BLOCK_SIZE_K * stride_ak
         w_base += BLOCK_SIZE_K * stride_wk
 
@@ -224,58 +237,147 @@ def _prefill_fp8_moe_kernel(
 
 
 def _prefill_gemm(a_fp8, a_scale, w, s, c, tw, sorted_ids, expert_ids, ntpp, num_valid,
-                  kernel_top_k, mul_routed_weight, cfg):
-    N, K = w.shape[1], w.shape[2]
+                  kernel_top_k, mul_routed_weight, cfg, *, use_f16_acc: bool = False):
+    num_experts, N, K = w.shape[0], w.shape[1], w.shape[2]
     EM = sorted_ids.shape[0]
     w = e4m3_kernel_view(w)
     grid = lambda META: (triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),)  # noqa: E731
     _prefill_fp8_moe_kernel[grid](
-        a_fp8, w, s, c, tw, sorted_ids, expert_ids, ntpp, a_scale, N, K, EM, num_valid,
+        a_fp8, w, s, c, tw, sorted_ids, expert_ids, ntpp, a_scale, N, K, EM, num_valid, num_experts,
         a_fp8.stride(0), a_fp8.stride(1),
         w.stride(0), w.stride(1), w.stride(2),
         s.stride(0), s.stride(1), s.stride(2),
         a_scale.stride(0), a_scale.stride(1),
         c.stride(1), c.stride(2), tw.stride(0),
         MUL_ROUTED_WEIGHT=mul_routed_weight, top_k=kernel_top_k,
-        compute_type=_TL.get(c.dtype, tl.bfloat16), **cfg,
+        compute_type=_TL.get(c.dtype, tl.bfloat16),
+        USE_F16_ACC=bool(use_f16_acc and e4m3_native()), **cfg,
     )
+
+
+@triton.jit
+def _fused_silu_mul_quant_fp8_kernel(
+    gu_ptr,      # [M, 2*I] bf16
+    out_fp8_ptr, # [M, I] float8_e4m3fn (or bf16 on emulated pre-SM89)
+    out_sc_ptr,  # [M, I//128] fp32
+    M, I,
+    stride_gum, stride_om, stride_sm,
+    FP8_MAX: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+):
+    """Single-pass fused SiLU(gate) * up -> per-128-group E4M3 quantization (eliminates ic2 HBM round-trip!)."""
+    row = tl.program_id(0)
+    grp = tl.program_id(1)
+    if row >= M:
+        return
+    offs = grp * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
+    g = tl.load(gu_ptr + row * stride_gum + offs).to(tl.float32)
+    u = tl.load(gu_ptr + row * stride_gum + I + offs).to(tl.float32)
+    y = ((g / (1.0 + tl.exp(-g))) * u).to(gu_ptr.dtype.element_ty).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-10)
+    sc = amax / FP8_MAX
+    q = tl.clamp(y / sc, -FP8_MAX, FP8_MAX)
+    if e4m3_native_cx():
+        q = f32_to_e4m3(q)
+    else:
+        q = round_e4m3(q).to(tl.bfloat16)
+    tl.store(out_fp8_ptr + row * stride_om + offs, q)
+    tl.store(out_sc_ptr + row * stride_sm + grp, sc)
+
+
+def fused_silu_mul_quant_fp8(gu_bf16: torch.Tensor, fp8_max: float = 448.0) -> tuple[torch.Tensor, torch.Tensor]:
+    M, two_i = gu_bf16.shape
+    I = two_i // 2
+    assert (I % 128) == 0, f"fused_silu_mul_quant_fp8 requires inter % 128 == 0, got {I}"
+    out_fp8 = torch.empty((M, I), dtype=e4m3_act_dtype(), device=gu_bf16.device)
+    out_sc = torch.empty((M, I // 128), dtype=torch.float32, device=gu_bf16.device)
+    grid = (M, I // 128)
+    _fused_silu_mul_quant_fp8_kernel[grid](
+        gu_bf16, out_fp8, out_sc, M, I,
+        gu_bf16.stride(0), out_fp8.stride(0), out_sc.stride(0),
+        FP8_MAX=float(fp8_max), GROUP_SIZE=128, num_warps=4,
+    )
+    return out_fp8, out_sc
 
 
 def fused_experts_fp8_blockscale(
     hidden_states, gate_up, gate_up_scale, down, down_scale,
     topk_weights, topk_ids, num_experts, activation="silu", act_alpha=1.0, act_limit=float("inf"),
+    has_masked_routes: bool = False,
 ) -> torch.Tensor:
     """Prefill inline-dequant block-fp8 MoE. ``topk_ids`` index expert rows in [0, num_experts)
     (materialized layer: position == expert id)."""
     from freetoken.kernel import moe_sum_reduce_triton
     from freetoken.layers import gated_act_and_mul
-    from freetoken.kernel.triton.fp8_block_linear import per_token_group_quant_fp8
+    from freetoken.kernel.triton.fp8_block_linear import (
+        ZIPSCALE_FP8_ZT_ACT_MAX,
+        per_token_group_quant_fp8,
+    )
     from freetoken.moe.fused import moe_align_block_size
+    from freetoken.zip_config import zipscale_fp8_enabled
 
     M, H = hidden_states.shape
     top_k = topk_ids.shape[1]
     two_i = gate_up.shape[1]
     inter = two_i // 2
     dev, dt = hidden_states.device, hidden_states.dtype
-    cfg = dict(BLOCK_SIZE_M=64 if M > 64 else 16, BLOCK_SIZE_N=128, BLOCK_SIZE_K=128,
-               GROUP_SIZE_M=8, num_warps=8 if M > 64 else 4, num_stages=3)
 
-    sorted_ids, expert_ids, ntpp = moe_align_block_size(topk_ids, cfg["BLOCK_SIZE_M"], num_experts)
+    # ZipScale-FP8 (660T FP8-acc-FP16) activates only above the real-weight SM89 compute crossover
+    # (m_avg = M*top_k/E >= 64 and M >= 2048) where MoE breaks out of the HBM weight-read floor.
+    # Uses exact 448/2^9 = 0.875 zero-weight-touch activation anchoring (0 overflow, 0 weight mods).
+    m_avg = (M * top_k) / max(int(num_experts), 1)
+    use_f16 = (
+        M >= 2048
+        and m_avg >= 64.0
+        and e4m3_native()
+        and zipscale_fp8_enabled(dev.index if dev.type == "cuda" else None)
+    )
+    act_max = ZIPSCALE_FP8_ZT_ACT_MAX if use_f16 else 448.0
+
+    # Real-weight SM89 calibrated tile schedule:
+    # - ZipScale-FP8 compute regime (m_avg>=64): BM=64 (w=8 at M<=4096, w=4 at M>4096)
+    # - Memory-bound / FP32-acc regime: BM=16 (M<=64), BM=32 (M<=4096), BM=64 (M>4096)
+    if use_f16:
+        bm = 64
+        nw = 8 if M <= 4096 else 4
+    else:
+        bm = 16 if M <= 64 else (32 if M <= 4096 else 64)
+        nw = 4
+    cfg = dict(BLOCK_SIZE_M=bm, BLOCK_SIZE_N=128, BLOCK_SIZE_K=128,
+               GROUP_SIZE_M=8, num_warps=nw, num_stages=3)
+
+    # When 3-Way heavy-tail CPU/GPU prefill delegates light experts to CPU, masked slots carry -1.
+    # Remap -1 -> num_experts (dummy bin supported by moe_align_block_size(..., num_experts+1)),
+    # skip slot >= num_experts inside _prefill_fp8_moe_kernel, and zero-init ic1/ic3 so masked
+    # routes contribute exact 0.0 before CPU partial outputs are added.
+    align_ids = torch.where(topk_ids < 0, num_experts, topk_ids) if has_masked_routes else topk_ids
+    sorted_ids, expert_ids, ntpp = moe_align_block_size(align_ids, cfg["BLOCK_SIZE_M"], num_experts)
     tw = topk_weights.reshape(-1).contiguous()
     num_valid = topk_ids.numel()
 
     # W8A8: quantize the activation to fp8 per-128-K group before each grouped GEMM so the
     # kernel runs on fp8 tensor cores (compute-bound prefill); both block scales applied in-loop.
-    a1_fp8, a1_scale = per_token_group_quant_fp8(hidden_states, 128)
-    ic1 = torch.empty((M, top_k, two_i), device=dev, dtype=dt)
+    a1_fp8, a1_scale = per_token_group_quant_fp8(hidden_states, 128, fp8_max=act_max)
+    ic1 = torch.zeros((M, top_k, two_i), device=dev, dtype=dt) if has_masked_routes else torch.empty((M, top_k, two_i), device=dev, dtype=dt)
     _prefill_gemm(a1_fp8, a1_scale, gate_up, gate_up_scale, ic1, tw, sorted_ids, expert_ids, ntpp,
-                  num_valid, top_k, False, cfg)
-    ic2 = torch.empty((M * top_k, inter), device=dev, dtype=dt)
-    gated_act_and_mul(activation, ic1.view(-1, two_i), ic2, alpha=act_alpha, limit=act_limit)
-    a2_fp8, a2_scale = per_token_group_quant_fp8(ic2, 128)
-    ic3 = torch.empty((M, top_k, H), device=dev, dtype=dt)
+                  num_valid, top_k, False, cfg, use_f16_acc=use_f16)
+    if (
+        activation == "silu"
+        and act_alpha == 1.0
+        and act_limit == float("inf")
+        and (inter % 128 == 0)
+    ):
+        a2_fp8, a2_scale = fused_silu_mul_quant_fp8(ic1.view(-1, two_i), fp8_max=act_max)
+    else:
+        ic2 = torch.empty((M * top_k, inter), device=dev, dtype=dt)
+        gated_act_and_mul(activation, ic1.view(-1, two_i), ic2, alpha=act_alpha, limit=act_limit)
+        a2_fp8, a2_scale = per_token_group_quant_fp8(ic2, 128, fp8_max=act_max)
+        del ic2
+    # Release stage-1 buffers before allocating ic3 ([M, top_k, H] = 800 MiB at M=16K, top_k=10, H=2560)
+    del ic1, a1_fp8, a1_scale
+    ic3 = torch.zeros((M, top_k, H), device=dev, dtype=dt) if has_masked_routes else torch.empty((M, top_k, H), device=dev, dtype=dt)
     _prefill_gemm(a2_fp8, a2_scale, down, down_scale, ic3, tw, sorted_ids, expert_ids, ntpp,
-                  num_valid, 1, True, cfg)
+                  num_valid, 1, True, cfg, use_f16_acc=use_f16)
     out = torch.empty_like(hidden_states)
     moe_sum_reduce_triton(ic3, out)
     return out
@@ -284,6 +386,7 @@ def fused_experts_fp8_blockscale(
 __all__ = [
     "fused_experts_decode_fp8_blockscale",
     "fused_experts_fp8_blockscale",
+    "fused_silu_mul_quant_fp8",
     "_decode_fp8_moe_kernel",
     "_prefill_fp8_moe_kernel",
 ]

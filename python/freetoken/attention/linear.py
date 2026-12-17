@@ -48,6 +48,7 @@ class FLAMetadata:
     track_h_row: torch.Tensor | None = None      # [nt] int64 row into h (boh_i + aligned//CHUNK)
     track_conv_src: torch.Tensor | None = None   # [nt, kernel-1] int64 conv-input token positions
     track_boundary_row: torch.Tensor | None = None  # [nt] int64 forward-local row of the track boundary; states with their own left context (qwen4_exp PLE) derive their windows from it
+    track_host_splits: list[tuple[int, int, int]] | None = None  # [(req_i, cut_len_in_req, dst_slot), ...] for zero-sync GDN-Horizon tracking
 
 
 def gdn_slot(req) -> int:
@@ -105,7 +106,7 @@ def _build_track_metadata(reqs, cu_host, device, pin, km1: int):
     prefill forward, snapshot its GDN state at the deepest mid-chunk boundary into its current
     ping-pong slot. Returns the ``FLAMetadata`` track kwargs, all None when no request
     tracks (non-hybrid, or all extends < CHUNK+1)."""
-    empty = dict(track_dst=None, track_src=None, track_h_row=None, track_conv_src=None, track_boundary_row=None)
+    empty = dict(track_dst=None, track_src=None, track_h_row=None, track_conv_src=None, track_boundary_row=None, track_host_splits=None)
     if not any(r.mamba_ping_pong is not None for r in reqs):
         return empty
     from freetoken.kernel.fla.chunk import CHUNK_SIZE
@@ -116,7 +117,7 @@ def _build_track_metadata(reqs, cu_host, device, pin, km1: int):
         "would reach before this forward's first token"
     )
     boh = prepare_chunk_offsets(cu_host, CHUNK_SIZE).tolist()
-    dst, src, h_row, conv_src, boundary_rows = [], [], [], [], []
+    dst, src, h_row, conv_src, boundary_rows, host_splits = [], [], [], [], [], []
     for i, r in enumerate(reqs):
         if r.mamba_ping_pong is None:
             continue
@@ -127,11 +128,13 @@ def _build_track_metadata(reqs, cu_host, device, pin, km1: int):
             continue
         off = int(cu_host[i])
         boundary = r.cached_len + c * CHUNK_SIZE
-        dst.append(r.mamba_ping_pong[r.mamba_next_track_idx])
+        dst_slot = r.mamba_ping_pong[r.mamba_next_track_idx]
+        dst.append(dst_slot)
         src.append(gdn_slot(r))
         h_row.append(boh[i] + c)
         conv_src.append([off + c * CHUNK_SIZE - km1 + j for j in range(km1)])
         boundary_rows.append(off + c * CHUNK_SIZE)
+        host_splits.append((i, c * CHUNK_SIZE, int(dst_slot)))
         r.mamba_last_track_seqlen = boundary
         r.mamba_next_track_idx = 1 - r.mamba_next_track_idx
     if not dst:
@@ -143,6 +146,7 @@ def _build_track_metadata(reqs, cu_host, device, pin, km1: int):
         track_h_row=to(h_row, dtype=torch.int64),
         track_conv_src=to(conv_src, dtype=torch.int64),
         track_boundary_row=to(boundary_rows, dtype=torch.int64),
+        track_host_splits=host_splits,
     )
 
 
@@ -172,7 +176,9 @@ class LinearAttnBackend(BaseAttnBackend):
         self.device = device
         self.pool = pool
         self.capture: FLACaptureData | None = None
+        self._cu_seqlens_by_rpr: dict[int, torch.Tensor] = {}
         self.capture_bs: List[int] = []
+        self._capture_max_bs: int = 0
 
     def forward(
         self,
@@ -189,17 +195,33 @@ class LinearAttnBackend(BaseAttnBackend):
     def prepare_metadata(self, batch: "Batch") -> None:
         batch.fla_metadata = build_fla_metadata(batch, self.device, self.pool)
 
+    def reset_capture(self) -> None:
+        super().reset_capture()
+        self._cu_seqlens_by_rpr = {}
+        self.capture_bs = []
+        self._capture_max_bs = 0
+
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int], rows_per_req: int = 1) -> None:
-        assert self.capture is None, "Capture already initialized."
-        self.capture = FLACaptureData.create(max(bs_list), self.device, rows_per_req=rows_per_req)
-        self.capture_bs = sorted(bs_list)
+        max_bs = max(bs_list)
+        rpr = max(1, int(rows_per_req))
+        if self.capture is None or max_bs > self._capture_max_bs:
+            eff_max_bs = max(max_bs, self._capture_max_bs)
+            self.capture = FLACaptureData.create(eff_max_bs, self.device, rows_per_req=rpr)
+            self._capture_max_bs = eff_max_bs
+        if rpr not in self._cu_seqlens_by_rpr or self._cu_seqlens_by_rpr[rpr].numel() < self._capture_max_bs + 1:
+            self._cu_seqlens_by_rpr[rpr] = torch.arange(
+                self._capture_max_bs + 1, dtype=torch.int32, device=self.device
+            ) * rpr
+        self.capture_bs = sorted(set(self.capture_bs) | set(bs_list))
 
     def prepare_for_capture(self, batch: "Batch") -> None:
         assert (bs := batch.padded_size) in self.capture_bs and self.capture
         capture = self.capture
+        rpr = int(getattr(batch, "rows_per_req", None) or 1)
+        cu = self._cu_seqlens_by_rpr.get(rpr, capture.cu_seqlens)[: bs + 1]
         # capture on the padding request's state slot, so the captured gather/scatter touches scratch; replay writes the real slots
         capture.cache_indices[:bs].fill_(gdn_slot(batch.padded_reqs[0]))
-        batch.fla_metadata = FLAMetadata(cu_seqlens=capture.cu_seqlens[: bs + 1], cache_indices=capture.cache_indices[:bs])
+        batch.fla_metadata = FLAMetadata(cu_seqlens=cu, cache_indices=capture.cache_indices[:bs])
         if batch.phase == "verify":
             batch.fla_metadata.verify_scratch = self.pool.verify_scratch
 

@@ -88,6 +88,30 @@ CASES: dict[str, dict[str, Any]] = {
         "workloads": [(4096, 1), (4096, 4), (4096, 8), (65536, 1), (262144, 1)],
         "cache_dir": _CACHE_DIR,
     },
+    "qwen36_35b_hybrid_24g": {
+        "model_key": "qwen36_35b",
+        "dir": "Qwen3.6-35B-A3B",
+        "is_moe": True,
+        "vram_tier_gib": 24,
+        "host_ram_tier_gib": 256,
+        "cpu_cores": 64,
+        "draft": "off",
+        "decode_tokens": 32,
+        "workloads": [(4096, 1), (4096, 4), (4096, 8), (65536, 1), (262144, 1)],
+        "cache_dir": _CACHE_DIR,
+    },
+    "qwen4_35b_fp8_mtp_24g": {
+        "model_key": "qwen4_35b_fp8",
+        "dir": "Qwen4-35B-A3B-FP8",
+        "is_moe": True,
+        "vram_tier_gib": 24,
+        "host_ram_tier_gib": 256,
+        "cpu_cores": 64,
+        "draft": "mtp",
+        "decode_tokens": 32,
+        "workloads": [(4096, 1), (4096, 4), (4096, 8), (65536, 1), (65536, 8)],
+        "cache_dir": _CACHE_DIR,
+    },
     "qwen38_flash_next_e2_3": {
         "model_key": "qwen38_flash_next",
         "dir": "Qwen3.8-Flash-Next",
@@ -104,7 +128,7 @@ CASES: dict[str, dict[str, Any]] = {
 
 
 def _ensure_q4_alias(model_dir: Path) -> Path:
-    alias = Path("/tmp/zipinfer_qwen4_alias_bf16")
+    alias = Path(f"/tmp/zipinfer_alias_{model_dir.name}")
     alias.mkdir(parents=True, exist_ok=True)
     for item in model_dir.iterdir():
         dst = alias / item.name
@@ -221,6 +245,14 @@ try:
     except Exception:
         layer_first_prefill_enabled = lambda: False
         run_q38_layer_first_prefill = None
+    try:
+        from freetoken.models.qwen3_5_moe.zip_mega_q36 import (
+            q36_layer_first_enabled,
+            run_q36_layer_first_prefill,
+        )
+    except Exception:
+        q36_layer_first_enabled = lambda: False
+        run_q36_layer_first_prefill = None
 
     workloads = cfg["workloads"]
     decode_tokens = int(cfg["decode_tokens"])
@@ -251,7 +283,7 @@ try:
             ple_backend="disk",
             embed_weights="host",
             moe_cache_auto=True,
-            kv_reserve_tokens=min(max_kv_need + 512, 265000),
+            kv_reserve_tokens=max(265000, max_kv_need + 512) if max_kv_need > 265000 else min(max_kv_need + 512, 265000),
             moe_prefill_overlap=True,
             moe_cpu_threads=int(cfg["cpu_threads"]),
             cuda_graph_max_bs=0,
@@ -371,14 +403,25 @@ try:
                 torch.cuda.synchronize(dev)
                 t_pf = time.perf_counter()
 
+                _lm_inner = getattr(engine.model, "language_model", engine.model)
+                _has_hc = hasattr(getattr(_lm_inner, "model", _lm_inner), "hc_count")
                 use_q38_lf = (
-                    is_moe and engine.spec is None and run_q38_layer_first_prefill is not None
+                    is_moe and _has_hc and engine.spec is None and run_q38_layer_first_prefill is not None
                     and layer_first_prefill_enabled() and ctx_len > max_extend
+                )
+                use_q36_lf = (
+                    is_moe and (not _has_hc) and engine.spec is None and run_q36_layer_first_prefill is not None
+                    and q36_layer_first_enabled() and ctx_len > max_extend
                 )
                 if use_q38_lf:
                     ll, _, _ = run_q38_layer_first_prefill(
                         engine, bf, row_locs[ri], ctx_len, decode_tokens, max_extend,
                         req_slot=ri, linear_slot_idx=ri,
+                    )
+                    ft = int(torch.argmax(ll[-1]).item())
+                elif use_q36_lf:
+                    ll, _ = run_q36_layer_first_prefill(
+                        engine, bf[:ctx_len], ri, row_locs[ri], chunk_size=max_extend,
                     )
                     ft = int(torch.argmax(ll[-1]).item())
                 else:
@@ -580,16 +623,21 @@ except Exception as e:
 def run_case(case_name: str, gpu_id: int, timeout_s: int = 1800) -> dict[str, Any]:
     spec = CASES[case_name]
     orig_dir = Path(_MODEL_ROOT) / spec["dir"]
-    model_path = _ensure_q4_alias(orig_dir) if spec["model_key"] == "qwen4_35b" else orig_dir
+    model_path = _ensure_q4_alias(orig_dir) if spec["model_key"] in ("qwen4_35b", "qwen4_35b_fp8") else orig_dir
 
     vram_tier = int(spec["vram_tier_gib"])
     mem_ratio = VRAM_TIER_MEM_RATIO[vram_tier]
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     env["PYTHONPATH"] = str(_REPO_ROOT / "python")
-    if os.path.isdir("/usr/local/cuda-13.2/bin"):
-        env["CUDA_HOME"] = "/usr/local/cuda-13.2"
-        env["PATH"] = "/usr/local/cuda-13.2/bin:" + env.get("PATH", "")
+    from freetoken.kernel.zipmp import _resolve_cuda_home
+
+    cuda_home = _resolve_cuda_home()
+    if cuda_home:
+        env["CUDA_HOME"] = cuda_home
+        cuda_bin = os.path.join(cuda_home, "bin")
+        if cuda_bin not in env.get("PATH", ""):
+            env["PATH"] = cuda_bin + ":" + env.get("PATH", "")
     for k in list(env.keys()):
         if k.startswith("FREETOKEN_ZIPMP") or k.startswith("FREETOKEN_Q38_") or k.startswith("FREETOKEN_Q36_") or k == "FREETOKEN_DENSE_STAGE_LAYERS":
             env.pop(k, None)
@@ -660,10 +708,17 @@ def main() -> None:
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     all_res: dict[str, Any] = json.loads(args.out.read_text()) if args.out.exists() else {"results": []}
+    try:
+        sha = subprocess.check_output(["git", "-C", str(_REPO_ROOT), "rev-parse", "--short", "HEAD"], text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "-C", str(_REPO_ROOT), "status", "--porcelain"], text=True).strip())
+        all_res["meta"] = {"git_head": sha, "git_dirty": dirty, "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    except Exception:
+        pass
 
     for cname in args.cases:
         print(f"\n================ {cname} ================", flush=True)
         rec = run_case(cname, args.gpu)
+        all_res["results"] = [r for r in all_res.get("results", []) if r.get("case") != cname]
         all_res["results"].append(rec)
         args.out.write_text(json.dumps(all_res, indent=2))
     print(f"\n[DONE] Saved unified synergy results to {args.out}")

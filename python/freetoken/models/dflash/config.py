@@ -25,11 +25,12 @@ class DFlashDraftConfig:
     selector_rank: int
     conv_kernel_size: int
     conv_group_size: int
-    num_target_layers: int
+    num_target_layers: int | None = None
+    is_causal: bool = False
 
 
 def parse_config(hf_config: Any) -> DFlashDraftConfig:
-    """The draft's ``config.json``; only the DFlash 2 shape (non-causal, all sliding, conv + selector, default rope) is served."""
+    """The draft's ``config.json``; supports DFlash 2 (causal or non-causal, all sliding, conv + selector, default rope)."""
     archs = list(getattr(hf_config, "architectures", None) or [])
     if archs != ["DFlash2DraftModel"]:
         raise ValueError(f"expected a DFlash2DraftModel checkpoint, got architectures {archs}")
@@ -39,8 +40,7 @@ def parse_config(hf_config: Any) -> DFlashDraftConfig:
     missing = [key for key in ("block_size", "target_layer_ids", "mask_token_id", "selector_top_k", "conv_group_size") if key not in dc]
     if missing:
         raise ValueError(f"dflash_config lacks {missing}")
-    if getattr(hf_config, "is_causal", False):
-        raise ValueError("only non-causal (is_causal false) DFlash drafts are supported")
+    is_causal = bool(getattr(hf_config, "is_causal", False))
     types = set(getattr(hf_config, "layer_types", None) or ["full_attention"])
     # the ring holds one window; a full-attention draft has no bound
     if types != {"sliding_attention"}:
@@ -74,6 +74,9 @@ def parse_config(hf_config: Any) -> DFlashDraftConfig:
     # each tap fills its own column block of the feature buffer
     if not taps or len(set(taps)) != len(taps) or min(taps) < 0:
         raise ValueError(f"target_layer_ids {list(taps)} must be non-empty, distinct and >= 0")
+    raw_num_target_layers = getattr(hf_config, "num_target_layers", None)
+    if raw_num_target_layers is None:
+        raw_num_target_layers = dc.get("num_target_layers")
     return DFlashDraftConfig(
         hidden_size=hidden,
         num_layers=int(hf_config.num_hidden_layers),
@@ -93,5 +96,6 @@ def parse_config(hf_config: Any) -> DFlashDraftConfig:
         selector_rank=sizes["selector_rank"],
         conv_kernel_size=int(dc["conv_kernel_size"]),
         conv_group_size=group,
-        num_target_layers=int(hf_config.num_target_layers),
+        num_target_layers=None if raw_num_target_layers is None else int(raw_num_target_layers),
+        is_causal=is_causal,
     )

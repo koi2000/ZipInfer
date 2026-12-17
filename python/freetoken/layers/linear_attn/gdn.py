@@ -188,6 +188,7 @@ class GatedDeltaNet(BaseOP):
             )[0]  # [total, num_v, V]
         else:
             from freetoken.kernel.fla import chunk_gated_delta_rule
+            from freetoken.zip_config import gdn_horizon_enabled
 
             mixed = self._conv_prefill(
                 conv_in, pool, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state)
@@ -203,15 +204,94 @@ class GatedDeltaNet(BaseOP):
             # fresh sequences (cached_len==0) must start from a zeroed slot.
             if fla.fresh_state_indices is not None:
                 pool.recurrent_states[li].index_fill_(0, fla.fresh_state_indices, 0.0)
-            o, _, h = chunk_gated_delta_rule(
-                q=q, k=k, v=v, g=g, beta=beta, scale=self.head_k_dim ** -0.5,
-                initial_state=pool.recurrent_states[li], initial_state_indices=fla.cache_indices.to(torch.int32),
-                cu_seqlens=fla.cu_seqlens.to(torch.int64), head_first=False,
-                use_qk_l2norm_in_kernel=True,
-            )
-            core_out = o[0]  # [total, num_v_heads, head_v_dim]
-            if fla.track_dst is not None:
-                self._write_track_snapshot(pool, li, conv_in, h, fla)
+            if (
+                gdn_horizon_enabled()
+                and self.head_k_dim == 128
+                and self.head_v_dim == 128
+                and dtype == torch.bfloat16
+                and pool.recurrent_states[li].dtype == torch.float32
+                and total >= 1
+                and (self.num_v_heads % self.num_k_heads == 0)
+                and (fla.track_dst is None or fla.track_host_splits is not None)
+            ):
+                from freetoken.kernel.gdn_horizon import gdn_sm89_prefill
+
+                seq_lens = [int(r.extend_len) for r in batch.reqs]
+                c_idx = fla.cache_indices.to(torch.int32)
+                if fla.track_dst is None:
+                    has_init = bool(fla.has_initial_state is not None and any(r.cached_len > 0 for r in batch.reqs))
+                    o = gdn_sm89_prefill(
+                        q=q, k=k, v=v, g=g, beta=beta,
+                        scale=self.head_k_dim ** -0.5,
+                        initial_state=pool.recurrent_states[li],
+                        initial_state_indices=c_idx,
+                        cu_seqlens=fla.cu_seqlens.to(torch.int64),
+                        use_qk_l2norm_in_kernel=True,
+                        has_nonzero_init=has_init,
+                        seq_lens=seq_lens,
+                    )
+                    core_out = o[0]
+                else:
+                    # HybridRadixCache track-boundary support: split tracked requests at exact
+                    # chunk boundary `cut` so SM89 Tensor-Core GDN-Horizon runs 5-10x faster on
+                    # Agent multi-turn delta prefills while producing bit-exact state snapshots!
+                    split_by_req = {ri: (cut, dslot) for ri, cut, dslot in fla.track_host_splits}
+                    rec = pool.recurrent_states[li]
+                    out_buf = torch.empty_like(v[0])
+                    off = 0
+                    for ri, slen in enumerate(seq_lens):
+                        if slen <= 0:
+                            continue
+                        r_init = bool(batch.reqs[ri].cached_len > 0)
+                        idx_r = c_idx[ri : ri + 1]
+                        sp = split_by_req.get(ri)
+                        if sp is not None and 0 < sp[0] < slen:
+                            cut, dslot = sp
+                            o1 = gdn_sm89_prefill(
+                                q=q[:, off : off + cut], k=k[:, off : off + cut], v=v[:, off : off + cut],
+                                g=g[:, off : off + cut], beta=beta[:, off : off + cut],
+                                scale=self.head_k_dim ** -0.5,
+                                initial_state=rec, initial_state_indices=idx_r,
+                                cu_seqlens=fla.cu_seqlens[:2].to(torch.int64),
+                                use_qk_l2norm_in_kernel=True, has_nonzero_init=r_init, seq_lens=[cut],
+                            )
+                            out_buf[off : off + cut].copy_(o1[0])
+                            live_slot = int(batch.reqs[ri].linear_slot_idx if batch.reqs[ri].linear_slot_idx is not None else batch.reqs[ri].table_idx)
+                            rec[dslot].copy_(rec[live_slot])
+                            o2 = gdn_sm89_prefill(
+                                q=q[:, off + cut : off + slen], k=k[:, off + cut : off + slen], v=v[:, off + cut : off + slen],
+                                g=g[:, off + cut : off + slen], beta=beta[:, off + cut : off + slen],
+                                scale=self.head_k_dim ** -0.5,
+                                initial_state=rec, initial_state_indices=idx_r,
+                                cu_seqlens=fla.cu_seqlens[:2].to(torch.int64),
+                                use_qk_l2norm_in_kernel=True, has_nonzero_init=True, seq_lens=[slen - cut],
+                            )
+                            out_buf[off + cut : off + slen].copy_(o2[0])
+                        else:
+                            o_i = gdn_sm89_prefill(
+                                q=q[:, off : off + slen], k=k[:, off : off + slen], v=v[:, off : off + slen],
+                                g=g[:, off : off + slen], beta=beta[:, off : off + slen],
+                                scale=self.head_k_dim ** -0.5,
+                                initial_state=rec, initial_state_indices=idx_r,
+                                cu_seqlens=fla.cu_seqlens[:2].to(torch.int64),
+                                use_qk_l2norm_in_kernel=True, has_nonzero_init=r_init, seq_lens=[slen],
+                            )
+                            out_buf[off : off + slen].copy_(o_i[0])
+                        off += slen
+                    cv = pool.conv_states[li]
+                    conv_win = conv_in[fla.track_conv_src].transpose(-1, -2).contiguous()
+                    cv.index_copy_(0, fla.track_dst, conv_win.to(cv.dtype))
+                    core_out = out_buf
+            else:
+                o, _, h = chunk_gated_delta_rule(
+                    q=q, k=k, v=v, g=g, beta=beta, scale=self.head_k_dim ** -0.5,
+                    initial_state=pool.recurrent_states[li], initial_state_indices=fla.cache_indices.to(torch.int32),
+                    cu_seqlens=fla.cu_seqlens.to(torch.int64), head_first=False,
+                    use_qk_l2norm_in_kernel=True,
+                )
+                core_out = o[0]  # [total, num_v_heads, head_v_dim]
+                if fla.track_dst is not None:
+                    self._write_track_snapshot(pool, li, conv_in, h, fla)
 
         core_out = core_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)

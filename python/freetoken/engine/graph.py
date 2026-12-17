@@ -292,6 +292,9 @@ class GraphRunner:
             self._overflow_invalidated = False
 
         self._reset_moe_offload_cache()
+        kv_cap = getattr(self.attn_backend, "kvcache", None)
+        if kv_cap is not None and hasattr(kv_cap, "clear_req_slot"):
+            kv_cap.clear_req_slot(int(self.dummy_req.table_idx))
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 

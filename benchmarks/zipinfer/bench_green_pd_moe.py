@@ -75,7 +75,9 @@ def main():
     args = ap.parse_args()
 
     os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
-    os.environ["CUDA_HOME"] = "/usr/local/cuda-13.2"
+    cuda_home = os.environ.get("CUDA_HOME") or ("/usr/local/cuda" if os.path.isdir("/usr/local/cuda") else "")
+    if cuda_home:
+        os.environ["CUDA_HOME"] = cuda_home
     os.environ["FREETOKEN_DISTRIBUTED_ADDR"] = f"tcp://127.0.0.1:{29710 + args.gpu}"
     os.environ["FREETOKEN_Q38_ZIP_MEGA"] = "1"
     os.environ["FREETOKEN_Q38_ZIP_BF16_MOE"] = "1"

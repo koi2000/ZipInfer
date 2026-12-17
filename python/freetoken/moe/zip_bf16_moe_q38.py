@@ -50,23 +50,21 @@ _DEFAULT_DN_STRIDE = 2_359_296   # 2.250 MiB (vs 3.125 MiB raw = 1.389x)
 
 
 def zip_bf16_moe_enabled() -> bool:
-    return os.getenv("FREETOKEN_Q38_ZIP_BF16_MOE", "").strip().lower() in ("1", "true", "yes", "on")
+    from freetoken.zip_config import moe_zip_blob_enabled
+    return moe_zip_blob_enabled()
 
 
 def zipmp_moe_enabled() -> bool:
-    val = os.getenv("FREETOKEN_ZIPMP_MOE", "").strip().lower()
-    if val in ("0", "false", "no", "off"):
-        return False
-    if val in ("1", "true", "yes", "on"):
-        return True
-    return os.getenv("FREETOKEN_ZIPMP", "").strip().lower() in ("1", "true", "yes", "on")
+    from freetoken.zip_config import moe_prefill_accel_enabled
+    return moe_prefill_accel_enabled()
 
 
 def _cache_dir(model_path: str) -> Path:
     """Key derived BF16 banks by checkpoint metadata/shard-manifest + Python & CUDA codec source digests
     (plus optional verified checkpoint digest env var), so replacing a checkpoint or updating the codec
     invalidates stale derived banks."""
-    base = Path(os.getenv("FREETOKEN_Q38_ZIP_BF16_CACHE_DIR", _DEFAULT_CACHE_DIR))
+    from freetoken.zip_config import zip_cache_dir
+    base = Path(os.path.expanduser(zip_cache_dir()))
     h = hashlib.sha256()
     h.update(f"zip_bf16_blob_format_v1:strides={_DEFAULT_GU_STRIDE}:{_DEFAULT_DN_STRIDE}\n".encode())
     # Hash the CUDA codec kernel source whenever present in the package tree
@@ -77,7 +75,7 @@ def _cache_dir(model_path: str) -> Path:
             h.update(b"zip_q38_megakernel.cu:")
             h.update(rel_cu.read_bytes())
             break
-    ckpt_digest = os.getenv("ZIPPIPE_CKPT_DIGEST", "").strip()
+    ckpt_digest = os.getenv("ZIPINFER_CKPT_DIGEST", "").strip()
     if ckpt_digest:
         h.update(f"ckpt_digest={ckpt_digest}\n".encode())
     mpath = Path(model_path)
@@ -176,6 +174,33 @@ def _open_safetensors_raw_cpu_mmap(
     return {"gate_up": gu_mm, "down": dn_mm}
 
 
+def is_zip_bf16_moe_compatible(model_path: str, hidden_size: int, inter_size: int) -> bool:
+    """Return True iff the checkpoint uses the Qwen3.6/Qwen4/Flash 2-Blob BF16 MoE layout
+    (H=2048/I=512 or H=2560/I=640 with packed ``model.language_model.layers.0.mlp.experts.gate_up_proj``).
+    Generic BF16 MoE architectures return False so they stay on standard ``load_expert_banks``."""
+    if (int(hidden_size), int(inter_size)) not in ((2048, 512), (2560, 640)):
+        return False
+    mp = Path(model_path)
+    idx_path = mp / "model.safetensors.index.json"
+    probe_key = "model.language_model.layers.0.mlp.experts.gate_up_proj"
+    if idx_path.is_file():
+        try:
+            wmap = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map") or {}
+            return probe_key in wmap
+        except Exception:
+            return False
+    single = mp / "model.safetensors"
+    if single.is_file():
+        try:
+            from safetensors import safe_open
+
+            with safe_open(str(single), framework="pt", device="cpu") as f:
+                return probe_key in f.keys()
+        except Exception:
+            return False
+    return False
+
+
 def build_or_load_zip_bf16_banks_direct(
     model_path: str,
     num_layers: int,
@@ -190,7 +215,8 @@ def build_or_load_zip_bf16_banks_direct(
     Set ``FREETOKEN_Q38_ZIP_BF16_CACHE_DIR=memory`` (or ``none``/``off``) to encode directly into
     pinned HostBanks with zero disk cache writes (ideal for disk-constrained hosts).
     """
-    cache_env = os.getenv("FREETOKEN_Q38_ZIP_BF16_CACHE_DIR", _DEFAULT_CACHE_DIR).strip().lower()
+    from freetoken.zip_config import zip_cache_dir
+    cache_env = zip_cache_dir().strip().lower()
     in_memory_only = cache_env in ("memory", "none", "off", "ram")
     t0 = time.perf_counter()
 
@@ -202,6 +228,45 @@ def build_or_load_zip_bf16_banks_direct(
         dn_stride = _DEFAULT_DN_STRIDE
     exp_gu_bytes = num_experts * gu_stride
     exp_dn_bytes = num_experts * dn_stride
+
+    cdir = None
+    missing_layers: list[int] = []
+    if not in_memory_only:
+        import shutil as _shutil
+
+        cdir = _cache_dir(model_path)
+        meta_path = cdir / "meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text())
+                if meta.get("num_layers") == num_layers and meta.get("num_experts") == num_experts:
+                    gu_stride = int(meta["gu_stride"])
+                    dn_stride = int(meta["dn_stride"])
+                    exp_gu_bytes = num_experts * gu_stride
+                    exp_dn_bytes = num_experts * dn_stride
+            except Exception:
+                pass
+        missing_layers = [
+            lid for lid in range(num_layers)
+            if not (
+                (cdir / f"layer_{lid:02d}_gu.bin").exists()
+                and (cdir / f"layer_{lid:02d}_gu.bin").stat().st_size == exp_gu_bytes
+                and (cdir / f"layer_{lid:02d}_dn.bin").exists()
+                and (cdir / f"layer_{lid:02d}_dn.bin").stat().st_size == exp_dn_bytes
+            )
+        ]
+        if missing_layers:
+            need_bytes = len(missing_layers) * (exp_gu_bytes + exp_dn_bytes) + 4 * (2**30)
+            try:
+                free_bytes = _shutil.disk_usage(cdir).free
+            except OSError:
+                free_bytes = 0
+            if free_bytes < need_bytes:
+                logger.warning_rank0(
+                    f"ZipFloat-Primary BF16: disk free {free_bytes / 2**30:.1f} GiB < required "
+                    f"{need_bytes / 2**30:.1f} GiB at {cdir} -> falling back to zero-disk in-memory stream!"
+                )
+                in_memory_only = True
 
     if in_memory_only:
         ext = load_zip_mega_ext()
@@ -286,29 +351,8 @@ def build_or_load_zip_bf16_banks_direct(
             raw_for_cpu,
         )
 
-    cdir = _cache_dir(model_path)
+    assert cdir is not None
     meta_path = cdir / "meta.json"
-
-    if meta_path.exists():
-        try:
-            meta = json.loads(meta_path.read_text())
-            if meta.get("num_layers") == num_layers and meta.get("num_experts") == num_experts:
-                gu_stride = int(meta["gu_stride"])
-                dn_stride = int(meta["dn_stride"])
-                exp_gu_bytes = num_experts * gu_stride
-                exp_dn_bytes = num_experts * dn_stride
-        except Exception:
-            pass
-
-    missing_layers = [
-        lid for lid in range(num_layers)
-        if not (
-            (cdir / f"layer_{lid:02d}_gu.bin").exists()
-            and (cdir / f"layer_{lid:02d}_gu.bin").stat().st_size == exp_gu_bytes
-            and (cdir / f"layer_{lid:02d}_dn.bin").exists()
-            and (cdir / f"layer_{lid:02d}_dn.bin").stat().st_size == exp_dn_bytes
-        )
-    ]
 
     if missing_layers:
         ext = load_zip_mega_ext()
@@ -681,10 +725,12 @@ def run_zip_bf16_blob_decode(
                 False,
             )
         return out_buf
-    if 2 <= T <= 16:
+    if 2 <= T <= 32 and (T * topk) <= 512:
         from freetoken.models.qwen4_exp.zip_mega_q38 import tc16_moe_enabled, verify_opt_enabled
         if verify_opt_enabled() and tc16_moe_enabled():
             from freetoken.kernel import moe_sum_reduce_triton
+            map_cols = 16 if T <= 16 else 32
+            pack_fn = ext.pack_unique_slots_tc16 if map_cols == 16 else ext.pack_unique_slots_tc32
             tsc_map = getattr(cache, "_zip_bf16_tc16_scratch", None)
             if tsc_map is None:
                 tsc_map = {}
@@ -695,7 +741,7 @@ def run_zip_bf16_blob_decode(
                 dev = hidden_states.device
                 sc_tc = (
                     torch.empty((T * topk,), dtype=torch.int32, device=dev),
-                    torch.empty((T * topk, 16), dtype=torch.int16, device=dev),
+                    torch.empty((T * topk, map_cols), dtype=torch.int16, device=dev),
                     torch.empty((T * topk, I_dim), dtype=torch.bfloat16, device=dev),
                     torch.empty((T, topk, H), dtype=torch.bfloat16, device=dev),
                     torch.empty((T, H), dtype=torch.bfloat16, device=dev),
@@ -703,7 +749,7 @@ def run_zip_bf16_blob_decode(
                 tsc_map[key] = sc_tc
             u_slots, u_map, ic2, ic3, out_buf = sc_tc
             ic3.zero_()
-            ext.pack_unique_slots_tc16(topk_ids.contiguous(), u_slots, u_map)
+            pack_fn(topk_ids.contiguous(), u_slots, u_map)
             ext.zip_bf16_tc16_moe_gu_silu(hidden_states.contiguous(), gu_blobs, u_slots, u_map, ic2)
             ext.zip_bf16_tc16_moe_down(ic2, dn_blobs, topk_weights.contiguous(), u_slots, u_map, ic3)
             moe_sum_reduce_triton(ic3, out_buf)
@@ -948,6 +994,248 @@ def run_zipmp_bf16_blob_prefill(
     return out.to(torch.bfloat16)
 
 
+def run_zipscale_bf16_blob_prefill(
+    cache,
+    hidden_states: torch.Tensor,   # [T, H] bf16
+    topk_weights: torch.Tensor,    # [T, topk] f32
+    topk_ids: torch.Tensor,        # [T, topk] i32
+    gu_blobs: torch.Tensor,        # [E, gu_stride] uint8
+    dn_blobs: torch.Tensor,        # [E, dn_stride] uint8
+    num_experts: int = 512,
+    batch_experts: int = 32,
+) -> torch.Tensor:
+    """Two-Regime Adaptive ZipFloat-2-Blob Grouped MoE Prefill (SM86/SM89/SM120):
+      - Regime 1 (m_avg <= 144, T = 16..4608 on Qwen4/Q3.6 & T = 16..7372 on Flash-Next):
+          Single-Stage Zero-Pass0 Register-Fused ZipFloat-2-Blob -> BF16 TC (0 B weight scratch,
+          0-bit lossless weight decode into BF16 MMA).
+      - Regime 2 (m_avg > 144, T >= 8K / SuperBatch 16K):
+          Two-Stage Pipelined ZipScale-FP16 330-TF Grouped MoE (0-bit lossless weight storage +
+          near-lossless exponent-anchored FP16 TC compute with K_chunk=512 FP32 accumulation).
+    """
+    from freetoken.kernel.zipscale import load_zipscale_ext
+
+    zs = load_zipscale_ext()
+    dev = hidden_states.device
+    T, H = int(hidden_states.shape[0]), int(hidden_states.shape[1])
+    is_q36 = (H == 2048)
+    I_dim = 512 if is_q36 else 640
+    N_gu, K_gu = 2 * I_dim, H
+    N_dn, K_dn = H, I_dim
+    topk = int(topk_ids.shape[1])
+    m_tot = T * topk
+    m_avg = float(m_tot) / float(max(1, num_experts))
+
+    masked_routes = bool(getattr(cache, "_active_prefill_has_masked_routes", False))
+    flat_ids = topk_ids.reshape(-1)
+    flat_w = topk_weights.reshape(-1).float()
+    tok_idx = torch.arange(T, device=dev, dtype=torch.int32).repeat_interleave(topk)
+    route_idx = torch.arange(m_tot, device=dev, dtype=torch.int32)
+    if masked_routes:
+        valid = (flat_ids >= 0) & (flat_ids < num_experts)
+        flat_ids = flat_ids[valid]
+        flat_w = flat_w[valid]
+        tok_idx = tok_idx[valid]
+        route_idx = route_idx[valid]
+        m_tot = int(flat_ids.numel())
+        if m_tot == 0:
+            return torch.zeros((T, H), dtype=hidden_states.dtype, device=dev)
+        m_avg = float(m_tot) / float(max(1, num_experts))
+
+    # Regime 2 (SuperBatch m_avg > 288, e.g. 16K+ tokens/layer): Zero-Overhead Pipelined Triton
+    # ZipScale-FP16 330-TF Grouped MoE (ZERO index_select, ZERO atomicAdd, 330T HMMA.F16.F16!).
+    if m_avg > 288.0 and not masked_routes:
+        from freetoken.kernel.triton.zipscale_moe import run_zero_overhead_zipscale_triton_moe
+
+        return run_zero_overhead_zipscale_triton_moe(
+            zs, cache, hidden_states, topk_weights, topk_ids, gu_blobs, dn_blobs,
+            num_experts=num_experts, is_q36=is_q36, batch_experts=batch_experts,
+        )
+
+    order = torch.argsort(flat_ids)
+    sorted_tok = tok_idx.index_select(0, order).contiguous()
+    sorted_route = route_idx.index_select(0, order).contiguous()
+    sorted_w = flat_w.index_select(0, order).contiguous()
+    e_offs = torch.zeros((num_experts + 1,), dtype=torch.int32, device=dev)
+    e_offs[1:] = torch.cumsum(
+        torch.bincount(flat_ids.to(torch.int64), minlength=num_experts), dim=0
+    ).to(torch.int32)
+
+    # Regime 1 (m_avg <= 288, covering M=16..9K on Qwen4 and M=16..14K on Qwen3.8):
+    # 1-Stage K128 Coalesced + 0-AtomicAdd OS-ZipFloat -> BF16 TC (0 B weight scratch, cos=1.000000,
+    # 1.39x-1.46x faster than K64 atomicAdd across M=128..8192!).
+    if m_avg <= 288.0 and (K_gu % 128 == 0) and (K_dn % 128 == 0) and hasattr(zs, "fused_zf_bf16_moe_k128_auto_tiles"):
+        from freetoken.kernel import moe_sum_reduce_triton
+
+        bm = 64 if m_avg < 40.0 else 128
+        max_n_tiles = max((N_gu + 63) // 64, (N_dn + 63) // 64)
+        need_td = ((m_tot + bm - 1) // bm + num_experts) * max_n_tiles
+        sc1 = getattr(cache, "_zipscale_fused_moe_sc", None)
+        if sc1 is None or sc1["shape"] != (H, I_dim):
+            sc1 = {
+                "shape": (H, I_dim),
+                "tile_desc": torch.empty((max(need_td, 65536), 4), dtype=torch.int32, device=dev),
+                "tile_cnt": torch.zeros((1,), dtype=torch.int32, device=dev),
+            }
+            cache._zipscale_fused_moe_sc = sc1
+        if int(sc1["tile_desc"].shape[0]) < need_td:
+            sc1["tile_desc"] = torch.empty((need_td + 8192, 4), dtype=torch.int32, device=dev)
+        gu_out = torch.empty((m_tot, N_gu), dtype=torch.bfloat16, device=dev)
+        mid_bf = torch.empty((m_tot, I_dim), dtype=torch.bfloat16, device=dev)
+        dn_out = (
+            torch.zeros((T, topk, H), dtype=torch.bfloat16, device=dev)
+            if masked_routes
+            else torch.empty((T, topk, H), dtype=torch.bfloat16, device=dev)
+        )
+        zs.fused_zf_bf16_moe_k128_auto_tiles(
+            e_offs, num_experts, sc1["tile_desc"], sc1["tile_cnt"],
+            sorted_tok, None, None, gu_blobs, hidden_states.contiguous(),
+            gu_out, N_gu, K_gu, m_tot, bm, is_q36, True, True, False,
+        )
+        zs.silu_mul_bf16_into(gu_out, mid_bf)
+        zs.fused_zf_bf16_moe_k128_auto_tiles(
+            e_offs, num_experts, sc1["tile_desc"], sc1["tile_cnt"],
+            sorted_tok, sorted_route, sorted_w, dn_blobs, mid_bf,
+            dn_out.view(T * topk, H), N_dn, K_dn, m_tot, bm, is_q36, False, False, True,
+        )
+        out_bf16 = torch.empty_like(hidden_states)
+        moe_sum_reduce_triton(dn_out, out_bf16)
+        return out_bf16
+
+    out = torch.zeros((T, H), dtype=torch.float32, device=dev)
+
+    # Fallback Regime 1 (K % 128 != 0): Single-Stage K64 Register-Fused ZipFloat-2-Blob -> BF16 TC
+    if m_avg <= 144.0:
+        bm = 32 if m_avg < 40.0 else 64
+        max_n_tiles = max((N_gu + 63) // 64, (N_dn + 63) // 64)
+        need_td = ((m_tot + bm - 1) // bm + num_experts) * max_n_tiles
+        sc1 = getattr(cache, "_zipscale_fused_moe_sc", None)
+        if sc1 is None or sc1["shape"] != (H, I_dim):
+            sc1 = {
+                "shape": (H, I_dim),
+                "tile_desc": torch.empty((max(need_td, 65536), 4), dtype=torch.int32, device=dev),
+                "tile_cnt": torch.zeros((1,), dtype=torch.int32, device=dev),
+            }
+            cache._zipscale_fused_moe_sc = sc1
+        if int(sc1["tile_desc"].shape[0]) < need_td:
+            sc1["tile_desc"] = torch.empty((need_td + 8192, 4), dtype=torch.int32, device=dev)
+        gu_out = torch.empty((m_tot, N_gu), dtype=torch.bfloat16, device=dev)
+        mid_bf = torch.empty((m_tot, I_dim), dtype=torch.bfloat16, device=dev)
+        zs.fused_zf_bf16_moe_auto_tiles(
+            e_offs, num_experts, sc1["tile_desc"], sc1["tile_cnt"],
+            sorted_tok, None, gu_blobs, hidden_states.contiguous(),
+            gu_out, None, N_gu, K_gu, m_tot, bm, is_q36, True, True, False,
+        )
+        zs.silu_mul_bf16_into(gu_out, mid_bf)
+        zs.fused_zf_bf16_moe_auto_tiles(
+            e_offs, num_experts, sc1["tile_desc"], sc1["tile_cnt"],
+            sorted_tok, sorted_w, dn_blobs, mid_bf,
+            None, out, N_dn, K_dn, m_tot, bm, is_q36, False, False, True,
+        )
+        return out.to(torch.bfloat16)
+
+    # Regime 2: Compute-bound high tokens/expert -> Two-Stage ZipScale-FP16 330-TF Grouped MoE!
+    # Allocate transient double-buffered FP16 staging + intermediate activations via PyTorch's
+    # caching allocator so 300-700 MiB is immediately freed back to GDN/QSA between layers!
+    X_f16, e_X = zs.quantize_x(hidden_states.contiguous())
+    be = batch_experts
+    sc2 = getattr(cache, "_zipscale_2s_moe_sc", None)
+    if sc2 is None or sc2["shape"] != (H, I_dim):
+        sc2 = {
+            "shape": (H, I_dim),
+            "dec_stream": torch.cuda.Stream(device=dev),
+            "tile_desc": torch.empty((65536, 4), dtype=torch.int32, device=dev),
+            "tile_cnt": torch.zeros((1,), dtype=torch.int32, device=dev),
+        }
+        cache._zipscale_2s_moe_sc = sc2
+
+    edges = list(range(0, num_experts, be)) + [num_experts]
+    bounds = e_offs[edges].cpu().tolist()
+    groups = [
+        (edges[i], edges[i + 1], bounds[i], bounds[i + 1])
+        for i in range(len(edges) - 1)
+        if bounds[i + 1] > bounds[i]
+    ]
+    if not groups:
+        return out.to(torch.bfloat16)
+    max_mg = max(b1 - b0 for _, _, b0, b1 in groups)
+    gu_out2 = torch.empty((max_mg, N_gu), dtype=torch.bfloat16, device=dev)
+    M_f16 = torch.empty((max_mg, I_dim), dtype=torch.float16, device=dev)
+    e_M = torch.empty((max_mg,), dtype=torch.int8, device=dev)
+    max_nt = max((N_gu + 127) // 128, (N_dn + 127) // 128)
+    need_td2 = ((max_mg + 63) // 64 + be) * max_nt
+    if int(sc2["tile_desc"].shape[0]) < need_td2:
+        sc2["tile_desc"] = torch.empty((need_td2 + 4096, 4), dtype=torch.int32, device=dev)
+
+    main_stream = torch.cuda.current_stream(dev)
+    single_stream = bool(getattr(cache, "_green_prefill_single_stream", False))
+    dec_stream = sc2["dec_stream"]
+    nbuf = 1 if (single_stream or len(groups) <= 1) else 2
+    W_gu = [torch.empty((be, N_gu, K_gu), dtype=torch.float16, device=dev) for _ in range(nbuf)]
+    e_gu = [torch.empty((be, N_gu), dtype=torch.int8, device=dev) for _ in range(nbuf)]
+    W_dn = [torch.empty((be, N_dn, K_dn), dtype=torch.float16, device=dev) for _ in range(nbuf)]
+    e_dn = [torch.empty((be, N_dn), dtype=torch.int8, device=dev) for _ in range(nbuf)]
+
+    def _tc(bi: int, e0: int, e1: int) -> None:
+        ne = e1 - e0
+        zs.zf_blob_batch_to_zipscale_fp16_into(gu_blobs[e0:e1], W_gu[bi][:ne], e_gu[bi][:ne], N_gu, K_gu, is_q36, True)
+        zs.zf_blob_batch_to_zipscale_fp16_into(dn_blobs[e0:e1], W_dn[bi][:ne], e_dn[bi][:ne], N_dn, K_dn, is_q36, False)
+
+    if nbuf == 1:
+        for e0, e1, b0, b1 in groups:
+            ne, mg = e1 - e0, b1 - b0
+            _tc(0, e0, e1)
+            zs.grouped_moe_gemm_auto_tiles(
+                e_offs, e0, e1, b0, sc2["tile_desc"], sc2["tile_cnt"],
+                sorted_tok[b0:b1], None, W_gu[0][:ne], e_gu[0][:ne],
+                X_f16, e_X, gu_out2[:mg], None, N_gu, K_gu, mg, 64, True, False,
+            )
+            zs.fused_silu_mul_quant_into(gu_out2[:mg], M_f16[:mg], e_M[:mg])
+            zs.grouped_moe_gemm_auto_tiles(
+                e_offs, e0, e1, b0, sc2["tile_desc"], sc2["tile_cnt"],
+                sorted_tok[b0:b1], sorted_w[b0:b1], W_dn[0][:ne], e_dn[0][:ne],
+                M_f16[:mg], e_M[:mg], None, out, N_dn, K_dn, mg, 64, False, True,
+            )
+        return out.to(torch.bfloat16)
+
+    for bi in range(2):
+        W_gu[bi].record_stream(dec_stream)
+        e_gu[bi].record_stream(dec_stream)
+        W_dn[bi].record_stream(dec_stream)
+        e_dn[bi].record_stream(dec_stream)
+    dec_ready = [torch.cuda.Event(), torch.cuda.Event()]
+    gemm_done = [torch.cuda.Event(), torch.cuda.Event()]
+    st_ev = torch.cuda.Event()
+    st_ev.record(main_stream)
+    with torch.cuda.stream(dec_stream):
+        dec_stream.wait_event(st_ev)
+        _tc(0, groups[0][0], groups[0][1])
+        dec_ready[0].record(dec_stream)
+    for gi, (e0, e1, b0, b1) in enumerate(groups):
+        cur, nxt = gi & 1, (gi & 1) ^ 1
+        ne, mg = e1 - e0, b1 - b0
+        if gi + 1 < len(groups):
+            with torch.cuda.stream(dec_stream):
+                if gi >= 1:
+                    dec_stream.wait_event(gemm_done[nxt])
+                _tc(nxt, groups[gi + 1][0], groups[gi + 1][1])
+                dec_ready[nxt].record(dec_stream)
+        main_stream.wait_event(dec_ready[cur])
+        zs.grouped_moe_gemm_auto_tiles(
+            e_offs, e0, e1, b0, sc2["tile_desc"], sc2["tile_cnt"],
+            sorted_tok[b0:b1], None, W_gu[cur][:ne], e_gu[cur][:ne],
+            X_f16, e_X, gu_out2[:mg], None, N_gu, K_gu, mg, 64, True, False,
+        )
+        zs.fused_silu_mul_quant_into(gu_out2[:mg], M_f16[:mg], e_M[:mg])
+        zs.grouped_moe_gemm_auto_tiles(
+            e_offs, e0, e1, b0, sc2["tile_desc"], sc2["tile_cnt"],
+            sorted_tok[b0:b1], sorted_w[b0:b1], W_dn[cur][:ne], e_dn[cur][:ne],
+            M_f16[:mg], e_M[:mg], None, out, N_dn, K_dn, mg, 64, False, True,
+        )
+        gemm_done[cur].record(main_stream)
+    main_stream.wait_stream(dec_stream)
+    return out.to(torch.bfloat16)
+
+
 def run_zip_bf16_blob_prefill(
     cache,
     hidden_states: torch.Tensor,   # [T, 2560] bf16
@@ -958,19 +1246,40 @@ def run_zip_bf16_blob_prefill(
     num_experts: int = 512,
     batch_experts: int = 16,
 ) -> torch.Tensor:
-    """P2-B4 Prefill MoE over compressed 512-expert layer blobs:
-    - Single argsort + searchsorted (1 tiny D2H instead of 16-32 syncs + O(T*k) masks!)
-    - Double-buffered async side-stream decode_batch(next_grp) || main-stream Tensor-Core GEMM(cur_grp)!
-    - Adaptive VRAM-safe scratch (150-300 MiB, down to 75 MiB at 1M)!
-    - Opt-in ZipMP (`FREETOKEN_ZIPMP=1` / `FREETOKEN_ZIPMP_MOE=1`): Direct ZipFloat 2-Blob -> ZipMP Grouped MoE!
+    """P2-B4 Prefill MoE over compressed 256/512-expert layer blobs (0-bit lossless storage):
+    - ``cmode == 'zipscale'`` (T >= 16 on SM86/SM89/SM120): Two-Regime Register-Fused BF16 /
+      ZipScale-FP16 Grouped MoE (0 B weight scratch in Regime 1, 330-TF FP16 TC in Regime 2).
+    - ``cmode in {'dualspw_g256', 'zipmp', 'zipmp4', '4pipe'}`` (SM80/SM90, T >= 2048):
+      ZipMP-4Pipe INT8/INT4 accelerated prefill.
+    - ``cmode in {'bf16', 'exact', 'zipdet'}``: exact BF16 decompressed ``fused_experts_impl``.
     """
-    if zipmp_moe_enabled() and int(hidden_states.shape[0]) >= 2048:
-        free_b, _ = torch.cuda.mem_get_info(hidden_states.device)
-        mp_be = 32 if free_b >= (1800 << 20) else 16
-        return run_zipmp_bf16_blob_prefill(
-            cache, hidden_states, topk_weights, topk_ids, gu_blobs, dn_blobs,
-            num_experts=num_experts, batch_experts=mp_be,
-        )
+    T = int(hidden_states.shape[0])
+    if zipmp_moe_enabled() and T >= 16:
+        from freetoken.zip_config import compute_prefill_mode
+        dev_idx = hidden_states.device.index if hidden_states.device.type == "cuda" else None
+        cmode = compute_prefill_mode(dev_idx)
+        if cmode == "zipscale":
+            dev_h = hidden_states.device
+            avail_b = int(torch.cuda.mem_get_info(dev_h)[0]) + max(
+                0, int(torch.cuda.memory_reserved(dev_h)) - int(torch.cuda.memory_allocated(dev_h))
+            )
+            be = 32 if avail_b >= (2600 << 20) else (16 if avail_b >= (1100 << 20) else 8)
+            return run_zipscale_bf16_blob_prefill(
+                cache, hidden_states, topk_weights, topk_ids, gu_blobs, dn_blobs,
+                num_experts=num_experts, batch_experts=be,
+            )
+        if cmode in ("dualspw_g256", "zipmp", "zipmp4", "4pipe") and T >= 2048:
+            free_b, _ = torch.cuda.mem_get_info(hidden_states.device)
+            mp_be = 32 if free_b >= (1800 << 20) else 16
+            return run_zipmp_bf16_blob_prefill(
+                cache, hidden_states, topk_weights, topk_ids, gu_blobs, dn_blobs,
+                num_experts=num_experts, batch_experts=mp_be,
+            )
+        if cmode not in ("bf16", "exact", "zipdet", "dualspw_g256", "zipmp", "zipmp4", "4pipe"):
+            raise ValueError(
+                f"Unsupported MoE prefill compute mode {cmode!r} "
+                "(expected 'zipscale', 'dualspw_g256', 'bf16', 'exact', or 'zipdet')"
+            )
     from freetoken.moe.fused import fused_experts_impl
 
     ext = load_zip_mega_ext()
@@ -1001,6 +1310,13 @@ def run_zip_bf16_blob_prefill(
     flat_ids = topk_ids.reshape(-1)
     flat_w = topk_weights.reshape(-1)
     tok_idx = torch.arange(T, device=dev, dtype=torch.int64).repeat_interleave(topk)
+    if getattr(cache, "_active_prefill_has_masked_routes", False):
+        valid = (flat_ids >= 0) & (flat_ids < num_experts)
+        flat_ids = flat_ids[valid]
+        flat_w = flat_w[valid]
+        tok_idx = tok_idx[valid]
+        if flat_ids.numel() == 0:
+            return torch.zeros((T, H), dtype=hidden_states.dtype, device=dev)
 
     # Single sort + single boundary searchsorted (1 tiny ~132 B D2H instead of 32 syncs!)
     order = torch.argsort(flat_ids)

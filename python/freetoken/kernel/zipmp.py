@@ -7,7 +7,7 @@ Opt-in via environment variables (default OFF; zero overhead on baseline):
                                         ``dualspw_g256`` (2:4 SpINT4 G=256 + 1% peel, near-identical BF16)
                                         ``exact`` (Dense 1xINT8+2xINT4 G=256 + 1% peel, 100% Top-1)
   - ``FREETOKEN_ZIPMP_PEEL=0.02``     : Exact online column-outlier peel fraction (0.01-0.02)
-  - ``FREETOKEN_ZIPMP_MIN_M=64``      : Minimum M (tokens) to dispatch ZipMP Prefill (smaller M uses ZipMega/GEMV)
+  - ``FREETOKEN_ZIPMP_MIN_M=17``      : Minimum M (tokens) to dispatch ZipMP Prefill (smaller M uses fused ZipFloat GEMV / small-M TC)
   - ``FREETOKEN_ZIPMP_GREEN_PD=96:32``: Optional CUDA 13.2 Green Context SM split (Prefill SMs : Decode SMs)
 """
 from __future__ import annotations
@@ -63,11 +63,15 @@ def ensure_torch_cuda_home() -> str | None:
 
 
 def zipmp_enabled() -> bool:
-    return os.getenv("FREETOKEN_ZIPMP", "").strip().lower() in _TRUE
+    from freetoken.zip_config import compute_prefill_enabled
+
+    return compute_prefill_enabled()
 
 
 def zipmp_mode() -> str:
-    return os.getenv("FREETOKEN_ZIPMP_MODE", "dualspw_g256").strip().lower()
+    from freetoken.zip_config import compute_prefill_mode
+
+    return compute_prefill_mode()
 
 
 def zipmp_peel_frac(mode: str | None = None) -> float:
@@ -80,9 +84,22 @@ def zipmp_peel_frac(mode: str | None = None) -> float:
 
 def zipmp_min_m() -> int:
     try:
-        return int(os.getenv("FREETOKEN_ZIPMP_MIN_M", "64"))
+        return int(os.getenv("FREETOKEN_ZIPMP_MIN_M", "17"))
     except ValueError:
-        return 64
+        return 17
+
+
+_ZF_TC_SMALL_M_KB = frozenset({
+    (2560, 2560), (2560, 640),
+    (2048, 2048), (4096, 2048), (5120, 2560),
+    (6144, 2048), (8192, 2048), (10240, 640),
+    (17408, 512), (3072, 512), (1024, 512),
+    (640, 640), (512, 512), (256, 256),
+})
+
+
+def zf_tc_small_m_supported(k: int, blk: int) -> bool:
+    return (int(k), int(blk)) in _ZF_TC_SMALL_M_KB
 
 
 def load_zipmp_ext():
@@ -307,7 +324,9 @@ def zipmp_linear_from_zf(
         w_tmp = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
         load_zip_mega_ext().zf_decode_to_bf16(zf, w_tmp, blk)
         return F.linear(x, w_tmp, bias)
-    if mode == "zipscale" and (K % 64) == 0:
+    if mode == "zipscale":
+        if (K % 64) != 0:
+            raise ValueError(f"FREETOKEN_ZIPMP_MODE='zipscale' requires K % 64 == 0, got K={K}")
         from .zipscale import zipscale_linear_from_zf
         return zipscale_linear_from_zf(x, zf, N, K, blk, bias)
     if mode == "msd_w8a16":
@@ -324,7 +343,7 @@ def zipmp_linear_from_zf(
         gs = 256 if (K % 256 == 0) else 0
         pw = pack_bf16_weight(w_tmp, group_size=gs, include_dense=True, keep_raw_ref=True)
         return zipmp_linear_packed(x, pw, bias, mode="exact", peel_frac=peel_frac)
-    if mode in ("dualspw", "dualspw_g256", "zipscale"):
+    if mode in ("dualspw", "dualspw_g256"):
         pw = transcode_zf_to_zipmp(zf, N, K, blk)
         return zipmp_linear_packed(x, pw, bias, mode="dualspw", peel_frac=peel_frac)
     raise ValueError(
@@ -346,9 +365,22 @@ _MM_ENCODER_PREFIXES = (
 )
 
 
+_VISION_ZIPSCALE_PREFIXES = (
+    "visual.",
+    "vision_tower.",
+    "vision_model.",
+)
+_MM_ZIPSCALE_MIN_M = 2048
+
+
 def _is_mm_encoder_prefix(prefix: str) -> bool:
     p = prefix.strip().lower()
     return any(p.startswith(mp) or f".{mp}" in p for mp in _MM_ENCODER_PREFIXES)
+
+
+def _is_vision_zipscale_prefix(prefix: str) -> bool:
+    p = prefix.strip().lower()
+    return any(p.startswith(vp) or f".{vp}" in p for vp in _VISION_ZIPSCALE_PREFIXES)
 
 
 def _should_cache_uncompressed_weight(w: torch.Tensor) -> bool:
@@ -369,23 +401,6 @@ def _should_cache_uncompressed_weight(w: torch.Tensor) -> bool:
 def zipmp_apply_layer(layer: Any, x: torch.Tensor) -> torch.Tensor | None:
     """Drop-in hook for FreeToken `TorchLinearKernel.apply` (opt-in via FREETOKEN_ZIPMP=1).
     Returns None to fall back to standard F.linear if shape/dtype/M is ineligible."""
-    w = getattr(layer, "weight", None)
-    if w is None or w.dtype != torch.bfloat16 or x.dtype != torch.bfloat16 or not w.is_cuda or w.ndim != 2:
-        return None
-    N, K = int(w.shape[0]), int(w.shape[1])
-    M = int(x.numel() // K) if K > 0 else 0
-    prefix = str(getattr(layer, "prefix", "") or "")
-    if (
-        M < zipmp_min_m()
-        or K < 512
-        or (K % 128) != 0
-        or N < 512
-        or prefix.endswith(".gate")
-        or "lm_head" in prefix
-        or _is_mm_encoder_prefix(prefix)
-    ):
-        return None
-
     mode = zipmp_mode()
     if mode not in _VALID_MODES:
         raise ValueError(
@@ -394,10 +409,52 @@ def zipmp_apply_layer(layer: Any, x: torch.Tensor) -> torch.Tensor | None:
         )
     if mode == "bf16":
         return None
+    w = getattr(layer, "weight", None)
+    if w is None or w.dtype != torch.bfloat16 or x.dtype != torch.bfloat16 or not w.is_cuda or w.ndim != 2:
+        return None
+    N, K = int(w.shape[0]), int(w.shape[1])
+    M = int(x.numel() // K) if K > 0 else 0
+    prefix = str(getattr(layer, "prefix", "") or "")
+    if _is_mm_encoder_prefix(prefix):
+        # Selectively accelerate ViT linears (including K=4304 non-128-multiple fc2 & K=4608 merger)
+        # under ZIPINFER_MODE=auto on 2x FP16-TC GPUs when M >= _MM_ZIPSCALE_MIN_M, with 0 permanent VRAM cache.
+        if (
+            mode == "zipscale"
+            and _is_vision_zipscale_prefix(prefix)
+            and M >= _MM_ZIPSCALE_MIN_M
+            and N >= 512
+            and 512 <= K <= 8192
+            and (K % 8) == 0
+            and (N % 8) == 0
+        ):
+            from freetoken.zip_config import gpu_has_2x_fp16_tc, zipinfer_mode
+
+            if zipinfer_mode() == "auto" and gpu_has_2x_fp16_tc(w.device.index):
+                from .zipscale import zipscale_cublas16f_linear
+
+                return zipscale_cublas16f_linear(x, w, getattr(layer, "bias", None))
+        return None
+    if (
+        M < zipmp_min_m()
+        or K < 512
+        or (K % 128) != 0
+        or N < 512
+        or prefix.endswith(".gate")
+        or "lm_head" in prefix
+    ):
+        return None
+
     if mode == "zipdet":
         from .zipdet import zipdet_linear_bf16
         return zipdet_linear_bf16(x, w, getattr(layer, "bias", None))
     if mode == "zipscale":
+        # Guard uncompressed BF16 ZipScale to compute-bound M >= 512 so small-M resident models
+        # (such as DFlash2 draft layers at B=4 -> T=32) stay on native cuBLAS BF16 with 0 VRAM duplication!
+        if M < 512:
+            return None
+        if K <= 8192 and (K % 8) == 0 and (N % 8) == 0:
+            from .zipscale import zipscale_cublas16f_linear
+            return zipscale_cublas16f_linear(x, w, getattr(layer, "bias", None))
         from .zipscale import zipscale_linear_packed, zipscale_pack_bf16
         zs_key = (w.data_ptr(), N, K, "zipscale")
         zs_cached = getattr(layer, "_zipscale_cache", None)
@@ -432,21 +489,23 @@ def zipmp_apply_layer(layer: Any, x: torch.Tensor) -> torch.Tensor | None:
 
 
 def zipmp_dense_zf_enabled() -> bool:
-    return (
-        os.getenv("FREETOKEN_ZIPMP_DENSE_ZF", "").strip().lower() in _TRUE
-        or os.getenv("FREETOKEN_ZIPMP_SWAP", "").strip().lower() in _TRUE
-    )
+    from freetoken.zip_config import dense_zip_enabled
+
+    return dense_zip_enabled("generic_dense")
 
 
 def attach_resident_dense_zipfloat(model: Any, device: torch.device) -> tuple[int, int, int]:
-    """Compress all resident GPU BF16 dense linears to unified ZipFloat (11.47 b/w) BEFORE KV sizing.
-    Uses ZipMP direct transcode on Prefill (T >= min_m) and bit-exact ZipFloat GEMV on Decode (T == 1).
+    """Compress all resident GPU BF16 dense linears + LM-Head to unified OS-ZipFloat (11.47 b/w)
+    BEFORE KV sizing, and attach single-copy CertLOD-ZipFloat to 248K-vocab LM-Heads.
+    Uses register-fused ZipFloat GEMV (T=1), Zip-TC Small-M (2<=T<=16), 1-Stage Fused K128
+    (17<=T<=64 large W), and 2-Stage ZipScale-FP16 330-TF (T>=768).
     Returns (n_patched, raw_bytes, comp_bytes)."""
     import gc
     import types
     from freetoken.layers import iter_ops
     from freetoken.layers.linear import _LinearTPImpl
     from freetoken.models.qwen4_exp.zip_mega_q38 import load_zip_mega_ext
+    from freetoken.zip_config import certlod_lmhead_enabled, dense_stream_load_enabled
 
     zf_ext = load_zip_mega_ext()
     peel_f = zipmp_peel_frac("dualspw")
@@ -456,22 +515,33 @@ def attach_resident_dense_zipfloat(model: Any, device: torch.device) -> tuple[in
     comp_bytes = 0
 
     def _make_fwd(n_dim: int, k_dim: int, blk_sz: int):
+        has_tc = zf_tc_small_m_supported(k_dim, blk_sz)
+
         def _zf_fwd(op_self, x: torch.Tensor) -> torch.Tensor:
+            orig_shape = x.shape
             T = int(x.numel() // k_dim)
             bias = getattr(op_self, "bias", None)
             if T == 1:
                 return zipmp_zf_gemv(x, op_self._zf_mp, n_dim, k_dim, blk_sz, bias)
+            if 2 <= T <= 32 and has_tc and bias is None:
+                y = torch.empty((T, n_dim), dtype=x.dtype, device=x.device)
+                zf_ext.zf_tc_gemm_small_m(x.reshape(T, k_dim).contiguous(), op_self._zf_mp, y, n_dim, k_dim)
+                return y.reshape(*orig_shape[:-1], n_dim)
             if T >= min_m and zipmp_mode() != "bf16":
                 return zipmp_linear_from_zf(x, op_self._zf_mp, n_dim, k_dim, blk_sz, bias, peel_frac=peel_f)
-            w_tmp = torch.empty((n_dim, k_dim), dtype=torch.bfloat16, device=x.device)
+            from freetoken.kernel.zipscale import _get_shared_bf16_scratch
+
+            w_tmp = _get_shared_bf16_scratch(x.device, n_dim * k_dim).view(n_dim, k_dim)
             zf_ext.zf_decode_to_bf16(op_self._zf_mp, w_tmp, blk_sz)
             return F.linear(x, w_tmp, bias)
         return _zf_fwd
 
-    stream_load = os.getenv("FREETOKEN_ZIPMP_STREAM_LOAD", "").strip().lower() in _TRUE
+    stream_load = dense_stream_load_enabled()
     target_root = getattr(model, "language_model", model)
     for op in iter_ops(target_root):
         if not isinstance(op, _LinearTPImpl):
+            continue
+        if getattr(op, "_zf", None) is not None or getattr(op, "_zf_mp", None) is not None:
             continue
         op_prefix = str(getattr(op, "prefix", "") or "")
         if "lm_head" in op_prefix or _is_mm_encoder_prefix(op_prefix):
@@ -501,6 +571,90 @@ def attach_resident_dense_zipfloat(model: Any, device: torch.device) -> tuple[in
         op.forward = types.MethodType(_make_fwd(N, K, blk), op)
         del w
         n_patched += 1
+
+    # Also compress untied BF16 LM-Head (e.g., Qwen3.8-27B [248320, 5120] or FP8 checkpoints with BF16 lm_head)
+    # into single-copy OS-ZipFloat + CertLOD-ZipFloat (<16 b/w total VRAM, 3.5x faster greedy/MTP!).
+    lm_head = getattr(target_root, "lm_head", None)
+    if (
+        lm_head is not None
+        and getattr(lm_head, "tied_embedding", None) is None
+        and getattr(lm_head, "_zf_lm", None) is None
+        and getattr(lm_head, "_zf", None) is None
+        and getattr(lm_head, "weight", None) is not None
+        and isinstance(lm_head.weight, torch.Tensor)
+        and lm_head.weight.dtype == torch.bfloat16
+        and lm_head.weight.ndim == 2
+        and (lm_head.weight.is_cuda or stream_load)
+        and getattr(lm_head, "tp_size", 1) == 1
+    ):
+        w_lm = lm_head.weight
+        V, K = int(w_lm.shape[0]), int(w_lm.shape[1])
+        blk = next((b for b in (2560, 2048, 640, 512, 320, 256) if K % b == 0), None)
+        if blk is not None and V >= 1024 and K >= 512:
+            raw_bytes += w_lm.numel() * 2
+            w_gpu = w_lm.contiguous() if w_lm.is_cuda else w_lm.to(device, non_blocking=False).contiguous()
+            zf_lm = zf_ext.zf_encode(w_gpu, blk)
+            comp_bytes += sum(t.numel() * t.element_size() for t in zf_lm)
+            if certlod_lmhead_enabled() and V >= 65536 and (K % 256 == 0) and getattr(lm_head, "bias", None) is None:
+                from freetoken.kernel.certlod import CertLODZipFloatLMHead
+
+                cert = CertLODZipFloatLMHead(w_gpu, zf_lm, blk)
+                lm_head._certlod_zf = cert
+                comp_bytes += cert.index_bytes
+            del w_gpu
+            lm_head._zf_lm = zf_lm
+            lm_head._zf_vocab = V
+            lm_head._zf_k = K
+            lm_head._zf_blk = blk
+            lm_head.weight = None
+            has_tc_lm = zf_tc_small_m_supported(K, blk)
+            bpr = K // blk
+            # Precompute chunk slices once at attach time so _lm_logits_zf has 0 host .item() syncs
+            # and remains 100% CUDA-Graph capturable even for T > 16 or non-greedy paths!
+            p8_0, ec_0, lut_0, eo_0, esc_0 = zf_lm
+            step = 16384
+            lm_chunks: list[tuple[int, int, int, list[torch.Tensor]]] = []
+            for r0 in range(0, V, step):
+                r1 = min(r0 + step, V)
+                cnt = r1 - r0
+                b0, b1 = r0 * bpr, r1 * bpr
+                e0 = int(eo_0[b0].item())
+                e1 = int(eo_0[b1].item())
+                sub_eo = (eo_0[b0 : b1 + 1] - e0).contiguous()
+                sub_zf = [p8_0[b0:b1], ec_0[b0:b1], lut_0[b0:b1], sub_eo, esc_0[e0 : max(e1, e0 + 16)]]
+                lm_chunks.append((r0, r1, cnt, sub_zf))
+            lm_head._zf_lm_chunks = lm_chunks
+
+            def _lm_logits_zf(op_self, x: torch.Tensor) -> torch.Tensor:
+                x2 = x.reshape(-1, K).contiguous()
+                T = int(x2.shape[0])
+                bias = getattr(op_self, "bias", None)
+                if T == 1:
+                    return zipmp_zf_gemv(x2, op_self._zf_lm, V, K, blk, bias)
+                if 2 <= T <= 64 and has_tc_lm and bias is None:
+                    y = torch.empty((T, V), dtype=x2.dtype, device=x2.device)
+                    if T <= 32:
+                        zf_ext.zf_tc_gemm_small_m(x2, op_self._zf_lm, y, V, K)
+                    else:
+                        for c0 in range(0, T, 32):
+                            c1 = min(c0 + 32, T)
+                            if c1 - c0 == 1:
+                                y[c0:c1].copy_(zipmp_zf_gemv(x2[c0:c1], op_self._zf_lm, V, K, blk, None))
+                            else:
+                                zf_ext.zf_tc_gemm_small_m(x2[c0:c1], op_self._zf_lm, y[c0:c1], V, K)
+                    return y
+                from freetoken.kernel.zipscale import _get_shared_bf16_scratch
+
+                out = torch.empty((T, V), dtype=x2.dtype, device=x2.device)
+                for r0, r1, cnt, sub_zf in op_self._zf_lm_chunks:
+                    w_sub = _get_shared_bf16_scratch(x2.device, cnt * K).view(cnt, K)
+                    zf_ext.zf_decode_to_bf16(sub_zf, w_sub, blk)
+                    out[:, r0:r1] = F.linear(x2, w_sub, bias[r0:r1] if bias is not None else None)
+                return out
+
+            lm_head.logits = types.MethodType(_lm_logits_zf, lm_head)
+            del w_lm
+            n_patched += 1
 
     if n_patched > 0:
         gc.collect()

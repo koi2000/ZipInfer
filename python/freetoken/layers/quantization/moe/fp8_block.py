@@ -61,7 +61,14 @@ class TritonFp8BlockMoEKernel(MoEKernel):
         alpha, limit = float(layer.alpha), limit_or_inf(layer)
         if is_prefill:
             n = view.n if view.n is not None else layer.num_experts
-            return fused_experts_fp8_block(x, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"], topk_weights, topk_ids, n, layer.activation, layer.apply_router_weight_on_input, alpha, limit)
+            has_masked = bool(
+                getattr(getattr(layer, "offload_cache", None), "_active_prefill_has_masked_routes", False)
+            )
+            return fused_experts_fp8_block(
+                x, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
+                topk_weights, topk_ids, n, layer.activation, layer.apply_router_weight_on_input,
+                alpha, limit, has_masked_routes=has_masked,
+            )
         return fused_experts_decode_fp8_block(x, t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"], topk_weights, topk_ids, layer.activation, layer.apply_router_weight_on_input, alpha, limit)
 
 

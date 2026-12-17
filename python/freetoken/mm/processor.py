@@ -111,8 +111,6 @@ class MMProcessor(ABC):
 
     def apply(self, input_ids: torch.Tensor, images: list[bytes]) -> MMResult:
         """Swap each image placeholder for its replacement sequence and precompute rope positions."""
-        from PIL import Image
-
         ids = input_ids.tolist()
         target = self.placeholder
         slots = _find_all(ids, target)
@@ -122,7 +120,9 @@ class MMProcessor(ABC):
                 f"carries {len(images)} images"
             )
 
-        pils = [Image.open(io.BytesIO(raw)).convert("RGB") for raw in images]
+        from freetoken.mm import mm_pad_span
+
+        pils = [open_rgb_image(raw) for raw in images]
         items = self.process(pils)
         out: list[int] = []
         cursor = 0
@@ -132,9 +132,10 @@ class MMProcessor(ABC):
             base = len(out)
             full = list(repl.full)
             spans = repl.embed_spans()
-            # embedding slots carry the content pad id so radix keys and the model's scatter mask see the image
+            # embedding slots carry the full 62-bit content hash pattern so radix keys never alias
+            # distinct images on a 30-bit truncation while keeping every ID >= MM_PAD_SHIFT_VALUE.
             for lo, hi in spans:
-                full[lo:hi] = [item.pad_value] * (hi - lo)
+                full[lo:hi] = mm_pad_span(item.hash, hi - lo)
             out.extend(full)
             item.offsets = [[base + lo, base + hi] for lo, hi in spans]
             item.validate()
@@ -144,6 +145,19 @@ class MMProcessor(ABC):
 
         positions, delta = self.positions(len(out), items) or (None, 0)
         return MMResult(new_ids, items, positions, delta)
+
+
+def open_rgb_image(raw: bytes) -> Any:
+    """Decode raw image bytes to RGB, applying EXIF orientation with graceful fallback
+    on malformed EXIF metadata so corrupt tags do not abort valid image requests."""
+    from PIL import Image, ImageOps
+
+    img = Image.open(io.BytesIO(raw))
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception:
+        pass
+    return img.convert("RGB")
 
 
 def image_positions(

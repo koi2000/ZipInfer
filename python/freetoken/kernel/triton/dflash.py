@@ -14,6 +14,7 @@ def _ring_attn_split_kernel(
     layer, num_rows, ring_len, window, scale,
     NUM_KV_HEADS: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr, HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, KEYS_PER_SPLIT: tl.constexpr,
+    IS_CAUSAL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -34,6 +35,7 @@ def _ring_attn_split_kernel(
     top = start + BLOCK - 1
     # a query at start+j sees positions > start+j-window (sliding window), and only ones that hold context
     lo = tl.maximum(start + j - window + 1, 0)
+    hi = start + j
     base = (layer * num_rows + row) * ring_len
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
     m_i = tl.full([BLOCK_M], -1.0e30, dtype=tl.float32)
@@ -47,6 +49,8 @@ def _ring_attn_split_kernel(
         k = tl.load(k_ptr + kv_off[:, None] + d[None, :], mask=s_ok[:, None], other=0.0)
         qk = tl.dot(q, tl.trans(k)) * scale
         keep = s_ok[None, :] & (pos[None, :] >= lo[:, None])
+        if IS_CAUSAL:
+            keep = keep & (pos[None, :] <= hi[:, None])
         qk = tl.where(keep, qk, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(qk, axis=1))
         p = tl.exp(qk - m_new[:, None])
@@ -101,10 +105,11 @@ def ring_attention_workspace(max_bs: int, block: int, num_heads: int, num_kv_hea
     return torch.empty(parts, head_dim, **f32), torch.empty(parts, **f32), torch.empty(parts, **f32)
 
 
-def ring_attention(q, ring_k, ring_v, layer: int, rows, starts, window: int, scale: float, workspace) -> torch.Tensor:
-    """Non-causal block attention of ``[bs*block, heads*head_dim]`` queries over a ``[layers, rows, ring_len, kv_heads, head_dim]`` KV ring.
+def ring_attention(q, ring_k, ring_v, layer: int, rows, starts, window: int, scale: float, workspace, *, is_causal: bool = False) -> torch.Tensor:
+    """Block attention (bidirectional or causal within the block) of ``[bs*block, heads*head_dim]`` queries over a ``[layers, rows, ring_len, kv_heads, head_dim]`` KV ring.
 
     The ring holds position ``p`` at slot ``p % ring_len``; the block occupies ``start .. start+block-1`` and the window behind it the rest.
+    When ``is_causal=True``, query ``start+j`` attends only to ``[max(0, start+j-window+1), start+j]``.
     """
     ring_len, num_kv_heads, head_dim = ring_k.shape[2:]
     bs = starts.shape[0]
@@ -116,7 +121,8 @@ def ring_attention(q, ring_k, ring_v, layer: int, rows, starts, window: int, sca
         q, ring_k, ring_v, rows, starts, part_o, part_m, part_l,
         layer, ring_k.shape[1], ring_len, window, scale,
         NUM_KV_HEADS=num_kv_heads, GROUP=group, BLOCK=block, HEAD_DIM=head_dim,
-        BLOCK_M=block_m, BLOCK_N=_BLOCK_N, KEYS_PER_SPLIT=_KEYS_PER_SPLIT, num_warps=4,
+        BLOCK_M=block_m, BLOCK_N=_BLOCK_N, KEYS_PER_SPLIT=_KEYS_PER_SPLIT,
+        IS_CAUSAL=bool(is_causal), num_warps=4,
     )
     _ring_attn_merge_kernel[(bs * num_kv_heads, group * block)](
         part_o, part_m, part_l, out, num_splits,

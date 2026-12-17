@@ -682,7 +682,7 @@ class PLELayer(BaseOP):
         bs = meta.state_slots.numel()
         rows = x.shape[0] // bs
         handler = get_global_ctx().linear_state_pool.verify_handler(PLE_CONV_STATE)
-        history = handler.history[self.layer_id][:bs]
+        history = handler.history[self.layer_id][:bs, :, : self.state_len + rows]
         history[..., : self.state_len].copy_(self._read_state(meta, states, x.dtype))
         history[..., self.state_len :].copy_(x.view(bs, rows, -1).transpose(1, 2))
         # contiguous taps reduce in the order the decode taps do
@@ -779,8 +779,9 @@ class PLENgramVerify:
     def stash(self, meta: PLEMetadata) -> None:
         """Stage a verify forward's context and input tokens; the forward itself leaves the live context as it was."""
         bs = meta.state_slots.numel()
+        rows = meta.input_ids.numel() // bs
         self.ids[:bs, : self.ctx_len].copy_(meta.ngram_context)
-        self.ids[:bs, self.ctx_len :].copy_(meta.input_ids.view(bs, -1))
+        self.ids[:bs, self.ctx_len : self.ctx_len + rows].copy_(meta.input_ids.view(bs, rows))
 
     def commit(self, pool, slots: torch.Tensor, counts: torch.Tensor) -> None:
         context = pool.slot_state(self.name)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, List, Protocol
@@ -120,11 +121,58 @@ def read_token_map(path: str, vocab_size: int) -> torch.Tensor:
     return ids
 
 
+def _is_unquantized_bf16_offloaded_moe(config) -> bool:
+    """True when ``config`` targets an unquantized BF16 MoE served via the offload/hybrid/cpu family."""
+    mc = getattr(config, "model_config", None)
+    if mc is None or not bool(getattr(mc, "is_moe", False)):
+        return False
+    strategy = str(getattr(config, "moe_strategy", "auto") or "auto").lower()
+    if strategy == "fused" or strategy not in ("auto", "offload", "hybrid", "cpu"):
+        return False
+    if strategy == "auto":
+        # Unified-memory GPUs (GB10/Jetson) auto-resolve moe_strategy='auto' to resident 'fused'.
+        env_uma = os.environ.get("FREETOKEN_UNIFIED_MEMORY")
+        if env_uma is not None:
+            if env_uma.strip().lower() not in {"0", "false", "no", "off"}:
+                return False
+        elif torch.cuda.is_available():
+            try:
+                if bool(torch.cuda.get_device_properties(torch.cuda.current_device()).is_integrated):
+                    return False
+            except Exception:
+                pass
+    dtype = getattr(config, "dtype", None)
+    if dtype is not None and dtype != torch.bfloat16:
+        return False
+    if getattr(config, "online_quant", None):
+        return False
+    expert_quant = str(getattr(mc, "expert_quant", "none") or "none").lower()
+    if expert_quant != "none":
+        return False
+    moe_fmt = getattr(mc, "moe_weight_format", None)
+    if moe_fmt is not None and str(moe_fmt).lower() != "bf16":
+        return False
+    quant = getattr(mc, "quant", None)
+    if quant is not None:
+        from freetoken.layers.quantization import NoQuantConfig
+
+        if not isinstance(quant, NoQuantConfig):
+            return False
+    model_path = str(getattr(config, "model_path", "") or "")
+    if model_path.lower().endswith(".gguf"):
+        return False
+    return True
+
+
 class MTPProposer(Proposer):
     radix_lookahead = True
 
     @classmethod
     def num_steps(cls, config) -> tuple[int, int]:
+        from freetoken.zip_config import zipinfer_mode
+
+        if zipinfer_mode() == "auto" and _is_unquantized_bf16_offloaded_moe(config):
+            return 1, 8
         return 3, 8
 
     @classmethod
@@ -198,6 +246,7 @@ class MTPProposer(Proposer):
         self.mrope = config.model_config.model_is_mrope
         self._prefill_state: dict[int, tuple[int, int]] = {}  # table row -> (uid, first position not drafted yet)
         self._prefill_sink: _PrefillSink | None = None
+        self._chain_kv_snap: dict | None = None
         self.kv = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -225,6 +274,9 @@ class MTPProposer(Proposer):
         self.extend_graphs = self.chain_graphs = None
         parts = [p.strip() for p in self.config.attention_backend.split(",")]
         fixed = self.draft.attention_backend
+        from freetoken.attention.gqa_zip_tiered import ZipMHAKVCache
+        if fixed is None and isinstance(self.kv, ZipMHAKVCache):
+            fixed = "fi"
         # backends bind the context's KV pool when they are built
         with get_global_ctx().override(kv_cache=self.kv):
             self.extend_backend = create_attention_backend(fixed or ("fa" if "fa" in parts else "triton"), cfg)
@@ -243,6 +295,12 @@ class MTPProposer(Proposer):
 
     def release(self, req: Req) -> None:
         self._prefill_state.pop(req.table_idx, None)
+        if self.kv is not None and hasattr(self.kv, "clear_req_slot"):
+            self.kv.clear_req_slot(int(req.table_idx))
+
+    def commit_verify(self, reqs: List[Req], counts: List[int]) -> None:
+        if self.extend_backend is not None and hasattr(self.extend_backend, "commit_verify"):
+            self.extend_backend.commit_verify(reqs, counts)
 
     # ------------------------------------------------------------------ draft forwards
 
@@ -278,7 +336,20 @@ class MTPProposer(Proposer):
             return self.draft.forward_hidden(embeds, prev_hidden)
 
     def _draft_token(self, hidden: torch.Tensor) -> torch.Tensor:
-        token = self.lm_head.logits(self.draft.head_input(hidden)).argmax(dim=-1)
+        head_in = self.draft.head_input(hidden)
+        cert = getattr(self.lm_head, "_certlod_zf", None)
+        n_rows = int(head_in.shape[0])
+        if cert is not None and 1 <= n_rows <= 64:
+            max_b = max(1, int(getattr(cert, "_max_b", 16)))
+            if n_rows <= max_b:
+                token = cert.argmax_exact_gpu(head_in)
+            else:
+                token = torch.cat(
+                    [cert.argmax_exact_gpu(head_in[s : s + max_b]) for s in range(0, n_rows, max_b)],
+                    dim=0,
+                )
+        else:
+            token = self.lm_head.logits(head_in).argmax(dim=-1)
         return token if self.hot_ids is None else self.hot_ids[token]
 
     def _view(self, req, cached_len: int, device_len: int) -> _DraftReq:
@@ -313,10 +384,24 @@ class MTPProposer(Proposer):
         )
         if self.k > 1 and ChainGraphs.supports(self.chain_backend):
             self.chain_graphs = ChainGraphs(self, bs_list, self.extend_graphs.graph_pool)
+            if self.kv is not None and hasattr(self.kv, "clear_req_slot"):
+                self.kv.clear_req_slot(int(ctx.dummy_req.table_idx))
+        ext_bs = sorted(self.extend_graphs.graph_map) if self.extend_graphs is not None else []
+        chn_bs = sorted(self.chain_graphs.graphs) if self.chain_graphs is not None else []
+        logger.info_rank0(
+            f"MTP CUDA graphs captured: extend_graphs(rows={self.k + 1})={ext_bs}, "
+            f"chain_graphs(steps={max(0, self.k - 1)})={chn_bs}"
+        )
 
     def propose(self, reqs: List[Req], rows: torch.Tensor, pending: torch.Tensor) -> SpecProposal:
         cs = [r.cached_len for r in reqs]
         active_k = int(getattr(self, "active_k", self.k))
+        # Snapshot ZipKV4/ZipIdx open tails & pending rings before speculative chain writes;
+        # post_verify restores this exact pre-propose frontier before re-extending from target hiddens.
+        if active_k > 1 and self.kv is not None and hasattr(self.kv, "snapshot_step_state"):
+            self._chain_kv_snap = self.kv.snapshot_step_state([int(r.table_idx) for r in reqs])
+        else:
+            self._chain_kv_snap = None
         if active_k == self.k and self.chain_graphs is not None and (drafts := self.chain_graphs.replay(reqs, cs)) is not None:
             return SpecProposal(drafts)
         token = self.relay.d1[rows]
@@ -349,6 +434,9 @@ class MTPProposer(Proposer):
 
     def post_verify(self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
         """Redraft positions C..C+k from the target's verify hiddens, then relay each request's row at its last accepted position."""
+        if self._chain_kv_snap is not None and self.kv is not None and hasattr(self.kv, "restore_step_state"):
+            self.kv.restore_step_state(self._chain_kv_snap)
+            self._chain_kv_snap = None
         k1 = batch.rows_per_req
         bs, padded = batch.size, batch.padded_size
         tokens = torch.zeros(padded, k1, dtype=torch.int64, device=self.device)
@@ -362,6 +450,8 @@ class MTPProposer(Proposer):
         draft.out_loc = batch.out_loc
         draft.active_table_idx = batch.active_table_idx
         self.picked_rows[:bs] = torch.arange(bs, device=self.device) * k1 + emitted
+        if padded > bs:
+            self.picked_rows[bs:padded].zero_()
         self.extend_backend.prepare_metadata(draft)
         graphs = self.extend_graphs
         if (graphs is not None and k1 == self.k + 1 and graphs.can_use_cuda_graph(draft)

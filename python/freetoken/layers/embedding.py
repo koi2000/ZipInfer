@@ -172,6 +172,8 @@ class ParallelLMHead(VocabParallelEmbedding):
             indices = batch.attn_metadata.get_last_indices(bs)
             x = x[indices].contiguous()
             del indices
+        if getattr(batch, "_return_hidden_only", False):
+            return x
         return self.logits(x)
 
     def logits(self, x: torch.Tensor) -> torch.Tensor:

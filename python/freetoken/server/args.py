@@ -782,11 +782,11 @@ def parse_args(
     parser.add_argument(
         "--embed-weights",
         default=ServerArgs.embed_weights,
-        choices=["gpu", "host"],
+        choices=["auto", "gpu", "host"],
         help=(
-            "Where the input token embedding tables live. 'gpu' (default) keeps them in VRAM; 'host' keeps them in "
-            "pinned host RAM and each lookup reads its rows over PCIe, so their VRAM goes to the expert cache and KV. "
-            "A table tied to the LM head stays on the GPU; Gemma-4 E2B / E4B's per-layer table is the one that moves."
+            "Where the input token embedding tables live. 'auto' (default) moves untied embeddings to pinned host RAM "
+            "for offloaded MoE models under ZipInfer (freeing ~1 GiB VRAM for GPU expert slots) and keeps GPU otherwise; "
+            "'gpu' keeps them in VRAM; 'host' forces pinned host RAM."
         ),
     )
 

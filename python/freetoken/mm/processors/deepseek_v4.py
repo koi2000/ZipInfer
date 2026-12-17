@@ -69,7 +69,8 @@ class DSV4MMProcessor(MMProcessor):
 
     def apply(self, input_ids: torch.Tensor, images: list[bytes]) -> MMResult:
         """MMProcessor.apply, save that each replacement is built knowing the offset it lands at."""
-        from PIL import Image
+        from freetoken.mm import mm_pad_span
+        from freetoken.mm.processor import open_rgb_image
 
         ids = input_ids.tolist()
         target = self.placeholder
@@ -80,7 +81,7 @@ class DSV4MMProcessor(MMProcessor):
                 f"carries {len(images)} images"
             )
 
-        pils = [Image.open(io.BytesIO(raw)).convert("RGB") for raw in images]
+        pils = [open_rgb_image(raw) for raw in images]
         items = self.process(pils)
         out: list[int] = []
         cursor = 0
@@ -90,9 +91,9 @@ class DSV4MMProcessor(MMProcessor):
             repl = self.prompt_replacement(item, base)
             full = list(repl.full)
             spans = repl.embed_spans()
-            # embedding slots carry the content pad id so radix keys and the model's scatter mask see the image
+            # embedding slots carry the 62-bit content hash pattern so radix keys and scatter masks see the image
             for lo, hi in spans:
-                full[lo:hi] = [item.pad_value] * (hi - lo)
+                full[lo:hi] = mm_pad_span(item.hash, hi - lo)
             out.extend(full)
             item.offsets = [[base + lo, base + hi] for lo, hi in spans]
             item.validate()

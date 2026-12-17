@@ -124,6 +124,7 @@ class BaseReasoningParser:
         self._in_reasoning = force_reasoning
         self._buffer = ""
         self._stripped_think_start = False
+        self._finished_reasoning = False
 
     def detect_and_parse(self, text: str) -> ReasoningParseResult:
         """One-shot parse of a complete completion."""
@@ -131,7 +132,12 @@ class BaseReasoningParser:
         if not in_reasoning:
             return ReasoningParseResult(normal_text=text)
 
-        processed_text = text.replace(self.think_start_token, "").strip()
+        s_idx = text.find(self.think_start_token)
+        e_idx = text.find(self.think_end_token)
+        if s_idx != -1 and (e_idx == -1 or s_idx < e_idx):
+            processed_text = text.replace(self.think_start_token, "", 1).strip()
+        else:
+            processed_text = text.strip()
 
         if self.think_end_token not in processed_text:
             # No closing </think>. If a tool block starts, reasoning ends there
@@ -165,11 +171,19 @@ class BaseReasoningParser:
         self._buffer += new_text
         current_text = self._buffer
 
-        # Strip an explicit opening <think> if a complete one is present.
-        if not self._stripped_think_start and self.think_start_token in current_text:
-            current_text = current_text.replace(self.think_start_token, "", 1)
-            self._stripped_think_start = True
-            self._in_reasoning = True
+        # Strip an explicit opening <think> only before reasoning has closed and only if it
+        # precedes any closing </think>; never eat a literal <think> quoted later in code/docs.
+        if (
+            not self._finished_reasoning
+            and not self._stripped_think_start
+            and self.think_start_token in current_text
+        ):
+            s_idx = current_text.find(self.think_start_token)
+            e_idx = current_text.find(self.think_end_token)
+            if e_idx == -1 or s_idx < e_idx:
+                current_text = current_text.replace(self.think_start_token, "", 1)
+                self._stripped_think_start = True
+                self._in_reasoning = True
 
         # A complete </think> ends reasoning and WINS over any tool marker -- this
         # is what keeps a ｜DSML｜ literal quoted inside reasoning as reasoning.
@@ -177,6 +191,7 @@ class BaseReasoningParser:
             end_idx = current_text.find(self.think_end_token)
             self._buffer = ""
             self._in_reasoning = False
+            self._finished_reasoning = True
             return ReasoningParseResult(
                 reasoning_text=current_text[:end_idx].rstrip(),
                 normal_text=current_text[end_idx + len(self.think_end_token) :],
@@ -197,6 +212,7 @@ class BaseReasoningParser:
                 held = self._buffer
                 self._buffer = ""
                 self._in_reasoning = False
+                self._finished_reasoning = True
                 return ReasoningParseResult(
                     reasoning_text=current_text[:tool_idx], normal_text=held
                 )
@@ -295,6 +311,7 @@ class GptOssHarmonyReasoningParser(BaseReasoningParser):
         self._buffer = ""
         self._emitted_reasoning = 0
         self._emitted_content = 0
+        self._in_reasoning = False
 
     def detect_and_parse(self, text: str) -> ReasoningParseResult:
         if HARMONY_CHANNEL not in text:
@@ -386,7 +403,9 @@ class GptOssHarmonyReasoningParser(BaseReasoningParser):
                 else:  # final, plain commentary, or unknown -> content
                     content.append(body)
             if not terminated:
+                self._in_reasoning = (not is_tool and channel == "analysis")
                 break
+            self._in_reasoning = False
             i = end
         return "".join(reasoning), "".join(content)
 
@@ -1015,6 +1034,15 @@ class ReasoningParser:
         """Return ``(reasoning_delta, normal_delta)`` for one streaming chunk."""
         result = self.detector.parse_streaming_increment(chunk_text)
         return result.reasoning_text, result.normal_text
+
+    @property
+    def in_reasoning(self) -> bool:
+        det = self.detector
+        if hasattr(det, "_state"):
+            return det._state in ("lead", "think")
+        if hasattr(det, "_mode") and hasattr(det, "_recipient"):
+            return det._mode == "body" and det._recipient in ("self", "thought", "analysis")
+        return bool(getattr(det, "_in_reasoning", False))
 
     def flush(self) -> Tuple[str, str]:
         """Drain buffered residue at end-of-stream as ``(reasoning_delta, normal_delta)``."""

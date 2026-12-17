@@ -1,0 +1,331 @@
+{
+  "off": {
+    "model_tag": "qwen38_fp8",
+    "config": "off",
+    "mode": "off",
+    "extra_cli": [],
+    "parity": {
+      "short": {
+        "pt": 73,
+        "ttft_ms": 4640.8,
+        "text": "We need answer user: \"Write a Python function `fib(n)` returning the n-th Fibonacci number iteratively. Keep it concise.\" Need provide code likely. Need final concise. Need decide indexing: n-th Fibonacci number. Usually fib(0)=0, fib(1)=1. Iterative. Could include doc"
+      },
+      "p2k": {
+        "pt": 3260,
+        "ttft_ms": 4716.35,
+        "text": "We need answer user's request. User: \"Review this technical trace (id=77): [long list] Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points explaining time and space complexity.\"\n\nNeed likely ignore trace? Maybe they want concise Python function"
+      },
+      "p12k": {
+        "pt": 0,
+        "ttft_ms": 37.34,
+        "text": ""
+      },
+      "p12k_t1": {
+        "pt": 0,
+        "cached": 0,
+        "ttft_ms": 28.69,
+        "text": ""
+      }
+    },
+    "batch": {
+      "B1": {
+        "avg_ttft_ms": 5546.01,
+        "tpot_ms": 26.417,
+        "tok_s_per_req": 37.85,
+        "agg_tok_s": 37.85,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      },
+      "B2": {
+        "avg_ttft_ms": 7091.42,
+        "tpot_ms": 30.557,
+        "tok_s_per_req": 32.73,
+        "agg_tok_s": 65.45,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      },
+      "B4": {
+        "avg_ttft_ms": 6292.92,
+        "tpot_ms": 26.202,
+        "tok_s_per_req": 38.17,
+        "agg_tok_s": 152.66,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      }
+    },
+    "graph_skips": 0,
+    "errors": [],
+    "layer_first_count": 0,
+    "parity_vs_auto": {
+      "short": {
+        "exact": true,
+        "prefix_pct": 100.0
+      },
+      "p2k": {
+        "exact": false,
+        "prefix_pct": 25.4
+      },
+      "p12k": {
+        "exact": false,
+        "prefix_pct": 0.0
+      },
+      "p12k_t1": {
+        "exact": false,
+        "prefix_pct": 0.0
+      }
+    }
+  },
+  "auto": {
+    "model_tag": "qwen38_fp8",
+    "config": "auto",
+    "mode": "auto",
+    "extra_cli": [],
+    "parity": {
+      "short": {
+        "pt": 73,
+        "ttft_ms": 507.85,
+        "text": "We need answer user: \"Write a Python function `fib(n)` returning the n-th Fibonacci number iteratively. Keep it concise.\" Need provide code likely. Need final concise. Need decide indexing: n-th Fibonacci number. Usually fib(0)=0, fib(1)=1. Iterative. Could include doc"
+      },
+      "p2k": {
+        "pt": 3260,
+        "ttft_ms": 1963.29,
+        "text": "We need answer user's request. User: \"Review this technical trace (id=77): [long repeated tokens] Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points explaining time and space complexity.\"\n\nNeed likely ignore trace? Maybe they want concise Python"
+      },
+      "p12k": {
+        "pt": 21940,
+        "ttft_ms": 4805.14,
+        "text": "We need answer user's request. User provided a huge technical trace id=88 with repeated tokens, then asks: \"Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points explaining time and space complexity.\"\n\nNeed likely ignore trace? Maybe there is hidden task"
+      },
+      "p12k_t1": {
+        "pt": 21954,
+        "cached": 21888,
+        "ttft_ms": 485.63,
+        "text": "We need answer user's request. User provided a huge technical trace id=88 with repeated tokens, then asks: \"Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points explaining time and space complexity.\n\nNow also add type hints and a 1-line"
+      }
+    },
+    "batch": {
+      "B1": {
+        "avg_ttft_ms": 1509.09,
+        "tpot_ms": 21.565,
+        "tok_s_per_req": 46.37,
+        "agg_tok_s": 46.37,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      },
+      "B2": {
+        "avg_ttft_ms": 1521.5,
+        "tpot_ms": 26.691,
+        "tok_s_per_req": 37.47,
+        "agg_tok_s": 74.93,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      },
+      "B4": {
+        "avg_ttft_ms": 4564.36,
+        "tpot_ms": 35.66,
+        "tok_s_per_req": 28.04,
+        "agg_tok_s": 112.17,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0
+      }
+    },
+    "ctx32k": {
+      "pt": 54567,
+      "ttft_ms": 6939.88,
+      "prefill_tok_s": 7862.8,
+      "tpot_ms": 23.085,
+      "tok_s": 43.32
+    },
+    "graph_skips": 0,
+    "errors": [],
+    "layer_first_count": 2
+  },
+  "mtp_k1": {
+    "model_tag": "qwen38_fp8",
+    "config": "mtp_k1",
+    "mode": "auto",
+    "extra_cli": [
+      "--speculative-algorithm",
+      "mtp",
+      "--speculative-num-steps",
+      "1"
+    ],
+    "parity": {
+      "short": {
+        "pt": 73,
+        "ttft_ms": 517.74,
+        "text": "We need answer user: \"Write a Python function `fib(n)` returning the n-th Fibonacci number iteratively. Keep it concise.\" Need provide code likely. Need final concise. Need decide indexing: n-th Fibonacci number. Usually fib(0)=0, fib(1)=1. Iterative. Could include doc"
+      },
+      "p2k": {
+        "pt": 3260,
+        "ttft_ms": 2029.26,
+        "text": "We need answer user's request. User: \"Review this technical trace (id=77): [long trace] Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points explaining time and space complexity.\"\n\nNeed likely ignore trace? Maybe they want concise Python function"
+      },
+      "p12k": {
+        "pt": 21940,
+        "ttft_ms": 4950.36,
+        "text": "We need answer user's request. User provided a huge technical trace id=88 with repeated tokens, then asks: \"Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points explaining time and space complexity.\"\n\nNeed likely ignore trace? Maybe they expect concise Python"
+      },
+      "p12k_t1": {
+        "pt": 21954,
+        "cached": 21888,
+        "ttft_ms": 511.01,
+        "text": "We need answer user's request. Need produce final answer. User provided huge trace id=88 but likely irrelevant? They ask: \"Review this technical trace (id=88): [long list] Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points"
+      }
+    },
+    "batch": {
+      "B1": {
+        "avg_ttft_ms": 1570.14,
+        "tpot_ms": 20.163,
+        "tok_s_per_req": 49.6,
+        "agg_tok_s": 49.6,
+        "draft_n": 72,
+        "draft_acc": 55,
+        "al": 1.764
+      },
+      "B2": {
+        "avg_ttft_ms": 1574.8,
+        "tpot_ms": 25.165,
+        "tok_s_per_req": 39.74,
+        "agg_tok_s": 79.48,
+        "draft_n": 142,
+        "draft_acc": 113,
+        "al": 1.796
+      },
+      "B4": {
+        "avg_ttft_ms": 3853.25,
+        "tpot_ms": 35.038,
+        "tok_s_per_req": 28.54,
+        "agg_tok_s": 114.16,
+        "draft_n": 290,
+        "draft_acc": 220,
+        "al": 1.759
+      }
+    },
+    "ctx32k": {
+      "pt": 54567,
+      "ttft_ms": 6966.84,
+      "prefill_tok_s": 7832.4,
+      "tpot_ms": 21.439,
+      "tok_s": 46.64
+    },
+    "graph_skips": 0,
+    "errors": [],
+    "layer_first_count": 2,
+    "parity_vs_auto": {
+      "short": {
+        "exact": true,
+        "prefix_pct": 100.0
+      },
+      "p2k": {
+        "exact": false,
+        "prefix_pct": 25.4
+      },
+      "p12k": {
+        "exact": false,
+        "prefix_pct": 94.8
+      },
+      "p12k_t1": {
+        "exact": false,
+        "prefix_pct": 10.1
+      }
+    }
+  },
+  "dflash2": {
+    "model_tag": "qwen38_fp8",
+    "config": "dflash2",
+    "mode": "auto",
+    "extra_cli": [
+      "--speculative-algorithm",
+      "dflash",
+      "--speculative-draft-model-path",
+      "Qwen3.8-Flash-Next-DFlash2"
+    ],
+    "parity": {
+      "short": {
+        "pt": 73,
+        "ttft_ms": 513.41,
+        "text": "We need answer user: \"Write a Python function `fib(n)` returning the n-th Fibonacci number iteratively. Keep it concise.\" Need provide code likely. Need final concise. Need decide indexing: n-th Fibonacci number. Usually fib(0)=0, fib(1)=1. Iterative. Could include doc"
+      },
+      "p2k": {
+        "pt": 3260,
+        "ttft_ms": 2030.96,
+        "text": "We need answer user's request. User: \"Review this technical trace (id=77): [long trace] Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points explaining time and space complexity.\"\n\nNeed likely ignore trace? Maybe they want concise Python function"
+      },
+      "p12k": {
+        "pt": 21940,
+        "ttft_ms": 4857.0,
+        "text": "We need answer user's request. User provided a huge technical trace id=88 with repeated tokens, then asks: \"Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points explaining time and space complexity.\"\n\nNeed likely ignore trace? Maybe there is hidden task"
+      },
+      "p12k_t1": {
+        "pt": 21954,
+        "cached": 21888,
+        "ttft_ms": 502.6,
+        "text": "We need answer user's request. Need produce final answer. User provided huge trace id=88 but likely irrelevant? They ask: \"Review this technical trace (id=88): [long list] Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet points"
+      }
+    },
+    "batch": {
+      "B1": {
+        "avg_ttft_ms": 1533.41,
+        "tpot_ms": 21.986,
+        "tok_s_per_req": 45.48,
+        "agg_tok_s": 45.48,
+        "draft_n": 273,
+        "draft_acc": 88,
+        "al": 3.256
+      },
+      "B2": {
+        "avg_ttft_ms": 1552.34,
+        "tpot_ms": 31.182,
+        "tok_s_per_req": 32.07,
+        "agg_tok_s": 64.14,
+        "draft_n": 504,
+        "draft_acc": 183,
+        "al": 3.542
+      },
+      "B4": {
+        "avg_ttft_ms": 3805.23,
+        "tpot_ms": 51.339,
+        "tok_s_per_req": 19.48,
+        "agg_tok_s": 77.91,
+        "draft_n": 1127,
+        "draft_acc": 348,
+        "al": 3.161
+      }
+    },
+    "ctx32k": {
+      "pt": 54567,
+      "ttft_ms": 6925.42,
+      "prefill_tok_s": 7879.2,
+      "tpot_ms": 19.329,
+      "tok_s": 51.74
+    },
+    "graph_skips": 0,
+    "errors": [],
+    "layer_first_count": 2,
+    "parity_vs_auto": {
+      "short": {
+        "exact": true,
+        "prefix_pct": 100.0
+      },
+      "p2k": {
+        "exact": false,
+        "prefix_pct": 25.4
+      },
+      "p12k": {
+        "exact": true,
+        "prefix_pct": 100.0
+      },
+      "p12k_t1": {
+        "exact": false,
+        "prefix_pct": 10.1
+      }
+    }
+  }
+}

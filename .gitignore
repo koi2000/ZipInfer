@@ -225,9 +225,15 @@ benchmarks/cross_framework
 # Local git worktrees
 .worktrees/
 
-# local e2e/bench artifacts (harnesses may run with repo cwd)
-/results/
+# local e2e/bench artifacts (harnesses may run with repo cwd), while allowing curated summary JSONs
+/results/*
+!/results/zipinfer_real_agent_*.json
+!/results/zipinfer_agent_*.json
+!/results/zipinfer_h3_*.json
+!/results/zipinfer_reprofile_*.json
+!/results/zipinfer_spec_matrix_*.json
 
-# Benchmark outputs and local JIT caches
-benchmarks/zipmega_zippipe/results/
+# Benchmark outputs, local JIT caches, and RSI dev hot-reload artifacts
 .cache/
+*rsi_ledger*.jsonl
+*.sock

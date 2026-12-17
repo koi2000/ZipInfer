@@ -287,7 +287,7 @@ void dot_multi_zf_avx2(const uint8_t* p8, const uint8_t* ec, const uint8_t* lut,
     const int b_end = std::min(plane, b0 + kTilePlanes);
     const int n_elem = (b_end - b0) << 3;
     for (int b = b0; b < b_end; b += 4) {
-      _mm_prefetch(reinterpret_cast<const char*>(p8 + (b << 3)) + PF_AHEAD, _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(p8 + (b << 3)) + PF_AHEAD, _MM_HINT_NTA);
       uint32_t u0, u1, u2;
       std::memcpy(&u0, ec0 + b, 4);
       std::memcpy(&u1, ec1 + b, 4);

@@ -38,33 +38,34 @@ _EXT = None
 
 
 def zip_mega_q38_enabled() -> bool:
-    return (
-        os.getenv("FREETOKEN_Q38_ZIP_MEGA", "").strip().lower() in _TRUE
-        or os.getenv("FREETOKEN_Q38_ZIP_DENSE", "").strip().lower() in _TRUE
-    )
+    from freetoken.zip_config import dense_zip_enabled
+
+    return dense_zip_enabled("qwen4")
 
 
 def decode_overlap_enabled() -> bool:
-    return os.getenv("FREETOKEN_Q38_DECODE_OVERLAP", "").strip().lower() in _TRUE
+    from freetoken.zip_config import decode_overlap_enabled_cfg
+
+    return decode_overlap_enabled_cfg()
 
 
 def zip_tc_gemm_enabled() -> bool:
-    # Default ON unless explicitly disabled via FREETOKEN_Q38_ZIP_TC_GEMM=0
-    return os.getenv("FREETOKEN_Q38_ZIP_TC_GEMM", "1").strip().lower() not in {"0", "false", "no", "off"}
+    from freetoken.zip_config import zip_tc_gemm_enabled_cfg
+
+    return zip_tc_gemm_enabled_cfg()
 
 
 def verify_opt_enabled() -> bool:
-    """ZipSpec-TC multi-token verify/batch overlap + Tensor-Core MoE dedup (default ON with ZipMega)."""
-    val = os.getenv("FREETOKEN_Q38_VERIFY_OPT", "").strip().lower()
-    if val in {"0", "false", "no", "off"}:
-        return False
-    if val in _TRUE:
-        return True
-    return zip_mega_q38_enabled()
+    """ZipSpec-TC multi-token verify/batch overlap + Tensor-Core MoE dedup (default ON with ZipInfer)."""
+    from freetoken.zip_config import verify_opt_enabled_cfg
+
+    return verify_opt_enabled_cfg()
 
 
 def tc16_moe_enabled() -> bool:
-    return os.getenv("FREETOKEN_Q38_TC16_MOE", "1").strip().lower() not in {"0", "false", "no", "off"}
+    from freetoken.zip_config import tc16_moe_enabled_cfg
+
+    return tc16_moe_enabled_cfg()
 
 
 def xlayer_prefetch_k(
@@ -164,19 +165,19 @@ def load_zip_mega_ext():
     base_ext = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(
         os.path.expanduser("~"), ".cache", "freetoken", "torch_extensions"
     )
-    build_dir = Path(base_ext) / "zip_q38_megakernel_v2"
+    build_dir = Path(base_ext) / "zip_q38_megakernel_v4"
     try:
         build_dir.mkdir(parents=True, exist_ok=True)
         if not os.access(build_dir, os.W_OK):
             raise PermissionError("read-only build_dir")
     except OSError:
-        build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / "zip_q38_megakernel_v2"
+        build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / "zip_q38_megakernel_v4"
         build_dir.mkdir(parents=True, exist_ok=True)
     from freetoken.kernel.zipmp import ensure_torch_cuda_home
 
     ensure_torch_cuda_home()
     _EXT = load(
-        name="zip_q38_megakernel_v2_ext",
+        name="zip_q38_megakernel_v4_ext",
         sources=[str(csrc)],
         build_directory=str(build_dir),
         extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_89", "-lineinfo", "--ptxas-options=-v"],
@@ -213,6 +214,8 @@ class _ZipScratchPool:
     def __init__(self, device: torch.device, dtype: torch.dtype = torch.bfloat16, hidden_size: int = 2560) -> None:
         self.device = device
         self.hidden_size = hidden_size
+        # Small-M Split-K=4 TC scratch (256 KB, M <= 32, N <= 512) shared by both H=2048 & H=2560
+        self.g_tc_partials = torch.empty((4, 32, 512), dtype=torch.float32, device=device)
         if hidden_size == 2048:
             # Max single dense weight is lm_head chunk [16384, 2048] = 64.0 MiB (gdn.in_proj is [12352, 2048] = 48.25 MiB)
             self.w_scratch = torch.empty(16384 * 2048, dtype=dtype, device=device)
@@ -246,8 +249,7 @@ class _ZipScratchPool:
         self.x_final = torch.empty(2560, dtype=dtype, device=device)
         self.logits_1d = torch.empty(248320, dtype=dtype, device=device)
         self.fallback_slot0 = torch.zeros(1, dtype=torch.int32, device=device)
-        # Small-M Split-K TC scratch (128 KB) + P3-B3 speculative router prediction buffer
-        self.g_tc_partials = torch.empty((4, 16, 512), dtype=torch.float32, device=device)
+        # P3-B3 speculative router prediction buffer
         self.g_router_pred = torch.empty(512, dtype=dtype, device=device)
 
     def decode_linear_weight(self, ext, zf: list[torch.Tensor], N: int, K: int, blk: int) -> torch.Tensor:
@@ -277,31 +279,46 @@ def _compress_linear_op(
     op._zf_shape = (N, K)
     op._zf_blk = blk
     op._zf_perm_hc_up = perm_hc_up
+    op._zf_scratch = scratch
+    op._zf_ext = ext
     # Free raw BF16 weight!
     op.weight = None
 
     use_tc = zip_tc_gemm_enabled()
+    splitk4_eligible = (
+        use_tc
+        and (not perm_hc_up)
+        and N <= 512
+        and (K, blk) in ((10240, 640), (8192, 2048), (2560, 640), (2048, 512))
+    )
+    default_blk_ok = (blk == _select_block_elems(K))
+    small_m_k_ok = (
+        default_blk_ok
+        and K in (2560, 6144, 640, 2048, 4096, 8192, 512, 256)
+        and (N >= 512 or K in (2048, 4096, 8192, 512, 256))
+    )
+    gemv_k_ok = default_blk_ok and K in (2560, 6144, 10240, 640, 2048, 4096, 8192, 512, 256)
 
     def _zf_forward(self, x: torch.Tensor) -> torch.Tensor:
         n, k = self._zf_shape
         T = x.shape[0]
         if self._zf_perm_hc_up:
-            if 2 <= T <= 16 and use_tc and k == 320:
+            if 2 <= T <= 32 and use_tc and k == 320:
                 y = torch.empty((T, n), dtype=x.dtype, device=x.device)
                 ext.zf_tc_gemm_k320_perm(x.contiguous(), self._zf, y, n, True)
                 return y
             tmp = scratch.decode_linear_weight(ext, self._zf, n, k, 320)
             w_raw = tmp.view(2560, 4, 320).transpose(0, 1).contiguous().view(10240, 320)
             return F.linear(x, w_raw)
-        if T == 1 and k in (2560, 6144, 10240, 640, 2048, 4096, 8192, 512, 256) and self._zf_blk == _select_block_elems(k):
+        if 1 <= T <= 32 and splitk4_eligible:
+            y = torch.empty((T, n), dtype=x.dtype, device=x.device)
+            ext.zf_tc_gemm_splitk4(x.contiguous(), self._zf, scratch.g_tc_partials, y, n, k)
+            return y
+        if T == 1 and gemv_k_ok:
             y = torch.empty((1, n), dtype=x.dtype, device=x.device)
             ext.zf_gemv_out(x.view(-1), self._zf, y.view(-1), n, k)
             return y
-        if 2 <= T <= 16 and use_tc and k == 10240 and n <= 512:
-            y = torch.empty((T, n), dtype=x.dtype, device=x.device)
-            ext.zf_tc_gemm_k10240_splitk4(x.contiguous(), self._zf, scratch.g_tc_partials, y, n)
-            return y
-        if 2 <= T <= 16 and k in (2560, 6144, 640, 2048, 4096, 8192, 512, 256) and (n >= 512 or k in (2048, 4096, 8192, 512, 256)):
+        if small_m_k_ok and ((use_tc and 2 <= T <= 32) or ((not use_tc) and 2 <= T <= 16)):
             y = torch.empty((T, n), dtype=x.dtype, device=x.device)
             if use_tc:
                 ext.zf_tc_gemm_small_m(x.contiguous(), self._zf, y, n, k)
@@ -353,7 +370,7 @@ def _compress_qsa_qkv_and_indexer(ext, attn, scratch: _ZipScratchPool) -> tuple[
             ext.zf_gemv_out(x.view(-1), attn._zf_qkv_idx, y_all.view(-1), N_tot, K)
             attn._zf_qkv_cached_idx_out = y_all[:, N_qkv:N_tot].contiguous()
             return y_all[:, :N_qkv].contiguous()
-        if 2 <= T <= 16:
+        if (use_tc and 2 <= T <= 32) or ((not use_tc) and 2 <= T <= 16):
             y_all = torch.empty((T, N_tot), dtype=x.dtype, device=x.device)
             if use_tc:
                 ext.zf_tc_gemm_small_m(x.contiguous(), attn._zf_qkv_idx, y_all, N_tot, K)
@@ -379,7 +396,7 @@ def _compress_qsa_qkv_and_indexer(ext, attn, scratch: _ZipScratchPool) -> tuple[
             y_all = torch.empty((1, N_tot), dtype=x.dtype, device=x.device)
             ext.zf_gemv_out(x.view(-1), attn._zf_qkv_idx, y_all.view(-1), N_tot, K)
             return y_all[:, N_qkv:N_tot].contiguous()
-        if 2 <= T <= 16:
+        if (use_tc and 2 <= T <= 32) or ((not use_tc) and 2 <= T <= 16):
             y_all = torch.empty((T, N_tot), dtype=x.dtype, device=x.device)
             if use_tc:
                 ext.zf_tc_gemm_small_m(x.contiguous(), attn._zf_qkv_idx, y_all, N_tot, K)
@@ -403,6 +420,20 @@ def _compress_lm_head(ext, lm_head, scratch: _ZipScratchPool) -> tuple[list[torc
     raw_bytes = w.numel() * 2
     zf_lm = ext.zf_encode(w.contiguous(), K)
     comp_bytes = _zf_nbytes(zf_lm)
+    from freetoken.zip_config import certlod_lmhead_enabled
+
+    if (
+        certlod_lmhead_enabled()
+        and V >= 65536
+        and (K % 256 == 0)
+        and getattr(lm_head, "bias", None) is None
+        and getattr(lm_head, "tp_size", 1) == 1
+    ):
+        from freetoken.kernel.certlod import CertLODZipFloatLMHead
+
+        cert = CertLODZipFloatLMHead(w.contiguous(), zf_lm, K)
+        lm_head._certlod_zf = cert
+        comp_bytes += cert.index_bytes
     lm_head._zf_lm = zf_lm
     lm_head._zf_vocab = V
     lm_head._zf_k = K
@@ -437,8 +468,8 @@ def _compress_lm_head(ext, lm_head, scratch: _ZipScratchPool) -> tuple[list[torc
             else:
                 ext.zf_gemv_out(x.view(-1), self._zf_lm, out, self._zf_vocab, k)
             return out.view(1, self._zf_vocab)
-        if 2 <= T <= 16:
-            # P1-A1: SM89 Tensor Core Zip-TC-GEMM (m16n8k16) for speculative verify / small batch!
+        if (use_tc and 2 <= T <= 32) or ((not use_tc) and 2 <= T <= 16):
+            # P1-A1: SM89 Tensor Core Zip-TC-GEMM (m16n8k16, M_TILES in {1, 2}) for speculative verify / small batch!
             out = torch.empty((T, self._zf_vocab), dtype=x.dtype, device=x.device)
             if use_tc:
                 ext.zf_tc_gemm_small_m(x.contiguous(), self._zf_lm, out, self._zf_vocab, k)
@@ -745,7 +776,7 @@ def attach_q38_zip_mega(model, config, device: torch.device) -> dict[str, Any]:
             raw_total += rb; comp_total += cb
 
         if layer._is_linear:
-            assert not layer.linear_attn._split_in_proj, "ZipMega requires merged GDN in_proj (BF16 dense)"
+            assert not layer.linear_attn._split_in_proj, "ZipInfer dense megakernel requires merged GDN in_proj (BF16 dense)"
             _, rb, cb = _compress_linear_op(ext, layer.linear_attn.in_proj, scratch)
             raw_total += rb; comp_total += cb
             _, rb, cb = _compress_linear_op(ext, layer.linear_attn.out_proj, scratch)
@@ -756,8 +787,8 @@ def attach_q38_zip_mega(model, config, device: torch.device) -> dict[str, Any]:
             _, rb, cb = _compress_linear_op(ext, layer.self_attn.o_proj, scratch)
             raw_total += rb; comp_total += cb
 
-        # MoE dense weights: router (Split-K=4 blk=640 in Q38 opt mode) + shared expert
-        router_blk = (640 if not use_coop else 2560) if is_q38_mega else None
+        # MoE dense weights: router (Split-K=4 blk=640 in Q38 opt / blk=512 in Qwen4 H=2048) + shared expert
+        router_blk = (640 if not use_coop else 2560) if is_q38_mega else (512 if H == 2048 else None)
         _, rb, cb = _compress_linear_op(ext, layer.mlp.gate, scratch, blk_override=router_blk)
         raw_total += rb; comp_total += cb
         _, rb, cb = _compress_linear_op(ext, layer.mlp.shared_expert.gate_up_proj, scratch)

@@ -40,6 +40,7 @@ from .generation import (
     GenerationError,
     GenResult,
     GenSpec,
+    GenUsage,
     ReasoningDelta,
     ToolCallArgsDelta,
     ToolCallsDelta,
@@ -128,13 +129,18 @@ async def handle_anthropic_messages(
 
     cache_report = getattr(state.config, "enable_cache_report", False)
     if req.stream:
+        usage = GenUsage()
         events = anthropic_event_stream(
-            generate_events(uid, spec, state, source="/v1/messages"),
-            req.model, uid, cache_report=cache_report,
+            generate_events(uid, spec, state, source="/v1/messages", usage=usage),
+            req.model, uid, cache_report=cache_report, usage=usage,
         )
         if request is not None:
             events = state.stream_with_cancellation(events, request, uid)
-        return StreamingResponse(events, media_type="text/event-stream")
+        return StreamingResponse(
+            events,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     try:
         result = await generate_full(uid, spec, state, source="/v1/messages")
@@ -198,7 +204,7 @@ def convert_anthropic_prompt(
             system_texts.append(req.system)
         else:
             system_texts.append(
-                "".join(b.text for b in req.system if b.type == "text" and b.text)
+                "\n\n".join(b.text for b in req.system if b.type == "text" and b.text)
             )
 
     other: list[dict[str, Any]] = []
@@ -240,6 +246,8 @@ def convert_anthropic_prompt(
                 )
             elif block.type == "tool_result":
                 text, images = _tool_result_parts(block.content)
+                if getattr(block, "is_error", False):
+                    text = f"[Tool Error] {text}" if text else "[Tool Error]"
                 if msg.role == "user":
                     other.append(
                         {
@@ -429,16 +437,37 @@ def _anthropic_usage(
 
 
 async def anthropic_event_stream(
-    events: AsyncIterator[Any], model: str, uid: int, cache_report: bool = False
+    events: AsyncIterator[Any],
+    model: str,
+    uid: int,
+    cache_report: bool = False,
+    usage: GenUsage | None = None,
 ) -> AsyncIterator[str]:
     """Format the protocol-neutral GenEvent stream into Anthropic SSE events.
 
     No re-parsing of an OpenAI stream: this consumes ReasoningDelta / ContentDelta /
-    ToolCallsDelta / GenDone directly. The terminal message_delta + message_stop are
-    driven by GenDone (always present), so there is no usage-chunk dependency.
+    ToolCallsDelta / GenDone directly. ``message_start`` is emitted on the first engine
+    event so ``input_tokens`` and ``cache_read_input_tokens`` are accurate from frame 1
+    (preventing Claude Code context-window accounting errors without extra tokenization).
     """
     block_index = 0
     block_open: str | None = None  # "text" | "thinking" (tool_use blocks open+close atomically)
+    started = False
+
+    def _ensure_started(pt: int | None = None, cached: int | None = None) -> list[str]:
+        nonlocal started
+        if started:
+            return []
+        started = True
+        prompt_t = usage.prompt_tokens if (pt is None and usage is not None) else (pt or 0)
+        cached_t = usage.cached_tokens if (cached is None and usage is not None) else (cached or 0)
+        return [_event(AnthropicStreamEvent(
+            type="message_start",
+            message=AnthropicMessagesResponse(
+                id=f"msg_{uid}", content=[], model=model,
+                usage=_anthropic_usage(prompt_t, 0, cached_t, cache_report),
+            ),
+        ))]
 
     def _open_text() -> str:
         nonlocal block_open
@@ -471,15 +500,6 @@ async def anthropic_event_stream(
         block_open = None
         block_index += 1
         return frames
-
-    # message_start (input_tokens filled in by the terminal message_delta).
-    yield _event(AnthropicStreamEvent(
-        type="message_start",
-        message=AnthropicMessagesResponse(
-            id=f"msg_{uid}", content=[], model=model,
-            usage=AnthropicUsage(input_tokens=0, output_tokens=0),
-        ),
-    ))
 
     def _open_tool(name: str | None, ordinal: int | None, stable: bool = True) -> list[str]:
         nonlocal block_open, tool_args_sent, tool_ordinal, tool_stable
@@ -514,12 +534,19 @@ async def anthropic_event_stream(
     try:
         async for ev in events:
             if ev is KEEPALIVE:
-                yield _event(AnthropicStreamEvent(type="ping"))
+                # Never emit a typed `ping` event before `message_start`; use an SSE comment
+                # while waiting for prefill so the wire starts strictly with `message_start`.
+                if started:
+                    yield _event(AnthropicStreamEvent(type="ping"))
+                else:
+                    yield ": keepalive\n\n"
 
             elif isinstance(ev, ReasoningDelta):
                 # Streamed as a native thinking block (Claude Code renders these).
                 if ev.text == "":
                     continue
+                for f in _ensure_started():
+                    yield f
                 if block_open != "thinking":
                     if block_open:
                         for f in _stop_block():
@@ -533,6 +560,8 @@ async def anthropic_event_stream(
             elif isinstance(ev, ContentDelta):
                 if ev.text == "":
                     continue
+                for f in _ensure_started():
+                    yield f
                 if block_open != "text":
                     if block_open:
                         for f in _stop_block():
@@ -544,6 +573,8 @@ async def anthropic_event_stream(
                 ))
 
             elif isinstance(ev, ToolCallStart):
+                for f in _ensure_started():
+                    yield f
                 for f in _open_tool(ev.name, ev.tool_index, ev.args_prefix_stable):
                     yield f
 
@@ -555,6 +586,8 @@ async def anthropic_event_stream(
                 yield _tool_args_delta(ev.fragment)
 
             elif isinstance(ev, ToolCallsDelta):
+                for f in _ensure_started():
+                    yield f
                 for call in ev.calls:
                     if block_open == "tool" and tool_ordinal == call.tool_index:
                         # Close of a ToolCallStart-opened block: top up whatever of
@@ -575,6 +608,8 @@ async def anthropic_event_stream(
                         yield f
 
             elif isinstance(ev, GenDone):
+                for f in _ensure_started(ev.prompt_tokens, ev.cached_tokens):
+                    yield f
                 if block_open:
                     for f in _stop_block():
                         yield f
@@ -592,7 +627,10 @@ async def anthropic_event_stream(
     except GenerationError as exc:
         # Request-side failure (template rejection / over-length prompt). Match the
         # non-streaming path's classification so Claude Code treats it as a client error
-        # rather than a server fault to retry.
+        # rather than a server fault to retry. Always open message_start first so the
+        # Anthropic SSE contract (message_start precedes any event) holds.
+        for f in _ensure_started():
+            yield f
         if block_open:
             for f in _stop_block():
                 yield f
@@ -600,6 +638,8 @@ async def anthropic_event_stream(
             type="error", error=AnthropicError(type="invalid_request_error", message=str(exc)),
         ))
     except Exception as exc:  # noqa: BLE001 — surface as an Anthropic error event
+        for f in _ensure_started():
+            yield f
         if block_open:
             for f in _stop_block():
                 yield f

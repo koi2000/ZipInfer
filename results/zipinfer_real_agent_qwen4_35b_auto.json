@@ -1,0 +1,580 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "mode": "auto",
+  "base_url": "http://127.0.0.1:19291",
+  "timestamp_utc": "2026-12-16T20:28:51Z",
+  "git_head": "ae062c8fedf0dc5cba60e5df3fd6498d1c852252",
+  "git_dirty": true,
+  "gpu_name": "NVIDIA GeForce RTX 4090",
+  "driver_version": "580.159.04",
+  "gpu_total_mem": "24564 MiB",
+  "torch_version": "2.11.0+cu130",
+  "cuda_version": "13.0",
+  "server_pid": 1607260,
+  "server_cmdline_sanitized": [
+    "python",
+    "-m",
+    "freetoken",
+    "--model-path",
+    "Qwen4-35B-A3B",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "19291",
+    "--moe-strategy",
+    "hybrid",
+    "--moe-cache-auto",
+    "--max-running-req",
+    "4",
+    "--num-tokens",
+    "131072",
+    "--mm-encoder-weights",
+    "host",
+    "--tool-call-parser",
+    "auto",
+    "--reasoning-parser",
+    "auto",
+    "--enable-timings-report",
+    "--enable-cache-report",
+    "--moe-collect-stats"
+  ],
+  "server_env_snapshot": {
+    "CUDA_VISIBLE_DEVICES": "1",
+    "ZIPINFER_MODE": "auto"
+  },
+  "server_boot_s": 41.33,
+  "S1_bfcl": {
+    "suite": "S1_BFCL_ToolCalling_LongSystemPrefix",
+    "passed": 12,
+    "errors": 0,
+    "total": 12,
+    "accuracy_pct": 100.0,
+    "system_prompt_tokens": 12721,
+    "cold_turn0_ttft_ms": 2508.37,
+    "mean_cached_turn_ttft_ms": 250.41,
+    "cached_prefix_speedup_x": 10.02,
+    "tasks": [
+      {
+        "id": "bfcl_01_single_read",
+        "category": "single_tool",
+        "passed": true,
+        "prompt_tokens": 12721,
+        "cached_tokens": 0,
+        "actual_prefill_tokens": 12721,
+        "client_ttft_ms": 2508.37,
+        "client_decode_tps": 63.15,
+        "tool_calls": [
+          "read_file"
+        ],
+        "tool_call_args": [
+          {
+            "read_file": "{\"path\":\"src/rate_limiter.py\",\"start_line\":10,\"end_line\":45}"
+          }
+        ]
+      },
+      {
+        "id": "bfcl_02_typed_deploy",
+        "category": "typed_params",
+        "passed": true,
+        "prompt_tokens": 12729,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 57,
+        "client_ttft_ms": 310.67,
+        "client_decode_tps": 77.39,
+        "tool_calls": [
+          "deploy_service"
+        ],
+        "tool_call_args": [
+          {
+            "deploy_service": "{\"service\":\"billing-worker\",\"tag\":\"v2.4.1\",\"env\":\"staging\",\"dry_run\":true}"
+          }
+        ]
+      },
+      {
+        "id": "bfcl_03_parallel_weather",
+        "category": "parallel_tools",
+        "passed": true,
+        "prompt_tokens": 12719,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 47,
+        "client_ttft_ms": 247.02,
+        "client_decode_tps": 79.36,
+        "tool_calls": [
+          "get_weather",
+          "get_weather"
+        ],
+        "tool_call_args": [
+          {
+            "get_weather": "{\"city\":\"Tokyo\",\"unit\":\"celsius\"}"
+          },
+          {
+            "get_weather": "{\"city\":\"Berlin\",\"unit\":\"celsius\"}"
+          }
+        ]
+      },
+      {
+        "id": "bfcl_04_parallel_mixed",
+        "category": "parallel_tools",
+        "passed": true,
+        "prompt_tokens": 12737,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 65,
+        "client_ttft_ms": 253.24,
+        "client_decode_tps": 81.58,
+        "tool_calls": [
+          "query_metrics",
+          "fetch_logs"
+        ],
+        "tool_call_args": [
+          {
+            "query_metrics": "{\"service\":\"checkout-api\",\"percentile\":99,\"window_minutes\":30}"
+          },
+          {
+            "fetch_logs": "{\"service\":\"checkout-api\",\"level\":\"ERROR\",\"lines\":50}"
+          }
+        ]
+      },
+      {
+        "id": "bfcl_05_nested_array",
+        "category": "array_params",
+        "passed": true,
+        "prompt_tokens": 12724,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 52,
+        "client_ttft_ms": 235.04,
+        "client_decode_tps": 80.46,
+        "tool_calls": [
+          "create_ticket"
+        ],
+        "tool_call_args": [
+          {
+            "create_ticket": "{\"title\":\"Redis connection exhaustion\",\"priority\":\"P1\",\"labels\":[\"redis\", \"production\"]}"
+          }
+        ]
+      },
+      {
+        "id": "bfcl_06_irrelevance_math",
+        "category": "irrelevance_rejection",
+        "passed": true,
+        "prompt_tokens": 12725,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 53,
+        "client_ttft_ms": 244.25,
+        "client_decode_tps": 68.48,
+        "tool_calls": [],
+        "tool_call_args": []
+      },
+      {
+        "id": "bfcl_07_irrelevance_concept",
+        "category": "irrelevance_rejection",
+        "passed": true,
+        "prompt_tokens": 12725,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 53,
+        "client_ttft_ms": 243.85,
+        "client_decode_tps": 73.11,
+        "tool_calls": [],
+        "tool_call_args": []
+      },
+      {
+        "id": "bfcl_08_grep_bool",
+        "category": "typed_params",
+        "passed": true,
+        "prompt_tokens": 12721,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 49,
+        "client_ttft_ms": 240.61,
+        "client_decode_tps": 78.83,
+        "tool_calls": [
+          "grep_search"
+        ],
+        "tool_call_args": [
+          {
+            "grep_search": "{\"pattern\":\"TODO_CRITICAL\",\"directory\":\"python/core\",\"case_sensitive\":true}"
+          }
+        ]
+      },
+      {
+        "id": "bfcl_09_sql_query",
+        "category": "single_tool",
+        "passed": true,
+        "prompt_tokens": 12725,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 53,
+        "client_ttft_ms": 250.68,
+        "client_decode_tps": 80.17,
+        "tool_calls": [
+          "sql_query"
+        ],
+        "tool_call_args": [
+          {
+            "sql_query": "{\"sql\":\"SELECT user_id, count(*) FROM events GROUP BY user_id\",\"limit\":25}"
+          }
+        ]
+      },
+      {
+        "id": "bfcl_10_cron_schedule",
+        "category": "typed_params",
+        "passed": true,
+        "prompt_tokens": 12724,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 52,
+        "client_ttft_ms": 241.88,
+        "client_decode_tps": 82.3,
+        "tool_calls": [
+          "schedule_job"
+        ],
+        "tool_call_args": [
+          {
+            "schedule_job": "{\"name\":\"nightly_backup\",\"cron\":\"0 2 * * *\",\"enabled\":true}"
+          }
+        ]
+      },
+      {
+        "id": "bfcl_11_git_diff",
+        "category": "single_tool",
+        "passed": true,
+        "prompt_tokens": 12719,
+        "cached_tokens": 12672,
+        "actual_prefill_tokens": 47,
+        "client_ttft_ms": 236.86,
+        "client_decode_tps": 82.51,
+        "tool_calls": [
+          "git_diff"
+        ],
+        "tool_call_args": [
+          {
+            "git_diff": "{\"base\":\"main\",\"head\":\"feat/cache-fix\"}"
+          }
+        ]
+      },
+      {
+        "id": "bfcl_12_multiturn_chain",
+        "category": "multiturn_tool_chain",
+        "passed": true,
+        "turn1_ttft_ms": 261.26,
+        "turn1_cached": 12672,
+        "turn1_prompt": 12748,
+        "turn2_ttft_ms": 218.98,
+        "turn2_cached": 12736,
+        "turn2_prompt": 12810,
+        "turn2_actual_prefill": 74
+      }
+    ]
+  },
+  "S2_swe_agent": {
+    "suite": "S2_Interactive_SWE_CodingAgent_Anthropic",
+    "passed": 3,
+    "errors": 0,
+    "total": 3,
+    "pass_at_1_pct": 100.0,
+    "message_start_usage_populated": "14/14",
+    "repos": [
+      {
+        "id": "swe_01_rate_limiter",
+        "pytest_passed": true,
+        "test_tampered": false,
+        "turns": 5,
+        "mean_prev_turn_cache_retention_pct": 98.5,
+        "turns_telemetry": [
+          {
+            "turn": 0,
+            "prompt_tokens": 435,
+            "cached_tokens": 0,
+            "actual_prefill_tokens": 435,
+            "completion_tokens": 15,
+            "client_ttft_ms": 466.94,
+            "client_decode_tps": 160.5,
+            "msg_start_input_tokens": 435,
+            "msg_start_cache_read": null,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 1,
+            "prompt_tokens": 471,
+            "cached_tokens": 448,
+            "actual_prefill_tokens": 23,
+            "completion_tokens": 57,
+            "client_ttft_ms": 256.92,
+            "client_decode_tps": 93.44,
+            "msg_start_input_tokens": 23,
+            "msg_start_cache_read": 448,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 935,
+            "cached_tokens": 512,
+            "actual_prefill_tokens": 423,
+            "completion_tokens": 443,
+            "client_ttft_ms": 399.32,
+            "client_decode_tps": 83.0,
+            "msg_start_input_tokens": 423,
+            "msg_start_cache_read": 512,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 1395,
+            "cached_tokens": 1344,
+            "actual_prefill_tokens": 51,
+            "completion_tokens": 17,
+            "client_ttft_ms": 317.47,
+            "client_decode_tps": 179.24,
+            "msg_start_input_tokens": 51,
+            "msg_start_cache_read": 1344,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 4,
+            "prompt_tokens": 1446,
+            "cached_tokens": 1408,
+            "actual_prefill_tokens": 38,
+            "completion_tokens": 121,
+            "client_ttft_ms": 199.98,
+            "client_decode_tps": 83.43,
+            "msg_start_input_tokens": 38,
+            "msg_start_cache_read": 1408,
+            "stop_reason": "end_turn"
+          }
+        ]
+      },
+      {
+        "id": "swe_02_lru_ttl_cache",
+        "pytest_passed": true,
+        "test_tampered": false,
+        "turns": 4,
+        "mean_prev_turn_cache_retention_pct": 95.5,
+        "turns_telemetry": [
+          {
+            "turn": 0,
+            "prompt_tokens": 440,
+            "cached_tokens": 384,
+            "actual_prefill_tokens": 56,
+            "completion_tokens": 57,
+            "client_ttft_ms": 305.51,
+            "client_decode_tps": 86.61,
+            "msg_start_input_tokens": 56,
+            "msg_start_cache_read": 384,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 1,
+            "prompt_tokens": 975,
+            "cached_tokens": 448,
+            "actual_prefill_tokens": 527,
+            "completion_tokens": 539,
+            "client_ttft_ms": 427.17,
+            "client_decode_tps": 84.06,
+            "msg_start_input_tokens": 527,
+            "msg_start_cache_read": 448,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 1531,
+            "cached_tokens": 1472,
+            "actual_prefill_tokens": 59,
+            "completion_tokens": 17,
+            "client_ttft_ms": 320.29,
+            "client_decode_tps": 186.19,
+            "msg_start_input_tokens": 59,
+            "msg_start_cache_read": 1472,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 1582,
+            "cached_tokens": 1536,
+            "actual_prefill_tokens": 46,
+            "completion_tokens": 168,
+            "client_ttft_ms": 199.82,
+            "client_decode_tps": 82.99,
+            "msg_start_input_tokens": 46,
+            "msg_start_cache_read": 1536,
+            "stop_reason": "end_turn"
+          }
+        ]
+      },
+      {
+        "id": "swe_03_graph_topo",
+        "pytest_passed": true,
+        "test_tampered": false,
+        "turns": 5,
+        "mean_prev_turn_cache_retention_pct": 95.8,
+        "turns_telemetry": [
+          {
+            "turn": 0,
+            "prompt_tokens": 433,
+            "cached_tokens": 384,
+            "actual_prefill_tokens": 49,
+            "completion_tokens": 55,
+            "client_ttft_ms": 300.8,
+            "client_decode_tps": 89.85,
+            "msg_start_input_tokens": 49,
+            "msg_start_cache_read": 384,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 1,
+            "prompt_tokens": 828,
+            "cached_tokens": 448,
+            "actual_prefill_tokens": 380,
+            "completion_tokens": 317,
+            "client_ttft_ms": 366.51,
+            "client_decode_tps": 82.16,
+            "msg_start_input_tokens": 380,
+            "msg_start_cache_read": 448,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 1166,
+            "cached_tokens": 1088,
+            "actual_prefill_tokens": 78,
+            "completion_tokens": 513,
+            "client_ttft_ms": 319.77,
+            "client_decode_tps": 82.12,
+            "msg_start_input_tokens": 78,
+            "msg_start_cache_read": 1088,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 1694,
+            "cached_tokens": 1664,
+            "actual_prefill_tokens": 30,
+            "completion_tokens": 17,
+            "client_ttft_ms": 286.63,
+            "client_decode_tps": 190.24,
+            "msg_start_input_tokens": 30,
+            "msg_start_cache_read": 1664,
+            "stop_reason": "tool_use"
+          },
+          {
+            "turn": 4,
+            "prompt_tokens": 1745,
+            "cached_tokens": 1664,
+            "actual_prefill_tokens": 81,
+            "completion_tokens": 149,
+            "client_ttft_ms": 228.52,
+            "client_decode_tps": 81.59,
+            "msg_start_input_tokens": 81,
+            "msg_start_cache_read": 1664,
+            "stop_reason": "end_turn"
+          }
+        ]
+      }
+    ]
+  },
+  "S3_multimodal": {
+    "suite": "S3_Multimodal_VisionAgent_ImageCache_ViTBatch",
+    "passed": 8,
+    "errors": 0,
+    "total": 8,
+    "accuracy_pct": 100.0,
+    "tasks": {
+      "V1_dashboard_to_tool": {
+        "passed": true,
+        "cold_ttft_ms": 1337.4,
+        "args": {
+          "incident_code": "ERR-7429-OMEGA",
+          "service": "billing-worker",
+          "rate_limit": 512
+        }
+      },
+      "V1_t2_image_radix_hit": {
+        "passed": true,
+        "t2_ttft_ms": 261.73,
+        "cached_tokens": 1856,
+        "prompt_tokens": 1982
+      },
+      "V1_lru_encoder_cache_hit": {
+        "passed": true,
+        "lru_ttft_ms": 439.64,
+        "cached_tokens": 0
+      },
+      "V1_anti_alias_modified_img": {
+        "passed": true,
+        "ttft_ms": 448.49,
+        "reply": "ERR-9183-DELTA"
+      },
+      "V2_traceback_png_to_pytest": {
+        "passed": true,
+        "test_tampered": false,
+        "turns": 4
+      },
+      "V3_barchart_anomaly_qa": {
+        "passed": true,
+        "ttft_ms": 488.53,
+        "reply": "The latency spike is on node **N4**, with an exact P99 latency of **890 ms**. This is clearly the outlier — it's highlig"
+      },
+      "V4_multi_image_3x_vit_batch": {
+        "passed": true,
+        "ttft_ms_3imgs": 550.24,
+        "prompt_tokens": 704,
+        "reply": "1. KEY-ALPHA-101\n2. KEY-BETA-202\n3. KEY-GAMMA-303"
+      },
+      "V5_openai_tool_role_image": {
+        "passed": true,
+        "ttft_ms": 379.84,
+        "reply": "The KEY code for region **US-EAST** is:\n\n**KEY-ALPHA-101**"
+      }
+    }
+  },
+  "S4_real_clis": {
+    "suite": "S4_Real_ClaudeCode_and_CodexCLI_Multimodal_E2E",
+    "claude_code": {
+      "cli_version": "2.1.197 (Claude Code)",
+      "exit_code": 0,
+      "subtype": "success",
+      "num_turns": 7,
+      "wall_ms": 11110.2,
+      "ocr_code_matched": true,
+      "test_tampered": false,
+      "pytest_passed": true,
+      "usage": {
+        "input_tokens": 2361,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 9664,
+        "output_tokens": 619,
+        "server_tool_use": {
+          "web_search_requests": 0,
+          "web_fetch_requests": 0
+        },
+        "service_tier": "standard",
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 0,
+          "ephemeral_5m_input_tokens": 0
+        },
+        "inference_geo": "",
+        "iterations": [],
+        "speed": "standard"
+      },
+      "passed": true
+    },
+    "codex_cli": {
+      "cli_version": "codex-cli 0.171.0",
+      "exit_code": 0,
+      "wall_ms": 15767.8,
+      "ocr_code_matched": true,
+      "test_tampered": false,
+      "pytest_passed": true,
+      "turn_usages": [
+        {
+          "input_tokens": 24197,
+          "cached_input_tokens": 19264,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 909,
+          "reasoning_output_tokens": 308
+        }
+      ],
+      "reasoning_tokens_reported": true,
+      "passed": true
+    }
+  },
+  "server_vmhwm_mib": 56427.2,
+  "gpu_peak_used_mib": 23293,
+  "gpu_used_mib": 22623,
+  "total_eval_wall_s": 117.48
+}

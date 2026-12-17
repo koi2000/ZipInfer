@@ -178,6 +178,9 @@ class OffloadMoeCache:
     # Each layer belongs to one pool: a contiguous slot range with its own LRU scope; pool p owns slots [sum(pool_sizes[:p]), +pool_sizes[p]). Slot ids in slot_for_id are local to the pool. None = one pool for all layers.
     pool_of_layer: list[int] | None = None
     pool_sizes: list[int] | None = None
+    # Optional CUDA VMM unified physical pool (Phase 2 dynamic KV <-> MoE buffer pool).
+    vmm_pool: object | None = None
+    min_moe_slots: int = 0
 
     def __post_init__(self) -> None:
         self.shared_overlap = os.getenv("FREETOKEN_SHARED_OVERLAP", "").strip().lower() in {"1", "true", "yes", "on"}
@@ -285,6 +288,15 @@ class OffloadMoeCache:
             device=self.device,
         )
         self.usage = torch.zeros((self.cache_size,), dtype=torch.int64, device=self.device)
+        # Dynamic active upper bound for CUDA VMM elastic shrink/grow (0 CUDA Graph recapture!)
+        self._max_slots_capacity: int = int(self.cache_size)
+        self._active_slots: int = int(self.cache_size)
+        self.active_slots_gpu = torch.tensor([self.cache_size], dtype=torch.int32, device=self.device)
+        floor_min = 2 * self.num_experts if self.prefill_overlap else self.num_experts
+        self.min_moe_slots = min(self._max_slots_capacity, max(floor_min, int(self.min_moe_slots)))
+        self._vmm_bank_regions: dict[str, object] = {}
+        self._vmm_bank_mapped_slabs: dict[str, int] = {}
+        self._vmm_bank_row_bytes: dict[str, int] = {}
         self.step = torch.zeros((), dtype=torch.int64, device=self.device)
         self.active_mask = torch.zeros((self.num_experts,), dtype=torch.int32, device=self.device)
         # lru_ensure validates these against plan = min(batch * top_k, cache_size), so num_experts elements would under-size them
@@ -301,6 +313,11 @@ class OffloadMoeCache:
         # fetch (most-recently active first) and bumps it for every active expert.
         self.expert_recency = torch.full(
             (self.num_layers, self.num_experts), -1, dtype=torch.int64, device=self.device
+        )
+        # hybrid TinyLFU-BIP: compact age-decayed per-(layer, expert) frequency counter
+        # used under multi-token verify/batch (T>=4) to prevent cyclic LRU thrashing.
+        self._expert_freq = torch.zeros(
+            (self.num_layers, self.num_experts), dtype=torch.int32, device=self.device
         )
         # Host source banks (one [num_experts, ...] tensor per layer, so layers can
         # carry independent host attributes -- see layer_residency) and their GPU
@@ -420,6 +437,11 @@ class OffloadMoeCache:
         self._batch_memcpy = None
         self.prefill_hit_rows = 0
         self.prefill_total_rows = 0
+        self.prefill_active_experts = 0
+        self.prefill_active_hit_experts = 0
+        self.prefill_active_cpu_experts = 0
+        self.prefill_active_gpu_miss_experts = 0
+        self._explicit_copy_stream: torch.cuda.Stream | None = None
         self._slice_pools()
 
     def _pool_layout(self, pool: int) -> int:
@@ -637,6 +659,58 @@ class OffloadMoeCache:
             self._init_prefill_overlap_buffers()
 
     def _alloc_banks(self) -> None:
+        if (
+            self.vmm_pool is not None
+            and self.device.type == "cuda"
+            and not self._raw_banks
+            and len(self.pool_sizes) == 1
+        ):
+            pool = self.vmm_pool
+            sb = int(pool.slab_bytes)
+            row_bytes_list = [int(self._row_bytes[0][k]) for k in range(len(self.bank_schema))]
+            # Determine the largest initial active_slots <= cache_size that fits in pool.free_slabs
+            def _slabs_for_slots(n_slots: int) -> list[int]:
+                return [max(1, math.ceil(n_slots * rb / sb)) if rb > 0 else 0 for rb in row_bytes_list]
+
+            init_slots = self._max_slots_capacity
+            while init_slots > self.min_moe_slots and sum(_slabs_for_slots(init_slots)) > pool.free_slabs:
+                init_slots -= 1
+            if sum(_slabs_for_slots(init_slots)) > pool.free_slabs:
+                # Fit within whatever free slabs exist (never fail silently)
+                while init_slots > 1 and sum(_slabs_for_slots(init_slots)) > pool.free_slabs:
+                    init_slots -= 1
+            init_slabs = _slabs_for_slots(init_slots)
+            self._active_slots = init_slots
+            self.active_slots_gpu.fill_(init_slots)
+            if init_slots < self._max_slots_capacity:
+                self.usage[init_slots:].fill_(9223372036854775807)
+
+            self._vmm_bank_regions = {}
+            self._vmm_bank_mapped_slabs = {}
+            self._vmm_bank_row_bytes = {}
+            for k, name in enumerate(self.bank_schema):
+                dtype, shape = self.layouts[0][k]
+                rb = row_bytes_list[k]
+                max_b = self._max_slots_capacity * rb
+                if rb == 0:
+                    self.bank_caches[name] = torch.zeros((self._max_slots_capacity, *shape), dtype=dtype, device=self.device)
+                    continue
+                reg = pool.reserve_region(f"moe.{name}", max_b)
+                pool.map_region_tail(f"moe.{name}", 0, init_slabs[k])
+                raw_u8 = reg.tensor_u8()
+                # Zero ONLY the physically mapped prefix (never touch unmapped tail VA!)
+                raw_u8[: init_slabs[k] * sb].zero_()
+                self.bank_caches[name] = raw_u8[:max_b].view(dtype).view(self._max_slots_capacity, *shape)
+                self._vmm_bank_regions[name] = reg
+                self._vmm_bank_mapped_slabs[name] = init_slabs[k]
+                self._vmm_bank_row_bytes[name] = rb
+            self.banks = [(self.bank_sources[n], self.bank_caches[n]) for n in self.bank_schema]
+            logger.info_rank0(
+                f"OffloadMoeCache VMM-backed: active_slots={self._active_slots}/{self._max_slots_capacity} "
+                f"(min_moe_slots={self.min_moe_slots}, mapped={sum(init_slabs) * sb / 2**30:.2f} GiB)"
+            )
+            return
+
         for k, name in enumerate(self.bank_schema):
             if self._raw_banks:
                 self.bank_caches[name] = torch.zeros(self._bank_bytes(k, self.pool_sizes), dtype=torch.uint8, device=self.device)
@@ -644,6 +718,120 @@ class OffloadMoeCache:
                 dtype, shape = self.layouts[0][k]
                 self.bank_caches[name] = torch.zeros((self.cache_size, *shape), dtype=dtype, device=self.device)
         self.banks = [(self.bank_sources[n], self.bank_caches[n]) for n in self.bank_schema]
+
+    @property
+    def active_slots(self) -> int:
+        return int(self._active_slots)
+
+    def can_shrink_slots(self) -> bool:
+        return bool(self.vmm_pool is not None and self._vmm_bank_regions and self._active_slots > self.min_moe_slots)
+
+    def _vmm_slabs_needed_for_slots(self, n_slots: int) -> dict[str, int]:
+        sb = int(self.vmm_pool.slab_bytes)
+        return {
+            name: (max(1, math.ceil(n_slots * rb / sb)) if rb > 0 else 0)
+            for name, rb in self._vmm_bank_row_bytes.items()
+        }
+
+    def shrink_slots(self, new_active_slots: int) -> int:
+        """Evict tail slots ``[new_active, old_active)`` while preserving hot ``[0, new_active)`` experts,
+        unmap 2 MiB tail slabs back to ``UnifiedVMMPool``, and update ``active_slots_gpu`` (0 Graph recapture!).
+
+        Returns the number of 2 MiB physical slabs freed back to ``vmm_pool``.
+        """
+        if self.vmm_pool is None or not self._vmm_bank_regions:
+            return 0
+        old_active = self._active_slots
+        target = max(self.min_moe_slots, min(int(new_active_slots), old_active))
+        if target >= old_active:
+            return 0
+        # 1. Fence all in-flight MoE GEMMs / async copies before mutating slot maps or unmapping VA!
+        torch.cuda.synchronize(self.device)
+        # 2. Evict ONLY tail [target, old_active); preserve hot experts in [0, target) untouched!
+        tail_ids = self.id_of_slot[target:old_active]
+        valid_tail = tail_ids[tail_ids >= 0].long()
+        if valid_tail.numel() > 0:
+            self.slot_for_id.view(-1)[valid_tail] = -1
+        self.id_of_slot[target:old_active].fill_(-1)
+        self.usage[target:old_active].fill_(9223372036854775807)
+        self.active_slots_gpu.fill_(target)
+        # 3. Ensure metadata writes are globally visible BEFORE cuMemUnmap!
+        torch.cuda.synchronize(self.device)
+        # 4. Unmap tail 2 MiB slabs across every bank back to UnifiedVMMPool
+        need_map = self._vmm_slabs_needed_for_slots(target)
+        freed_total = 0
+        for name, need_s in need_map.items():
+            cur_s = self._vmm_bank_mapped_slabs[name]
+            if need_s < cur_s:
+                freed_total += self.vmm_pool.unmap_region_tail(f"moe.{name}", need_s, cur_s - need_s)
+                self._vmm_bank_mapped_slabs[name] = need_s
+        self._active_slots = target
+        return freed_total
+
+    def shrink_for_slabs(self, need_slabs: int) -> int:
+        """Shrink active MoE slots down (bounded by ``min_moe_slots``) to release >= ``need_slabs`` slabs."""
+        if need_slabs <= 0 or not self.can_shrink_slots():
+            return 0
+        cur_tot = sum(self._vmm_bank_mapped_slabs.values())
+        # Binary search largest target in [min_moe_slots, _active_slots] releasing >= need_slabs
+        lo, hi = self.min_moe_slots, self._active_slots
+        best = self.min_moe_slots
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            mid_slabs = sum(self._vmm_slabs_needed_for_slots(mid).values())
+            if cur_tot - mid_slabs >= need_slabs:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return self.shrink_slots(best)
+
+    def grow_slots(self, new_active_slots: int) -> int:
+        """Map 2 MiB slabs from ``UnifiedVMMPool`` into tail VA and enable ``[old, new)`` slots (0 Graph recapture!).
+
+        Returns the number of additional MoE slots activated.
+        """
+        if self.vmm_pool is None or not self._vmm_bank_regions:
+            return 0
+        old_active = self._active_slots
+        target = min(self._max_slots_capacity, max(int(new_active_slots), old_active))
+        if target <= old_active:
+            return 0
+        # Clamp target to fit currently available free slabs in vmm_pool
+        cur_map = self._vmm_bank_mapped_slabs
+        avail = self.vmm_pool.free_slabs
+        lo, hi = old_active, target
+        best = old_active
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            req_map = self._vmm_slabs_needed_for_slots(mid)
+            add_s = sum(max(0, req_map[n] - cur_map[n]) for n in req_map)
+            if add_s <= avail:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best <= old_active:
+            return 0
+        req_map = self._vmm_slabs_needed_for_slots(best)
+        sb = int(self.vmm_pool.slab_bytes)
+        for name, target_s in req_map.items():
+            cur_s = cur_map[name]
+            if target_s > cur_s:
+                self.vmm_pool.map_region_tail(f"moe.{name}", cur_s, target_s - cur_s)
+                reg = self.vmm_pool.regions[f"moe.{name}"]
+                reg.tensor_u8()[cur_s * sb : target_s * sb].zero_()
+                cur_map[name] = target_s
+        self.id_of_slot[old_active:best].fill_(-1)
+        self.usage[old_active:best].fill_(0)
+        self.active_slots_gpu.fill_(best)
+        torch.cuda.synchronize(self.device)
+        self._active_slots = best
+        return best - old_active
+
+    def grow_slots_from_vmm(self) -> int:
+        """Grow active MoE slots as far as ``UnifiedVMMPool.free_slabs`` permits (up to ``_max_slots_capacity``)."""
+        return self.grow_slots(self._max_slots_capacity)
 
     def _build_copy_plan(self) -> None:
         self._build_fused_copy_plan()
@@ -977,12 +1165,23 @@ class OffloadMoeCache:
         self._prefill_buffer_released = [True, True]
         self._prefill_buffer_has_release_event = [False, False]
         # 2. Drop old GPU tensors (free-before-alloc).
+        if self.vmm_pool is not None and self._vmm_bank_regions:
+            for name in list(self._vmm_bank_regions.keys()):
+                reg = self.vmm_pool.regions.pop(f"moe.{name}", None)
+                if reg is not None:
+                    self.vmm_pool._return_handles(reg.close())
+            self._vmm_bank_regions.clear()
+            self._vmm_bank_mapped_slabs.clear()
+            self.vmm_pool = None
         self.banks = []
         self.bank_caches = {}
         self._pool_bank_views = []
         self._stage_views = []
         self._stage_tails = []
         self.cache_size = cache_size
+        self._max_slots_capacity = cache_size
+        self._active_slots = cache_size
+        self.active_slots_gpu.fill_(cache_size)
         self.pool_sizes = sizes
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
@@ -1004,6 +1203,7 @@ class OffloadMoeCache:
         self.num_indices.zero_()
         self.num_missing_full.zero_()
         self.expert_recency.fill_(-1)
+        self._expert_freq.zero_()
         self.stat_missing.zero_()
         self.stat_active.zero_()
         self.stat_calls.zero_()
@@ -1019,6 +1219,10 @@ class OffloadMoeCache:
         self.route_tokens = []
         self.prefill_hit_rows = 0
         self.prefill_total_rows = 0
+        self.prefill_active_experts = 0
+        self.prefill_active_hit_experts = 0
+        self.prefill_active_cpu_experts = 0
+        self.prefill_active_gpu_miss_experts = 0
         self._hit_d2d_fallback_logged = False  # geometry changed; re-log if still unusable
         # 5. Re-evaluate prefill overlap against the new size.
         if self.prefill_overlap and not self._stage_fits(2):
@@ -1125,12 +1329,17 @@ class OffloadMoeCache:
     def _invalidate_prefill_buffer(self, buffer_id: int, layer_id: int) -> None:
         """Take buffer ``buffer_id``'s slots for staging ``layer_id``."""
         slots = self._inval[buffer_id]
-        old_ids = self.id_of_slot[slots]
-        self.slot_for_id.view(-1)[old_ids[old_ids >= 0].long()] = -1
-        self.id_of_slot[slots] = -1
-        # usage=0 makes these slots the oldest, so the argmin(usage) victim selection in
-        # ensure_experts evicts them first.
-        self.usage[slots] = 0
+        if self.device.type == "cuda":
+            from freetoken.moe.offload_kernels import invalidate_prefill_slots
+
+            invalidate_prefill_slots(self, slots)
+        else:
+            old_ids = self.id_of_slot[slots]
+            self.slot_for_id.view(-1)[old_ids[old_ids >= 0].long()] = -1
+            self.id_of_slot[slots] = -1
+            # usage=0 makes these slots the oldest, so the argmin(usage) victim selection in
+            # ensure_experts evicts them first.
+            self.usage[slots] = 0
         self._stage_dirty[buffer_id] = True
         # the pad may hold rows of a wider layout or of a pool
         for tail in self._stage_tails[self.layer_layout[layer_id]][buffer_id]:
@@ -1265,7 +1474,7 @@ class OffloadMoeCache:
         layout = self.layer_layout[layer_id]
         pool = self.pool_of_layer[layer_id]
         snap = self._prefill_snapshot_np[layer_id]
-        hit_mask = snap >= self._pool_stable_from[pool]
+        hit_mask = (snap >= self._pool_stable_from[pool]) & (snap < self._active_slots)
         self.prefill_hit_rows += int(hit_mask.sum())
         self.prefill_total_rows += E
         if self._gather_feat_bytes[layout] is not None:
@@ -1315,6 +1524,449 @@ class OffloadMoeCache:
                 )
             self.prefill_ready_events[buffer_id].record(self.prefill_copy_stream)
 
+    def materialize_active_prefill_layer(
+        self, layer_id: int, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Agent Delta-Prefill Active-Only + Hit-D2D Sparse Layer Staging (buffer 0 only).
+
+        For short-to-medium Agent delta prefills (e.g. T = 17..256 on E=256 or T = 17..512
+        on E=512), 15%-75% of experts receive zero tokens. Instead of blindly streaming all
+        E experts over 24 GB/s PCIe, this copies ONLY the unique active experts in ``topk_ids``:
+          - Cache-resident active experts (slot >= stable_from) are gathered VRAM->VRAM at ~1 TB/s
+            via ``fast_index_copy_multi_jit``.
+          - Uncached active experts are coalesced into contiguous runs and transferred in ONE
+            ``cudaMemcpyBatchAsync`` call on the current stream.
+          - Inactive experts transfer 0 bytes (never read by grouped MoE kernels).
+          - Uses ONLY buffer 0 (preserving buffer 1's slots for warm Agent decode!).
+
+        Returns staged bank views for buffer 0, or ``None`` to fall back to standard prefill.
+        """
+        if (
+            self.device.type != "cuda"
+            or not self.prefill_overlap
+            or not self._stage_views
+            or layer_id in self._unpinned_layers
+            or not self._copy_fused_ok
+            or not self._resolve_batch_memcpy()
+        ):
+            return None
+
+        import numpy as np
+        from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
+        E = self.num_experts
+        layout = self.layer_layout[layer_id]
+        pool = self.pool_of_layer[layer_id]
+
+        # Lazy-init hit-D2D snapshot tensors & take one clean beginning-of-chunk snapshot on layer 0
+        if layer_id == 0:
+            self.begin_prefill()
+            if self.prefill_copy_stream is not None:
+                torch.cuda.current_stream(self.device).wait_stream(self.prefill_copy_stream)
+            self._prefill_hit_d2d_active = bool(self.prefill_hit_d2d) and self._hit_d2d_usable()
+            if self._prefill_hit_d2d_active:
+                if self._prefill_slot_snapshot is None:
+                    self._prefill_slot_snapshot = torch.empty(
+                        (self.num_layers, E), dtype=torch.int32, pin_memory=True
+                    )
+                    self._prefill_snapshot_np = self._prefill_slot_snapshot.numpy()
+                    self._prefill_hit_dst = torch.empty((E,), dtype=torch.int32, device=self.device)
+                    self._prefill_hit_src = torch.empty((E,), dtype=torch.int32, device=self.device)
+                    self._prefill_hit_num = torch.zeros((1,), dtype=torch.int64, device=self.device)
+                if getattr(self, "_prefill_hit_dst_cpu", None) is None:
+                    self._prefill_hit_dst_cpu = torch.empty((E,), dtype=torch.int32, pin_memory=True)
+                    self._prefill_hit_src_cpu = torch.empty((E,), dtype=torch.int32, pin_memory=True)
+                self._prefill_slot_snapshot.copy_(self.slot_for_id, non_blocking=False)
+
+        if self._prefill_buffer_has_release_event[0] and self.prefill_release_events:
+            torch.cuda.current_stream(self.device).wait_event(self.prefill_release_events[0])
+        active_np = torch.unique(topk_ids.reshape(-1)).to("cpu", non_blocking=False).numpy()
+        active_np = active_np[(active_np >= 0) & (active_np < E)]
+        self._invalidate_prefill_buffer(0, layer_id)
+        self._prefill_buffer_layer[0] = layer_id
+        self._prefill_buffer_released[0] = False
+        self._prefill_buffer_has_release_event[0] = False
+        self._active_prefill_buf0_layer = layer_id
+        if active_np.size == 0:
+            return self.stage_views(layer_id, 0)
+
+        hits_np = np.empty((0,), dtype=np.int32)
+        if self._prefill_hit_d2d_active and self._gather_feat_bytes[layout] is not None:
+            snap = self._prefill_snapshot_np[layer_id]
+            stable = self._pool_stable_from[pool]
+            slots_act = snap[active_np]
+            hit_mask = (slots_act >= stable) & (slots_act < self._active_slots)
+            hits_np = active_np[hit_mask]
+            misses_np = active_np[~hit_mask]
+            if hits_np.size:
+                nh = int(hits_np.size)
+                prev_ev = getattr(self, "_prefill_hit_h2d_ev", None)
+                if prev_ev is not None and not prev_ev.query():
+                    prev_ev.synchronize()
+                self._prefill_hit_dst_cpu[:nh].copy_(torch.from_numpy(hits_np.astype(np.int32, copy=False)))
+                self._prefill_hit_src_cpu[:nh].copy_(torch.from_numpy(slots_act[hit_mask].astype(np.int32, copy=False)))
+                self._prefill_hit_dst[:nh].copy_(self._prefill_hit_dst_cpu[:nh], non_blocking=True)
+                self._prefill_hit_src[:nh].copy_(self._prefill_hit_src_cpu[:nh], non_blocking=True)
+                if prev_ev is None:
+                    prev_ev = torch.cuda.Event()
+                    self._prefill_hit_h2d_ev = prev_ev
+                prev_ev.record(torch.cuda.current_stream(self.device))
+                self._prefill_hit_num.fill_(nh)
+                fast_index_copy_multi_jit(
+                    self._gather_stage_ptrs[layout][0],
+                    self._gather_pool_ptrs[pool],
+                    self._gather_feat_bytes[layout],
+                    self._prefill_hit_dst,
+                    self._prefill_hit_src,
+                    self._prefill_hit_num,
+                    blocks_per_bank=64,
+                )
+        else:
+            misses_np = active_np
+
+        self.prefill_hit_rows += int(hits_np.size)
+        self.prefill_total_rows += int(active_np.size)
+        self.prefill_active_experts += int(active_np.size)
+        self.prefill_active_hit_experts += int(hits_np.size)
+        self.prefill_active_gpu_miss_experts += int(misses_np.size)
+
+        if misses_np.size:
+            run_starts = np.concatenate(([0], np.nonzero(np.diff(misses_np) != 1)[0] + 1))
+            starts = misses_np[run_starts].astype(np.int64, copy=False)
+            lengths = np.diff(np.concatenate((run_starts, [misses_np.size]))).astype(np.int64, copy=False)
+        dst, src, nbytes = [], [], []
+        for b, feat in enumerate(self._row_bytes[layout]):
+            stage = self._copy_dst_ptrs_host[b]  # buffer_id == 0
+            if feat == 0:
+                continue
+            if feat < _SMALL_BANK_FEAT_BYTES:
+                dst.append(stage)
+                src.append(self._copy_src_ptrs_host[layer_id][b])
+                nbytes.append(E * feat)
+            elif misses_np.size:
+                dst.extend(stage + starts * feat)
+                src.extend(self._copy_src_ptrs_host[layer_id][b] + starts * feat)
+                nbytes.extend(lengths * feat)
+        if dst:
+            self._batch_memcpy_safe(dst, src, nbytes)
+        return self.stage_views(layer_id, 0)
+
+    def _batch_memcpy_safe(self, dst: list[int], src: list[int], nbytes: list[int]) -> None:
+        """Invoke ``_batch_memcpy`` guaranteeing a non-NULL explicit CUDA stream even when
+        the caller is on the legacy default stream (stream_handle == 0)."""
+        cur_stream = torch.cuda.current_stream(self.device)
+        if cur_stream.cuda_stream != 0:
+            self._batch_memcpy(
+                torch.tensor(dst, dtype=torch.int64),
+                torch.tensor(src, dtype=torch.int64),
+                torch.tensor(nbytes, dtype=torch.int64),
+                cur_stream.cuda_stream,
+            )
+            return
+        copy_stream = self.prefill_copy_stream
+        if copy_stream is None:
+            if self._explicit_copy_stream is None:
+                self._explicit_copy_stream = torch.cuda.Stream(device=self.device)
+            copy_stream = self._explicit_copy_stream
+        if getattr(self, "_active_pf_start_ev", None) is None:
+            self._active_pf_start_ev = torch.cuda.Event()
+            self._active_pf_h2d_ev = torch.cuda.Event()
+        self._active_pf_start_ev.record(cur_stream)
+        with torch.cuda.stream(copy_stream):
+            copy_stream.wait_event(self._active_pf_start_ev)
+            self._batch_memcpy(
+                torch.tensor(dst, dtype=torch.int64),
+                torch.tensor(src, dtype=torch.int64),
+                torch.tensor(nbytes, dtype=torch.int64),
+                copy_stream.cuda_stream,
+            )
+            self._active_pf_h2d_ev.record(copy_stream)
+        cur_stream.wait_event(self._active_pf_h2d_ev)
+
+    def plan_and_materialize_hybrid_active_prefill_layer(
+        self,
+        layer_id: int,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor, Any] | None:
+        """Heavy-Tail Hybrid GPU/CPU Split for Sparse Agent Delta Prefill (ZipBF16 MoE).
+
+        Exploits the Zipfian token-count asymmetry in Agent multi-turn delta prefills
+        (T = 17..640):
+          - GPU-resident active hits (slot >= stable) stay on GPU via 1 TB/s VRAM D2D.
+          - Uncached active misses are sorted by per-expert token count c[e] ascending.
+          - Light tail misses (1..16 tokens) are routed to the 63-core AVX2 ZipBF16 CPU
+            executor (reads each compressed expert ONCE from Host DDR at ~120 GB/s),
+            overlapping 100% concurrently with GPU PCIe H2D + Tensor Core GEMM on the
+            heavy miss experts!
+          - Pareto-optimal greedy makespan split minimizes max(T_gpu_pcie, T_cpu_avx2).
+
+        Returns ``(stage_views_buf0, gpu_topk_ids, cpu_pending)`` or ``None`` to fall back.
+        """
+        executor = self.cpu_executor
+        T = int(hidden_states.shape[0])
+        if (
+            executor is None
+            or self.decode_target != "hybrid"
+            or T > int(executor.max_tokens)
+            or self.device.type != "cuda"
+            or not self.prefill_overlap
+            or not self._stage_views
+            or layer_id in self._unpinned_layers
+            or not self._copy_fused_ok
+            or not self._resolve_batch_memcpy()
+        ):
+            return None
+
+        import numpy as np
+        from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
+        E = self.num_experts
+        topk = int(topk_ids.shape[1])
+        layout = self.layer_layout[layer_id]
+        pool = self.pool_of_layer[layer_id]
+
+        # Begin-of-chunk snapshot on layer 0 (identical discipline to materialize_active_prefill_layer)
+        if layer_id == 0:
+            self.begin_prefill()
+            if self.prefill_copy_stream is not None:
+                torch.cuda.current_stream(self.device).wait_stream(self.prefill_copy_stream)
+            if getattr(self, "_active_pf_start_ev", None) is None:
+                self._active_pf_start_ev = torch.cuda.Event()
+                self._active_pf_h2d_ev = torch.cuda.Event()
+            self._prefill_hit_d2d_active = bool(self.prefill_hit_d2d) and self._hit_d2d_usable()
+            if self._prefill_hit_d2d_active:
+                if self._prefill_slot_snapshot is None:
+                    self._prefill_slot_snapshot = torch.empty(
+                        (self.num_layers, E), dtype=torch.int32, pin_memory=True
+                    )
+                    self._prefill_snapshot_np = self._prefill_slot_snapshot.numpy()
+                    self._prefill_hit_dst = torch.empty((E,), dtype=torch.int32, device=self.device)
+                    self._prefill_hit_src = torch.empty((E,), dtype=torch.int32, device=self.device)
+                    self._prefill_hit_num = torch.zeros((1,), dtype=torch.int64, device=self.device)
+                if getattr(self, "_prefill_hit_dst_cpu", None) is None:
+                    self._prefill_hit_dst_cpu = torch.empty((E,), dtype=torch.int32, pin_memory=True)
+                    self._prefill_hit_src_cpu = torch.empty((E,), dtype=torch.int32, pin_memory=True)
+                self._prefill_slot_snapshot.copy_(self.slot_for_id, non_blocking=False)
+
+        if self._prefill_buffer_has_release_event[0] and self.prefill_release_events:
+            torch.cuda.current_stream(self.device).wait_event(self.prefill_release_events[0])
+        # Persistent pinned host buffer for routing IDs -> eliminates 40-48 pageable D2H allocs/turn!
+        ids_cap = getattr(self, "_hyb_ids_pin_cap", 0)
+        if ids_cap < T or getattr(self, "_hyb_ids_pin_topk", 0) != topk or getattr(self, "_hyb_ids_pin_dtype", None) != topk_ids.dtype:
+            cap_p = max(T, int(executor.max_tokens))
+            self._hyb_ids_pin = torch.empty((cap_p, topk), dtype=topk_ids.dtype, pin_memory=True)
+            self._hyb_ids_pin_cap = cap_p
+            self._hyb_ids_pin_topk = topk
+            self._hyb_ids_pin_dtype = topk_ids.dtype
+        ids_pin = self._hyb_ids_pin[:T]
+        ids_pin.copy_(topk_ids, non_blocking=False)
+        ids_np = ids_pin.numpy()
+        flat_np = ids_np.reshape(-1)
+        valid_flat = flat_np[(flat_np >= 0) & (flat_np < E)]
+        if valid_flat.size == 0:
+            self._invalidate_prefill_buffer(0, layer_id)
+            self._prefill_buffer_layer[0] = layer_id
+            self._prefill_buffer_released[0] = False
+            self._prefill_buffer_has_release_event[0] = False
+            self._active_prefill_buf0_layer = layer_id
+            return self.stage_views(layer_id, 0), topk_ids, None
+
+        counts = np.bincount(valid_flat, minlength=E)
+        active_np = np.nonzero(counts > 0)[0]
+
+        hits_np = np.empty((0,), dtype=np.int32)
+        hit_slots_np = np.empty((0,), dtype=np.int32)
+        if self._prefill_hit_d2d_active and self._gather_feat_bytes[layout] is not None:
+            snap = self._prefill_snapshot_np[layer_id]
+            stable = self._pool_stable_from[pool]
+            slots_act = snap[active_np]
+            hit_mask = (slots_act >= stable) & (slots_act < self._active_slots)
+            hits_np = active_np[hit_mask]
+            hit_slots_np = slots_act[hit_mask]
+            misses_np = active_np[~hit_mask]
+        else:
+            misses_np = active_np
+
+        # Pareto-optimal heavy-tail split of uncached active misses between GPU PCIe and AVX2 CPU.
+        # Cost model in PCIe-expert units (1.0 = 1 expert over ~25 GB/s async PCIe):
+        #   - cpu_moe deduplicates up to kMaxMultiTokens=16 tokens per expert weight read
+        #   - n_grp = ceil(c_e / 16) full weight reads + register-reused per-token FMA delta
+        cpu_misses_np = np.empty((0,), dtype=np.int64)
+        gpu_misses_np = misses_np
+        t_gpu_final = float(misses_np.size) + 4.0
+        t_cpu_final = 0.0
+        if misses_np.size > 0:
+            if self.quant_format == "fp8_block":
+                # Sustained 63-core AVX2 fp8_block (~104 GB/s) vs async PCIe (~25.5 GB/s) -> 0.24x base
+                base_cpu_cost = 0.24
+                per_tok_cost = 0.018
+            else:
+                hff = getattr(self, "hybrid_fetch_fraction", None)
+                if hff is not None and layer_id < len(hff) and float(hff[layer_id]) > 0.0:
+                    f_ratio = float(hff[layer_id])
+                else:
+                    f_ratio = 0.26
+                f_ratio = min(max(f_ratio, 0.12), 0.65)
+                base_cpu_cost = min(0.24, 0.33 * (f_ratio / max(1.0 - f_ratio, 0.10)))
+                per_tok_cost = 0.020
+            miss_counts = counts[misses_np]
+            order = np.argsort(miss_counts, kind="stable")
+            sorted_m = misses_np[order]
+            sorted_c = miss_counts[order]
+            # Account for GPU Hit-D2D + grouped GEMM compute (~4.0 PCIe-expert equivalents)
+            t_gpu = float(misses_np.size) + 4.0
+            t_cpu = 0.0
+            n_cpu = 0
+            for idx_m in range(int(sorted_m.size)):
+                c_e = int(sorted_c[idx_m])
+                if c_e > 64:
+                    break
+                n_grp = (c_e + 15) // 16
+                dc = float(n_grp) * base_cpu_cost + per_tok_cost * float(c_e - n_grp)
+                if max(t_gpu - 1.0, t_cpu + dc) < max(t_gpu, t_cpu):
+                    t_gpu -= 1.0
+                    t_cpu += dc
+                    n_cpu += 1
+                else:
+                    break
+            t_gpu_final = t_gpu
+            t_cpu_final = t_cpu
+            if n_cpu > 0:
+                cpu_misses_np = sorted_m[:n_cpu]
+                gpu_misses_np = np.sort(sorted_m[n_cpu:])
+
+        # Self-protecting makespan gate: if nearly all experts are active & heavy (high T) so
+        # buffer-0 3-Way split doesn't meaningfully beat double-buffered full-layer overlap,
+        # bail BEFORE invalidating buffer 0 so the layer stays on prefill_overlap!
+        full_layer_miss_est = float(E - int(hits_np.size))
+        if (
+            active_np.size >= int(0.88 * E)
+            and max(t_gpu_final, t_cpu_final) >= 0.90 * max(full_layer_miss_est, 1.0)
+        ):
+            return None
+
+        self._invalidate_prefill_buffer(0, layer_id)
+        self._prefill_buffer_layer[0] = layer_id
+        self._prefill_buffer_released[0] = False
+        self._prefill_buffer_has_release_event[0] = False
+        self._active_prefill_buf0_layer = layer_id
+
+        # Record accounting (separate active-expert counters alongside backward-compatible row totals)
+        self.prefill_hit_rows += int(hits_np.size)
+        self.prefill_total_rows += int(active_np.size)
+        self.prefill_active_experts += int(active_np.size)
+        self.prefill_active_hit_experts += int(hits_np.size)
+        self.prefill_active_cpu_experts += int(cpu_misses_np.size)
+        self.prefill_active_gpu_miss_experts += int(gpu_misses_np.size)
+
+        # Build masked CPU/GPU routing tables + fire CPU AVX2 worker pool IMMEDIATELY before GPU copies!
+        pending = None
+        gpu_ids_out = topk_ids
+        if cpu_misses_np.size > 0:
+            buf_cap = getattr(self, "_hyb_pf_cap", 0)
+            if buf_cap < T or getattr(self, "_hyb_pf_topk", 0) != topk:
+                cap = max(T, int(executor.max_tokens))
+                self._hyb_pf_cap = cap
+                self._hyb_pf_topk = topk
+                self._hyb_pf_cpu_ids_h = torch.empty((cap, topk), dtype=torch.int32, pin_memory=True)
+                self._hyb_pf_gpu_ids_h = torch.empty((cap, topk), dtype=torch.int32, pin_memory=True)
+                self._hyb_pf_cpu_ids_d = torch.empty((cap, topk), dtype=torch.int32, device=self.device)
+                self._hyb_pf_gpu_ids_d = torch.empty((cap, topk), dtype=torch.int32, device=self.device)
+
+            prev_hyb_ev = getattr(self, "_hyb_ids_h2d_ev", None)
+            if prev_hyb_ev is not None and not prev_hyb_ev.query():
+                prev_hyb_ev.synchronize()
+
+            is_cpu_lut = np.zeros((E,), dtype=np.bool_)
+            is_cpu_lut[cpu_misses_np] = True
+            valid_2d = (ids_np >= 0) & (ids_np < E)
+            is_cpu_2d = np.zeros_like(valid_2d)
+            is_cpu_2d[valid_2d] = is_cpu_lut[ids_np[valid_2d]]
+
+            cpu_h = self._hyb_pf_cpu_ids_h[:T]
+            gpu_h = self._hyb_pf_gpu_ids_h[:T]
+            np.copyto(cpu_h.numpy(), np.where(is_cpu_2d, ids_np, -1).astype(np.int32, copy=False))
+            np.copyto(gpu_h.numpy(), np.where(is_cpu_2d, -1, ids_np).astype(np.int32, copy=False))
+            cpu_d = self._hyb_pf_cpu_ids_d[:T]
+            gpu_d = self._hyb_pf_gpu_ids_d[:T]
+            cpu_d.copy_(cpu_h, non_blocking=True)
+            gpu_d.copy_(gpu_h, non_blocking=True)
+            if prev_hyb_ev is None:
+                prev_hyb_ev = torch.cuda.Event()
+                self._hyb_ids_h2d_ev = prev_hyb_ev
+            prev_hyb_ev.record(torch.cuda.current_stream(self.device))
+            gpu_ids_out = gpu_d
+
+            # 1. Wake 63-core AVX2 CPU executor FIRST so Host DDR compute runs 100% under GPU PCIe H2D!
+            pending = executor.decode_submit(layer_id, hidden_states, topk_weights, cpu_d)
+
+        # 2. Kick off PCIe Miss-H2D on prefill_copy_stream FIRST so PCIe H2D, 1 TB/s HBM Hit-D2D,
+        # and 63-core CPU AVX2 compute execute 3-way concurrently (disjoint expert rows in buffer 0)!
+        if gpu_misses_np.size > 0:
+            run_starts = np.concatenate(([0], np.nonzero(np.diff(gpu_misses_np) != 1)[0] + 1))
+            starts = gpu_misses_np[run_starts].astype(np.int64, copy=False)
+            lengths = np.diff(np.concatenate((run_starts, [gpu_misses_np.size]))).astype(np.int64, copy=False)
+        dst, src, nbytes = [], [], []
+        for b, feat in enumerate(self._row_bytes[layout]):
+            stage = self._copy_dst_ptrs_host[b]  # buffer_id == 0
+            if feat == 0:
+                continue
+            if feat < _SMALL_BANK_FEAT_BYTES:
+                dst.append(stage)
+                src.append(self._copy_src_ptrs_host[layer_id][b])
+                nbytes.append(E * feat)
+            elif gpu_misses_np.size > 0:
+                dst.extend(stage + starts * feat)
+                src.extend(self._copy_src_ptrs_host[layer_id][b] + starts * feat)
+                nbytes.extend(lengths * feat)
+        cur_stream = torch.cuda.current_stream(self.device)
+        use_async_h2d = bool(dst and self.prefill_copy_stream is not None and hits_np.size > 0)
+        if dst:
+            if use_async_h2d:
+                self._active_pf_start_ev.record(cur_stream)
+                with torch.cuda.stream(self.prefill_copy_stream):
+                    self.prefill_copy_stream.wait_event(self._active_pf_start_ev)
+                    self._batch_memcpy(
+                        torch.tensor(dst, dtype=torch.int64),
+                        torch.tensor(src, dtype=torch.int64),
+                        torch.tensor(nbytes, dtype=torch.int64),
+                        self.prefill_copy_stream.cuda_stream,
+                    )
+                    self._active_pf_h2d_ev.record(self.prefill_copy_stream)
+            else:
+                self._batch_memcpy_safe(dst, src, nbytes)
+
+        # 3. Gather VRAM-resident active hits via 1 TB/s D2D concurrently with PCIe H2D & CPU AVX2
+        if hits_np.size > 0:
+            nh = int(hits_np.size)
+            prev_ev = getattr(self, "_prefill_hit_h2d_ev", None)
+            if prev_ev is not None and not prev_ev.query():
+                prev_ev.synchronize()
+            self._prefill_hit_dst_cpu[:nh].copy_(torch.from_numpy(hits_np.astype(np.int32, copy=False)))
+            self._prefill_hit_src_cpu[:nh].copy_(torch.from_numpy(hit_slots_np.astype(np.int32, copy=False)))
+            self._prefill_hit_dst[:nh].copy_(self._prefill_hit_dst_cpu[:nh], non_blocking=True)
+            self._prefill_hit_src[:nh].copy_(self._prefill_hit_src_cpu[:nh], non_blocking=True)
+            if prev_ev is None:
+                prev_ev = torch.cuda.Event()
+                self._prefill_hit_h2d_ev = prev_ev
+            prev_ev.record(cur_stream)
+            self._prefill_hit_num.fill_(nh)
+            fast_index_copy_multi_jit(
+                self._gather_stage_ptrs[layout][0],
+                self._gather_pool_ptrs[pool],
+                self._gather_feat_bytes[layout],
+                self._prefill_hit_dst,
+                self._prefill_hit_src,
+                self._prefill_hit_num,
+                blocks_per_bank=64,
+            )
+
+        if use_async_h2d:
+            cur_stream.wait_event(self._active_pf_h2d_ev)
+        return self.stage_views(layer_id, 0), gpu_ids_out, pending
+
     def wait_prefill_layer(self, layer_id: int) -> tuple[torch.Tensor, ...]:
         """Full-layer ``[num_experts, ...]`` bank views for ``layer_id``, one per
         registered bank in registration order: bf16 ``(gate_up, down)``; nvfp4
@@ -1340,7 +1992,11 @@ class OffloadMoeCache:
                     self._stage_dirty[b] = False
         if not self.prefill_overlap:
             return
-        buffer_id = layer_id % 2
+        if getattr(self, "_active_prefill_buf0_layer", None) == layer_id:
+            buffer_id = 0
+            self._active_prefill_buf0_layer = None
+        else:
+            buffer_id = layer_id % 2
         if self._prefill_buffer_layer[buffer_id] != layer_id:
             return
         if self.prefill_release_events:
@@ -1533,10 +2189,9 @@ class OffloadMoeCache:
         # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
         # it here so a new sequence starts with cold hybrid fetch priorities.
         self.expert_recency.fill_(-1)
+        self._expert_freq.zero_()
 
-    def reset_stats(self) -> None:
-        self.prefill_hit_rows = 0
-        self.prefill_total_rows = 0
+    def reset_decode_stats(self) -> None:
         self.lru_stats.zero_()
         self.stat_missing.zero_()
         self.stat_active.zero_()
@@ -1546,6 +2201,15 @@ class OffloadMoeCache:
         self.stat_active_layer.zero_()
         self.stat_fetched_layer.zero_()
         self.stat_steps_layer.zero_()
+
+    def reset_stats(self) -> None:
+        self.prefill_hit_rows = 0
+        self.prefill_total_rows = 0
+        self.prefill_active_experts = 0
+        self.prefill_active_hit_experts = 0
+        self.prefill_active_cpu_experts = 0
+        self.prefill_active_gpu_miss_experts = 0
+        self.reset_decode_stats()
 
     def record_decode_stats(self, layer_id: int) -> None:
         """No-op: ``ensure_experts`` accumulates into ``lru_stats`` inside its own launch.
@@ -1559,9 +2223,11 @@ class OffloadMoeCache:
             active = int(self.stat_active.item())
             missing = int(self.stat_missing.item())
             calls = int(self.stat_calls.item())
+            fetched = int(self.stat_fetched.item())
         else:
             active, missing, calls = (int(x) for x in self.lru_stats.sum(0))
-        fetched = int(self.stat_fetched.item())
+            # Non-hybrid offload fetches every miss over PCIe (zero CPU expert compute).
+            fetched = missing
         return {
             "layer_calls": calls,
             "active_per_layer": (active / calls) if calls else 0.0,
@@ -1571,10 +2237,15 @@ class OffloadMoeCache:
             "fetched_per_layer": (fetched / calls) if calls else 0.0,
             "cpu_per_layer": ((missing - fetched) / calls) if calls else 0.0,
             "fetch_rate": (fetched / missing) if missing else 0.0,
-            # prefill hit-D2D split: expert rows served from the cache (D2D) vs all
-            # rows prefetched into the double buffer since the last reset.
+            # prefill hit-D2D split: expert rows served from cache (D2D) vs total prefetched
+            # (full-layer prefetch counts E experts/layer; sparse active-prefill counts active experts
+            # and also publishes the explicit active-expert GPU-hit / GPU-miss / CPU breakdown).
             "prefill_hit_rows": self.prefill_hit_rows,
             "prefill_rows": self.prefill_total_rows,
+            "prefill_active_experts": self.prefill_active_experts,
+            "prefill_active_hit_experts": self.prefill_active_hit_experts,
+            "prefill_active_cpu_experts": self.prefill_active_cpu_experts,
+            "prefill_active_gpu_miss_experts": self.prefill_active_gpu_miss_experts,
         }
 
     def decode_route_totals(self) -> dict:
@@ -1618,7 +2289,7 @@ class OffloadMoeCache:
             # offload copies every miss
             cols = self.lru_stats.t()
             rows = torch.stack([cols[Stat.CALLS], cols[Stat.ACTIVE], cols[Stat.MISS], cols[Stat.MISS]], 1).tolist()
-        self.reset_stats()
+        self.reset_decode_stats()
         groups = (("pinned", [l for l in range(self.num_layers) if l not in self.cpu_layer_ids]), ("locked", sorted(self.locked_hybrid)))
         parts = []
         for name, layers in groups:

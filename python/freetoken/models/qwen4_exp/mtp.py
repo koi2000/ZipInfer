@@ -25,6 +25,7 @@ from freetoken.layers.base import BaseOP
 from freetoken.layers.quantization import finalize_quant
 from freetoken.models.config import FullAttentionGroupConfig
 from freetoken.utils import torch_dtype
+from freetoken.zip_config import zipinfer_active
 
 from .hc import GatedResidual
 from .model import Qwen4ExpDecoderLayer
@@ -152,6 +153,8 @@ class Qwen4ExpMTPDraft(BaseOP):
         self.hyper_connection_mixer = GatedResidual(draft, use_combine=False, prefix="mtp.hyper_connection_mixer")
         # the target's own module; an underscore name keeps it out of this module's state dict
         self._embed_tokens = target_model.model.embed_tokens
+        # Transient fused mixer RMSNorm handoff (forward_hidden -> head_input on decode chain steps)
+        self._cached_mixer: tuple[torch.Tensor, int, torch.Tensor] | None = None
 
     @classmethod
     def load(cls, config: ModelConfig, target_model, model_path: str, device: torch.device, dtype: torch.dtype) -> Qwen4ExpMTPDraft:
@@ -182,6 +185,10 @@ class Qwen4ExpMTPDraft(BaseOP):
         # not the root: it reaches the target's embedding, which the target finalized already
         for module in (draft.fc_embedding, draft.fc_hidden, draft.layers, draft.hyper_connection_mixer):
             finalize_quant(module)
+        if not pack:
+            from freetoken.spec.mtp.zip_draft import compress_bf16_mtp_draft
+
+            compress_bf16_mtp_draft(draft, device)
         return draft
 
     @property
@@ -195,9 +202,31 @@ class Qwen4ExpMTPDraft(BaseOP):
         h = self.pre_fc_norm_hidden.forward(prev_hidden)
         r = self.fc_hidden.forward(h.view(rows * self.hc_count, hidden)).view(rows, self.hc_count, hidden)
         r += e.unsqueeze(1)
-        return self.layers.op_list[0].forward(r.view(rows, -1), get_global_ctx().batch)
+        r_flat = r.view(rows, -1)
+        batch = get_global_ctx().batch
+        self._cached_mixer = None
+        if r_flat.is_cuda and zipinfer_active():
+            layer = self.layers.op_list[0]
+            # Decode chain steps feed every row directly to head_input(hidden); fuse the final
+            # combine with hyper_connection_mixer.hc_norm. Verify/prefill sub-index rows later.
+            fuse_mixer = getattr(batch, "phase", None) == "decode"
+            out, mixer_rn = layer.forward_fused(
+                r_flat,
+                batch,
+                next_norm=self.hyper_connection_mixer.hc_norm if fuse_mixer else None,
+            )
+            if mixer_rn is not None:
+                # Inference tensors do not track autograd version counters (and cannot be mutated in-place).
+                ver = None if out.is_inference() else out._version
+                self._cached_mixer = (out, ver, mixer_rn)
+            return out
+        return self.layers.op_list[0].forward(r_flat, batch)
 
     def head_input(self, hidden: torch.Tensor) -> torch.Tensor:
+        cached = self._cached_mixer
+        self._cached_mixer = None
+        if cached is not None and cached[0] is hidden and (cached[1] is None or hidden._version == cached[1]):
+            return self.hyper_connection_mixer.mix_from_normed(cached[2])[0]
         return self.hyper_connection_mixer.mix(hidden)[0]
 
 

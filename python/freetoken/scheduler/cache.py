@@ -31,11 +31,13 @@ _SWA_RETAIN_GAP = 16
 
 class CacheManager:
     def __init__(self, num_pages: int, page_size: int, page_table: torch.Tensor, type: str,
-                 linear_state_pool=None, swa_pool=None, sliding_window_size=None, radix_lookahead: bool = False):
+                 linear_state_pool=None, swa_pool=None, sliding_window_size=None, radix_lookahead: bool = False,
+                 vmm_controller=None):
         # The `_free_slots` follows a page-aligned manner. For example, if page_size = 2,
         # the `_free_slots` may look like [0, 2, 4, 6, ...], and each slot represents a page.
         device = page_table.device
         self.free_slots = torch.arange(num_pages, dtype=torch.int32, device=device) * page_size
+        self.vmm_controller = vmm_controller
         # Hybrid GDN models drive a second currency (GDN state snapshots in LinearStatePool)
         # through a HybridRadixCache; SWA models drive a second currency (swa-pool KV slots in
         # the HybridSWAKVCache global-paged mode) through a SWARadixCache; non-hybrid models keep
@@ -179,6 +181,46 @@ class CacheManager:
             dst = r.mamba_ping_pong[r.mamba_next_track_idx]
             pool.copy_from(r.linear_slot_idx, dst)
             r.mamba_last_track_seqlen = a
+            r.mamba_next_track_idx = 1 - r.mamba_next_track_idx
+
+    def snapshot_decode_boundary(self, reqs: List[Req]) -> None:
+        """Freeze each decoding request's GDN + PLE state into its idle ping-pong slot
+        whenever ``cached_len`` hits a ``page_size``-aligned boundary past the committed
+        prefix (e.g. every 64 tokens on QSA hybrid models).
+
+        Without this, ``_cache_req_hybrid(finished=True)`` only finish-donates when
+        ``cached_len % page_size == 0`` (1/64 of turns), discarding up to 63 prompt-tail
+        tokens plus ALL decoded assistant tokens on every multi-turn agent turn. Runs on
+        the engine stream before the step's kernels (outside CUDA Graph capture, at most
+        once per ``page_size`` decode tokens -> <0.001 ms/tok amortized).
+        """
+        if not self.is_hybrid or self.page_size <= 1:
+            return
+        ps = self.page_size
+        pool = self.linear_state_pool
+        for r in reqs:
+            cl = r.cached_len
+            if (
+                cl <= 0
+                or (cl % ps) != 0
+                or r.mamba_ping_pong is None
+                or r.linear_slot_idx is None
+                or cl <= r.cache_handle.cached_len
+                or (r.mamba_last_track_seqlen is not None and cl <= r.mamba_last_track_seqlen)
+            ):
+                continue
+            # Preserve a recently pinned tool-call anchor snapshot while decode stays within
+            # two pages of the anchor (typical tool call payload); if decode continues far past
+            # the anchor (e.g. a long final answer), resume periodic page-boundary snapshots.
+            if (
+                r.toolcall_anchor_len is not None
+                and r.mamba_last_track_seqlen == r.toolcall_anchor_len
+                and cl <= r.toolcall_anchor_len + 2 * ps
+            ):
+                continue
+            dst = r.mamba_ping_pong[r.mamba_next_track_idx]
+            pool.copy_from(r.linear_slot_idx, dst)
+            r.mamba_last_track_seqlen = cl
             r.mamba_next_track_idx = 1 - r.mamba_next_track_idx
 
     def maybe_free_swa_out_of_window(self, reqs: List[Req], *, forward_iter: int) -> None:
@@ -595,7 +637,12 @@ class CacheManager:
             yield
         finally:
             del self._free
-            self.free_slots = torch.cat([self.free_slots] + lazy_free_list)
+            if lazy_free_list:
+                self.free_slots = torch.cat([self.free_slots] + lazy_free_list)
+                if self.vmm_controller is not None:
+                    freed_slots = torch.cat(lazy_free_list)
+                    pids = (freed_slots // self.page_size) if self.page_size >= 4 else freed_slots
+                    self.vmm_controller.on_kv_pages_freed(pids)
 
     def flush(self) -> int:
         """Evict every unlocked prefix-cache entry and return the number of tokens freed."""
@@ -622,15 +669,26 @@ class CacheManager:
     def _allocate(self, needed_pages: int) -> torch.Tensor:
         if needed_pages > (free_pages := len(self.free_slots)):
             evicted = self._evict((needed_pages - free_pages) * self.page_size)
-            self.free_slots = torch.cat([self.free_slots, evicted[:: self.page_size]])
+            ev_slots = evicted[:: self.page_size]
+            self.free_slots = torch.cat([self.free_slots, ev_slots])
+            if self.vmm_controller is not None and ev_slots.numel() > 0:
+                pids = (ev_slots // self.page_size) if self.page_size >= 4 else ev_slots
+                self.vmm_controller.on_kv_pages_freed(pids)
             assert len(self.free_slots) >= needed_pages, "Eviction did not free enough space."
         allocated = self.free_slots[:needed_pages]
         self.free_slots = self.free_slots[needed_pages:]
+        if self.vmm_controller is not None and allocated.numel() > 0:
+            pids = (allocated // self.page_size) if self.page_size >= 4 else allocated
+            self.vmm_controller.on_kv_pages_allocated(pids)
         return allocated
 
     def _free(self, indices: torch.Tensor) -> None:
         if len(indices) > 0:
-            self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
+            freed_slots = indices[:: self.page_size]
+            self.free_slots = torch.cat([self.free_slots, freed_slots])
+            if self.vmm_controller is not None and freed_slots.numel() > 0:
+                pids = (freed_slots // self.page_size) if self.page_size >= 4 else freed_slots
+                self.vmm_controller.on_kv_pages_freed(pids)
 
     def _keys(self, ids: torch.Tensor, n: int) -> torch.Tensor:
         """Radix keys of the first ``n`` positions of ``ids``; with radix_lookahead, fewer when the token after them is not known yet."""

@@ -7,7 +7,7 @@ Architecture (Single-Copy OS-ZipFloat + SM-Rebalanced Green Context PD):
        - Prefill Lane (`S_P` SMs, e.g., 96 / 80 / 64): runs compute-dense `ZipMP`
          (INT8 + 2x Pairwise-2:4 SpINT4 + In-Register BF16 Outlier) directly over
          compressed `OS-ZipFloat` weights.
-       - Decode Lane  (`S_D` SMs, e.g., 32 / 48 / 64): runs bandwidth-amplified `ZipMega`
+       - Decode Lane  (`S_D` SMs, e.g., 32 / 48 / 64): runs bandwidth-amplified `ZipInfer`
          register-fused `OS-ZipFloat` GEMV / MoE directly over the EXACT SAME single-copy
          compressed weights in VRAM (ZERO duplicate weight storage!).
   2. Disjoint Runtime Isolation:
@@ -297,7 +297,7 @@ class SingleGPUGreenPDRunner:
     """Live Engine-Integrated Single-GPU Green Context PD Runner.
 
     Supports BOTH:
-      - Dense models (`Qwen3_5ForCausalLM`, e.g., Qwen3.5-9B / Qwen3.8-27B)
+      - Dense models (`Qwen3_5ForCausalLM`, e.g., Qwen3.8-27B)
       - MoE Offload models (`Qwen3_5MoeForCausalLM` / `Qwen4ExpForCausalLM`, e.g., Qwen3.6-35B-A3B, Qwen4-35B-A3B)
     """
 

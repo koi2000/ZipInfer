@@ -80,21 +80,59 @@ class _QSASteps:
             self.kv_len[step, :bs] = entry + step + 1
 
 
+class _ZipGQASteps:
+    """Device-side decode metadata for ZipGQAAttnBackend inside MTP ChainGraphs."""
+
+    def __init__(self, backend, ctx, steps: int, bs_list: List[int]) -> None:
+        backend.init_capture_graph(ctx.page_table.shape[1], bs_list, rows_per_req=1)
+        max_bs = max(bs_list)
+        self.slots = torch.zeros(max_bs, dtype=torch.int32, device=ctx.device)
+        self.kv_len = torch.zeros(steps, max_bs, dtype=torch.int32, device=ctx.device)
+        self.arange = torch.arange(max_bs + 1, dtype=torch.int32, device=ctx.device)
+
+    def metadata(self, bs: int, step: int, positions: torch.Tensor):
+        from freetoken.attention.gqa_zip_tiered import ZipGQAMetadata
+
+        return ZipGQAMetadata(
+            cu_seqlens_q_gpu=self.arange[: bs + 1],
+            seq_lens_gpu=self.kv_len[step, :bs],
+            req_slots_gpu=self.slots[:bs],
+            seqlens_q_list=[1] * bs,
+            seqlens_k_list=[1] * bs,
+            cached_lens_list=[0] * bs,
+            table_idxs_list=list(range(bs)),
+            is_decode=True,
+            rows_per_req=1,
+        )
+
+    def stage(self, bs: int, rows: torch.Tensor, entry: torch.Tensor) -> None:
+        self.slots[:bs] = rows.to(torch.int32)
+        for step in range(self.kv_len.shape[0]):
+            self.kv_len[step, :bs] = (entry + step + 1).to(torch.int32)
+
+
 class ChainGraphs:
     """Replays ``MTPProposer.propose``: the inputs are each request's table row, entry position and mrope delta, everything else derives from them in the graph."""
 
     @staticmethod
     def supports(backend) -> bool:
-        return isinstance(backend, (TritonAttentionBackend, QSASparseAttnBackend))
+        from freetoken.attention.gqa_zip_tiered import ZipGQAAttnBackend
+
+        return isinstance(backend, (TritonAttentionBackend, QSASparseAttnBackend, ZipGQAAttnBackend))
 
     def __init__(self, proposer: MTPProposer, bs_list: List[int], pool) -> None:
+        from freetoken.attention.gqa_zip_tiered import ZipGQAAttnBackend
+
         self.p = proposer
         ctx = proposer.ctx
         device, steps, max_bs = ctx.device, proposer.k - 1, max(bs_list)
         backend = proposer.chain_backend
-        self.backend_steps = (
-            _QSASteps(backend, ctx, steps, bs_list) if isinstance(backend, QSASparseAttnBackend) else _TritonSteps(ctx, steps, max_bs)
-        )
+        if isinstance(backend, QSASparseAttnBackend):
+            self.backend_steps = _QSASteps(backend, ctx, steps, bs_list)
+        elif isinstance(backend, ZipGQAAttnBackend):
+            self.backend_steps = _ZipGQASteps(backend, ctx, steps, bs_list)
+        else:
+            self.backend_steps = _TritonSteps(ctx, steps, max_bs)
         self.dummy_row = ctx.dummy_req.table_idx
         # rows: table row, entry position, mrope delta
         self.inputs = torch.zeros(3, max_bs, dtype=torch.int64, device=device)

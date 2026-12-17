@@ -67,6 +67,36 @@ def _apply_vision_rope(
     k.copy_((k.float() * cos + _rotate_half(k.float()) * sin).to(k.dtype))
 
 
+_VARLEN_FA_FN = None
+_VIT_VARLEN_FA_MIN_S_SINGLE = 1024
+_VIT_VARLEN_FA_MIN_S_MULTI = 256
+_VIT_ZIPSCALE_MIN_M_GPU = 512
+_VIT_ZIPSCALE_MIN_M_HOST = 2560
+_VIT_QKV_CHUNK_ROWS = 4096
+_VIT_PROJ_CHUNK_ROWS = 8192
+
+
+def _get_varlen_fa():
+    global _VARLEN_FA_FN
+    if _VARLEN_FA_FN is None:
+        try:
+            from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+            _VARLEN_FA_FN = flash_attn_varlen_func
+        except Exception:
+            _VARLEN_FA_FN = False
+    return _VARLEN_FA_FN if _VARLEN_FA_FN is not False else None
+
+
+def _vit_auto_accel_enabled() -> bool:
+    try:
+        from freetoken.zip_config import zipinfer_mode
+
+        return zipinfer_mode() == "auto"
+    except Exception:
+        return False
+
+
 class VisionAttention(BaseOP):
     def __init__(self, vc: VisionConfig, *, quant_config: QuantConfig | None = None, prefix: str = ""):
         self.num_heads = div_even(vc.num_heads, get_tp_info().size)
@@ -80,13 +110,33 @@ class VisionAttention(BaseOP):
         )
 
     def attend(
-        self, qkv: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor, lengths: List[int]
+        self,
+        qkv: torch.Tensor,
+        cache: torch.Tensor,
+        positions: torch.Tensor,
+        lengths: List[int],
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int = 0,
     ) -> torch.Tensor:
         """Rope + bidirectional attention within each image on the fused qkv projection; returns [S, heads * head_dim]."""
         S = qkv.shape[0]
-        # q/k/v stay views into the fused projection: the rope kernel takes strides, SDPA needs only head_dim contiguous
+        # q/k/v stay views into the fused projection: the rope kernel takes strides, FA/SDPA need head_dim contiguous
         q, k, v = qkv.view(S, 3, self.num_heads, self.head_dim).unbind(1)
         _apply_vision_rope(q, k, cache, positions, self.head_dim)
+        min_s = _VIT_VARLEN_FA_MIN_S_MULTI if len(lengths) > 1 else _VIT_VARLEN_FA_MIN_S_SINGLE
+        if (
+            cu_seqlens is not None
+            and max_seqlen > 0
+            and S >= min_s
+            and qkv.is_cuda
+            and qkv.dtype in (torch.bfloat16, torch.float16)
+            and self.head_dim <= 256
+            and _vit_auto_accel_enabled()
+        ):
+            fa_fn = _get_varlen_fa()
+            if fa_fn is not None:
+                o = fa_fn(q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen, causal=False)
+                return o.reshape(S, -1)
         q = q.transpose(0, 1).unsqueeze(0)
         k = k.transpose(0, 1).unsqueeze(0)
         v = v.transpose(0, 1).unsqueeze(0)
@@ -130,6 +180,32 @@ _MLP_ROWS = int(os.environ.get("FREETOKEN_VIT_MLP_ROWS", 4096)) or 1 << 62
 _POS_ROWS = 16384
 
 
+def _resolve_zs_weight(
+    linear: BaseOP, ext, *, scratch_offset: int = 0, ew_offset: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (W_f16, e_W), preferring streamer pre-packed buffers and falling back to non-aliasing shared scratch."""
+    w_f16 = getattr(linear, "_zs_w_f16", None)
+    e_w = getattr(linear, "_zs_ew", None)
+    if w_f16 is not None and e_w is not None:
+        return w_f16, e_w
+    from freetoken.kernel.zipscale import _get_shared_bf16_scratch, _SHARED_EW_SCRATCH
+
+    w = linear.weight
+    n_out, k_in = int(w.shape[0]), int(w.shape[1])
+    numel = n_out * k_in
+    buf = _get_shared_bf16_scratch(w.device, scratch_offset + numel)
+    w_f16 = buf[scratch_offset : scratch_offset + numel].view(torch.float16).view(n_out, k_in)
+    dev_idx = w.device.index if w.device.index is not None else 0
+    ew_buf = _SHARED_EW_SCRATCH.get(dev_idx)
+    need_ew = ew_offset + n_out
+    if ew_buf is None or ew_buf.numel() < need_ew:
+        ew_buf = torch.empty(max(need_ew, 32768), dtype=torch.int8, device=w.device)
+        _SHARED_EW_SCRATCH[dev_idx] = ew_buf
+    e_w = ew_buf[ew_offset : ew_offset + n_out]
+    ext.pack_bf16_w_into(w.contiguous(), w_f16, e_w)
+    return w_f16, e_w
+
+
 class VisionBlock(BaseOP):
     def __init__(self, vc: VisionConfig, *, quant_config: QuantConfig | None = None, prefix: str = ""):
         self.norm1 = VisionLayerNorm(vc.hidden_size)
@@ -138,17 +214,109 @@ class VisionBlock(BaseOP):
         self.mlp = VisionMLP(vc, quant_config=quant_config, prefix=f"{prefix}.mlp")
 
     def forward(
-        self, x: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor, lengths: List[int]
+        self,
+        x: torch.Tensor,
+        cache: torch.Tensor,
+        positions: torch.Tensor,
+        lengths: List[int],
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int = 0,
     ) -> torch.Tensor:
-        x = x + self._attention(x, cache, positions, lengths)
+        x = x + self._attention(x, cache, positions, lengths, cu_seqlens, max_seqlen)
         return x + self.mlp.forward(self.norm2.forward(x))
 
     def _attention(
-        self, x: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor, lengths: List[int]
+        self,
+        x: torch.Tensor,
+        cache: torch.Tensor,
+        positions: torch.Tensor,
+        lengths: List[int],
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int = 0,
     ) -> torch.Tensor:
         # each temporary dies inside the next call: norm out in the qkv GEMM, qkv in attention, its output in proj
-        o = self.attn.attend(self.attn.qkv.forward(self.norm1.forward(x)), cache, positions, lengths)
+        o = self.attn.attend(
+            self.attn.qkv.forward(self.norm1.forward(x)), cache, positions, lengths, cu_seqlens, max_seqlen
+        )
         return self.attn.proj.forward(o)
+
+    def forward_zipscale(
+        self,
+        x: torch.Tensor,
+        cache: torch.Tensor,
+        positions: torch.Tensor,
+        lengths: List[int],
+        cu_seqlens: torch.Tensor | None,
+        max_seqlen: int,
+        ext,
+        ws: dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """L2-tiled fused ZipScale-FP16 (330T CUBLAS_COMPUTE_16F) ViT block:
+          - 4096-row L2-hot norm1 -> QKV GEMM -> in-place BF16 rescale+bias -> Varlen FA
+          - 8192-row L2-hot quantize(o) -> proj GEMM -> residual-fused x += proj_out
+          - 4096-row L2-hot norm2 -> fc1 -> fused rescale+bias+GELU_tanh+quant -> fc2 -> x += mlp_out
+        """
+        M = int(x.shape[0])
+        h_f16 = ws["h_f16"]
+        e_x = ws["e_x"]
+
+        # 1. L2-hot chunked norm1 -> ZipScale-FP16 -> QKV GEMM -> in-place BF16 rescale+bias -> Varlen FA
+        w_qkv, ew_qkv = _resolve_zs_weight(self.attn.qkv, ext, scratch_offset=0, ew_offset=0)
+        qkv_out = torch.empty((M, int(w_qkv.shape[0])), dtype=torch.bfloat16, device=x.device)
+        b_qkv = self.attn.qkv.bias
+        for lo in range(0, M, _VIT_QKV_CHUNK_ROWS):
+            hi = min(lo + _VIT_QKV_CHUNK_ROWS, M)
+            rows = hi - lo
+            h_c = h_f16[:rows]
+            ex_c = e_x[:rows]
+            qkv_c_f16 = qkv_out[lo:hi].view(torch.float16)
+            ext.fused_layernorm_quant_fp16(x[lo:hi], self.norm1.weight, self.norm1.bias, self.norm1._eps, h_c, ex_c)
+            ext.cublas16f_gemm_raw(h_c, w_qkv, qkv_c_f16)
+            ext.rescale_bias_bf16(qkv_c_f16, ex_c, ew_qkv, b_qkv, None)
+        o = self.attn.attend(qkv_out, cache, positions, lengths, cu_seqlens, max_seqlen)
+        del qkv_out
+
+        # 2. L2-hot chunked in-place quantize(o) -> proj GEMM -> residual-fused x += proj_out
+        o = o.contiguous()
+        w_proj, ew_proj = _resolve_zs_weight(self.attn.proj, ext, scratch_offset=0, ew_offset=0)
+        b_proj = self.attn.proj.bias
+        for lo in range(0, M, _VIT_PROJ_CHUNK_ROWS):
+            hi = min(lo + _VIT_PROJ_CHUNK_ROWS, M)
+            rows = hi - lo
+            o_c = o[lo:hi]
+            h_c = h_f16[:rows]
+            ex_c = e_x[:rows]
+            ext.quantize_x_into(o_c, o_c.view(torch.float16), ex_c)
+            ext.cublas16f_gemm_raw(o_c.view(torch.float16), w_proj, h_c)
+            ext.rescale_bias_bf16(h_c, ex_c, ew_proj, b_proj, x[lo:hi])
+        del o
+
+        # 3. Row-chunked fused norm2 -> fc1 -> fused rescale+bias+GELU_tanh+quant -> fc2 -> x += mlp_out
+        # Use two disjoint scratch slices so fc1 and fc2 never alias under GPU-resident placement.
+        w_fc1, ew_fc1 = _resolve_zs_weight(self.mlp.linear_fc1, ext, scratch_offset=0, ew_offset=0)
+        w_fc2, ew_fc2 = _resolve_zs_weight(
+            self.mlp.linear_fc2, ext, scratch_offset=w_fc1.numel(), ew_offset=int(w_fc1.shape[0])
+        )
+        fc1_buf = ws["fc1_f16"]
+        mid_buf = ws["mid_f16"]
+        e_mid = ws["e_mid"]
+        b_fc1 = self.mlp.linear_fc1.bias
+        b_fc2 = self.mlp.linear_fc2.bias
+        for lo in range(0, M, _MLP_ROWS):
+            hi = min(lo + _MLP_ROWS, M)
+            rows = hi - lo
+            x_c = x[lo:hi]
+            h_c = h_f16[:rows]
+            ex_c = e_x[:rows]
+            fc1_c = fc1_buf[:rows]
+            mid_c = mid_buf[:rows]
+            em_c = e_mid[:rows]
+            ext.fused_layernorm_quant_fp16(x_c, self.norm2.weight, self.norm2.bias, self.norm2._eps, h_c, ex_c)
+            ext.cublas16f_gemm_raw(h_c, w_fc1, fc1_c)
+            ext.fused_rescale_bias_gelu_quant_fp16(fc1_c, ex_c, ew_fc1, b_fc1, mid_c, em_c)
+            ext.cublas16f_gemm_raw(mid_c, w_fc2, h_c)
+            ext.rescale_bias_bf16(h_c, em_c, ew_fc2, b_fc2, x_c)
+        return x
 
 
 class _Conv3dParams(BaseOP):
@@ -215,7 +383,8 @@ class Qwen3VLVisionModel(BaseOP):
     """
 
     def __init__(self, vc: VisionConfig, *, quant_config: QuantConfig | None = None, prefix: str = "visual"):
-        # the blocks stream to the GPU in one shared layout, which entropy-sized online buffers break
+        # Strip lossy online quant (e.g. FP8/MXFP4) that breaks fixed block tensor layouts;
+        # lossless OS-ZipFloat host streaming & ZipScale-FP16 TC acceleration run natively in BlockWeightStreamer/VisionBlock.
         quant_config = without_online(quant_config)
         self.patch_embed = VisionConv3dPatchEmbed(vc)
         self.pos_embed = _EmbeddingParams(vc.num_position_embeddings, vc.hidden_size)
@@ -247,10 +416,44 @@ class Qwen3VLVisionModel(BaseOP):
         elif mode not in ("gpu", "host"):
             raise ValueError(f"unknown vision weight placement {mode!r}")
 
-    def _blocks(self):
+    def _blocks(self, *, zipscale_fp16: bool = False, already_begun: bool = False):
         if self._streamer is None:
             return enumerate(self.blocks.op_list)
-        return self._streamer.blocks(self.blocks.op_list)
+        return self._streamer.blocks(self.blocks.op_list, zipscale_fp16=zipscale_fp16, already_begun=already_begun)
+
+    def _can_use_zipscale(self, num_patches: int, device: torch.device) -> bool:
+        """Gate ZipScale-FP16 ViT fast path strictly to empirically net-positive regimes in ZIPINFER_MODE=auto.
+        Under host-streamed weights, images with M < 2560 are strictly PCIe-bound so BF16 stays 0-bit exact & faster."""
+        min_m = _VIT_ZIPSCALE_MIN_M_HOST if self._streamer is not None else _VIT_ZIPSCALE_MIN_M_GPU
+        if num_patches < min_m or device.type != "cuda":
+            return False
+        if get_tp_info().size != 1:
+            return False
+        vc = self._vc
+        if (
+            (vc.hidden_size % 8) != 0
+            or vc.hidden_size > 6144
+            or (vc.intermediate_size % 8) != 0
+            or vc.intermediate_size > 8192
+        ):
+            return False
+        if self.pos_embed.weight.dtype != torch.bfloat16:
+            return False
+        try:
+            from freetoken.zip_config import gpu_has_2x_fp16_tc, zipinfer_mode
+
+            if zipinfer_mode() != "auto" or not gpu_has_2x_fp16_tc(device.index):
+                return False
+        except Exception:
+            return False
+        if not self.blocks.op_list:
+            return False
+        blk0 = self.blocks.op_list[0]
+        for lin in (blk0.attn.qkv, blk0.attn.proj, blk0.mlp.linear_fc1, blk0.mlp.linear_fc2):
+            w = getattr(lin, "weight", None)
+            if w is None or not isinstance(w, torch.Tensor) or w.dtype != torch.bfloat16 or w.ndim != 2:
+                return False
+        return True
 
     def _add_pos_embed(self, x: torch.Tensor, grid: torch.Tensor) -> None:
         """x += bilinear resample of the position table, in row chunks so the fp32 temporaries stay small."""
@@ -290,24 +493,81 @@ class Qwen3VLVisionModel(BaseOP):
         positions = torch.arange(pos_ids.shape[0], dtype=torch.int32, device=device)
         return cache, positions
 
-    def _embed(self, pixel_values: torch.Tensor, grid_thw: List[List[int]]) -> tuple[torch.Tensor, tuple]:
+    def _embed(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: List[List[int]],
+        *,
+        prefetch_streamer: bool = False,
+        prefetch_zipscale: bool = False,
+        include_cu_seqlens: bool = True,
+    ) -> tuple[torch.Tensor, tuple]:
         """Patch embeddings with the position table added, and the attention inputs every block takes."""
         from transformers.vision_utils import get_vision_cu_seqlens
 
         device = self.pos_embed.weight.device
         grid = torch.tensor(grid_thw, dtype=torch.long, device=device)
-        x = self.patch_embed.forward(pixel_values.to(device))
+        pixels_dev = pixel_values.to(device)
+        if prefetch_streamer and self._streamer is not None:
+            # Overlap block 0 & 1 PCIe H2D + OS-ZipFloat decode with patch_embed/pos_embed/rope compute!
+            self._streamer.begin_forward(zipscale_fp16=prefetch_zipscale)
+        x = self.patch_embed.forward(pixels_dev)
         self._add_pos_embed(x, grid)
         cache, positions = self._rope_table(grid, device)
-        return x, (cache, positions, torch.diff(get_vision_cu_seqlens(grid)).tolist())
+        cu_seqlens_raw = get_vision_cu_seqlens(grid)
+        lengths = torch.diff(cu_seqlens_raw).tolist()
+        if include_cu_seqlens:
+            cu_seqlens = cu_seqlens_raw.to(dtype=torch.int32, device=device).contiguous()
+            max_seqlen = max(lengths) if lengths else 0
+            return x, (cache, positions, lengths, cu_seqlens, max_seqlen)
+        return x, (cache, positions, lengths)
 
     def _encode(
         self, pixel_values: torch.Tensor, grid_thw: List[List[int]], groups: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Pixels through the patch embedding and the block stack; with ``groups`` each DeepStack tap's merged feature is copied into groups[1 + k]."""
         taps = self._vc.deepstack_visual_indexes
-        x, attn = self._embed(pixel_values, grid_thw)
-        for i, blk in self._blocks():
+        device = self.pos_embed.weight.device
+        num_patches = int(pixel_values.shape[0])
+        use_zs = self._can_use_zipscale(num_patches, device)
+        zs_ext = None
+        if use_zs:
+            try:
+                from freetoken.kernel.zipscale import load_zipscale_ext
+
+                zs_ext = load_zipscale_ext()
+            except Exception:
+                use_zs = False
+
+        prefetched = self._streamer is not None
+        x, attn = self._embed(
+            pixel_values,
+            grid_thw,
+            prefetch_streamer=prefetched,
+            prefetch_zipscale=use_zs,
+            include_cu_seqlens=True,
+        )
+        if use_zs and zs_ext is not None:
+            M, H = int(x.shape[0]), int(x.shape[1])
+            I = self._vc.intermediate_size
+            mlp_rows = min(M, _MLP_ROWS)
+            h_rows = min(M, max(_VIT_QKV_CHUNK_ROWS, _VIT_PROJ_CHUNK_ROWS, mlp_rows))
+            ws = {
+                "h_f16": torch.empty((h_rows, H), dtype=torch.float16, device=device),
+                "e_x": torch.empty((h_rows,), dtype=torch.int8, device=device),
+                "fc1_f16": torch.empty((mlp_rows, I), dtype=torch.float16, device=device),
+                "mid_f16": torch.empty((mlp_rows, I), dtype=torch.float16, device=device),
+                "e_mid": torch.empty((mlp_rows,), dtype=torch.int8, device=device),
+            }
+            cache, positions, lengths, cu_seqlens, max_seqlen = attn
+            for i, blk in self._blocks(zipscale_fp16=True, already_begun=prefetched):
+                x = blk.forward_zipscale(x, cache, positions, lengths, cu_seqlens, max_seqlen, zs_ext, ws)
+                if groups is not None and i in taps:
+                    k = taps.index(i)
+                    groups[1 + k].copy_(self.deepstack_merger_list.op_list[k].forward(x), non_blocking=True)
+            return x
+
+        for i, blk in self._blocks(zipscale_fp16=False, already_begun=prefetched):
             x = blk.forward(x, *attn)
             if groups is not None and i in taps:
                 k = taps.index(i)
@@ -348,9 +608,9 @@ class Qwen3VLVisionModel(BaseOP):
     def forward_naive(self, pixel_values: torch.Tensor, grid_thw: List[List[int]]) -> torch.Tensor:
         """Reference forward, written the plain way: the block stack, then the merger outputs side by side."""
         taps = self._vc.deepstack_visual_indexes
-        x, attn = self._embed(pixel_values, grid_thw)
+        x, attn = self._embed(pixel_values, grid_thw, prefetch_streamer=False, include_cu_seqlens=False)
         features = []
-        for i, blk in self._blocks():
+        for i, blk in self._blocks(zipscale_fp16=False, already_begun=False):
             x = blk.forward(x, *attn)
             if i in taps:
                 features.append(self.deepstack_merger_list.op_list[taps.index(i)].forward(x))
@@ -367,6 +627,41 @@ class QwenVLVisionMixin:
 
     def encode(self, item: MMItem) -> torch.Tensor:
         return self.visual.forward(item.feature, [item.grid_thw])
+
+    def encode_batch(self, items: list[MMItem], max_batch_patches: int = 32768) -> list[torch.Tensor]:
+        """Batch multiple Qwen-VL image items into a single ViT tower pass (up to ``max_batch_patches``
+        patches per pass) so host-streamed ViT blocks (~823 MB on Qwen4/Flash-Next) cross PCIe ONCE
+        per multi-image batch instead of once per image. Varlen cu_seqlens keeps per-image attention
+        strictly isolated; note that cuBLAS GEMM tiling and ``_MLP_ROWS`` chunk boundaries can differ
+        by <=1 BF16 ULP vs individual encodes, so ``ZIPINFER_MODE=deterministic`` encodes per-image."""
+        if len(items) <= 1:
+            return [self.encode(it) for it in items]
+        merge_sq = self.visual._vc.spatial_merge_size ** 2
+        results: list[torch.Tensor] = []
+        group: list[MMItem] = []
+        group_patches = 0
+
+        def _flush(grp: list[MMItem]) -> None:
+            if len(grp) == 1:
+                results.append(self.visual.forward(grp[0].feature, [grp[0].grid_thw]))
+                return
+            pixels = torch.cat([it.feature for it in grp], dim=0)
+            grids = [it.grid_thw for it in grp]
+            cat_out = self.visual.forward(pixels, grids)
+            row_counts = [int(it.feature.shape[0]) // merge_sq for it in grp]
+            results.extend(torch.split(cat_out, row_counts, dim=0))
+
+        for it in items:
+            n_patches = int(it.feature.shape[0])
+            if group and group_patches + n_patches > max_batch_patches:
+                _flush(group)
+                group = []
+                group_patches = 0
+            group.append(it)
+            group_patches += n_patches
+        if group:
+            _flush(group)
+        return results
 
 
 __all__ = ["Qwen3VLVisionModel", "QwenVLVisionMixin"]

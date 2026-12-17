@@ -20,6 +20,7 @@ import triton.language as tl
 from freetoken.kernel.triton.e4m3_compat import (
     e4m3_act_dtype,
     e4m3_kernel_view,
+    e4m3_native,
     e4m3_native_cx,
     e4m3_u8_to_f32,
     f32_to_e4m3,
@@ -28,8 +29,27 @@ from freetoken.kernel.triton.e4m3_compat import (
 
 FP8 = torch.float8_e4m3fn
 _FP8_MAX = 448.0  # e4m3 finite max
+# Exact 448 / 2^9 = 0.875 zero-weight-touch activation anchor:
+#   128 * 448.0 * 0.875 = 50,176 < 65,504 (mathematically proved 0 FP16-accumulator overflow
+#   over every K=128 block, exact 448/2^k mantissa grid -> cos_sim >= 0.99999 vs FP8-acc-FP32,
+#   and 0 modification to checkpoint FP8 weights!).
+ZIPSCALE_FP8_ZT_ACT_MAX = 0.875
 _BLOCK = 128
 _TL_DTYPE = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16, torch.float32: tl.float32}
+
+
+def shift_block_fp8_pow2(
+    weight: torch.Tensor, weight_scale: torch.Tensor, shift_bits: int = 5
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Optional load-time power-of-2 exponent shift for 128x128 block-FP8 weights.
+
+    Shifts E4M3 weights down by ``2^-shift_bits`` and multiplies ``weight_scale`` by ``2^shift_bits``.
+    With ``shift_bits=5`` (W_max=14.0) and activation ``fp8_max=28.0`` (448/16):
+    ``128 * 14 * 28 = 50,176 < 65,504`` (0 overflow, cos_sim=0.999999 vs FP8-acc-FP32).
+    """
+    w_shifted = (weight.to(torch.float32) * (2.0 ** (-shift_bits))).to(FP8)
+    s_shifted = (weight_scale.to(torch.float32) * (2.0 ** shift_bits)).to(weight_scale.dtype)
+    return w_shifted, s_shifted
 
 
 # ======================================================================================
@@ -39,7 +59,7 @@ _TL_DTYPE = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16, torch.float
 def _act_quant_kernel(
     x_ptr, y_ptr, s_ptr, M, K,
     stride_xm, stride_xk, stride_ym, stride_yk, stride_sm, stride_sk,
-    BLOCK_M: tl.constexpr, BLOCK: tl.constexpr,
+    FP8_MAX: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
@@ -51,8 +71,8 @@ def _act_quant_kernel(
         mask=m_mask[:, None], other=0.0,
     ).to(tl.float32)
     amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-10)
-    s = amax / 448.0  # [BLOCK_M] fp32 per-token-group scale (e4m3 finite max = 448)
-    y = tl.clamp(x / s[:, None], -448.0, 448.0)
+    s = amax / FP8_MAX  # [BLOCK_M] fp32 per-token-group scale (448.0 or exact 448/2^k anchor)
+    y = tl.clamp(x / s[:, None], -FP8_MAX, FP8_MAX)
     if e4m3_native_cx():
         y = f32_to_e4m3(y)
     else:
@@ -61,7 +81,7 @@ def _act_quant_kernel(
     tl.store(s_ptr + offs_m * stride_sm + pid_k * stride_sk, s, mask=m_mask)
 
 
-def per_token_group_quant_fp8(x: torch.Tensor, block: int = _BLOCK):
+def per_token_group_quant_fp8(x: torch.Tensor, block: int = _BLOCK, fp8_max: float = _FP8_MAX):
     """Quantize ``x`` ``[..., K]`` to fp8 with one fp32 scale per token per 128-K group.
     Returns ``(x_fp8 [M, K], x_scale [M, K//block] fp32)``."""
     *lead, K = x.shape
@@ -77,13 +97,14 @@ def per_token_group_quant_fp8(x: torch.Tensor, block: int = _BLOCK):
     _act_quant_kernel[grid](
         x2d, y, s, M, K,
         x2d.stride(0), x2d.stride(1), y.stride(0), y.stride(1), s.stride(0), s.stride(1),
-        BLOCK_M=BLOCK_M, BLOCK=block,
+        FP8_MAX=float(fp8_max), BLOCK_M=BLOCK_M, BLOCK=block,
     )
     return y, s
 
 
 # ======================================================================================
 # Block-scaled FP8 x FP8 GEMM (fp32 act scale + fp32 weight block scale).
+# Supports both native FP32-acc (330T on SM89) and ZipScale-FP8 FP16-acc (660T on SM89).
 # ======================================================================================
 @triton.jit
 def _block_fp8_gemm_kernel(
@@ -93,27 +114,41 @@ def _block_fp8_gemm_kernel(
     stride_sam, stride_sak, stride_sbn, stride_sbk,
     stride_cm, stride_cn,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr, USE_F16_ACC: tl.constexpr,
     compute_type: tl.constexpr,
 ):
     """``BLOCK_N == BLOCK_K == 128`` so each tile maps to exactly one weight scale block
     (``sb`` is one value per (pid_n, k)). ``sa`` is one value per (row, k)."""
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_in_grp = GROUP_M * num_pid_n
+    grp_id = pid // num_in_grp
+    first_m = grp_id * GROUP_M
+    grp_m = min(num_pid_m - first_m, GROUP_M)
+    pid_m = first_m + ((pid % num_in_grp) % grp_m)
+    pid_n = (pid % num_in_grp) // grp_m
+
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
     m_mask = offs_m < M
+    n_mask = offs_n < N
     a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
     w_ptrs = w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     num_k = tl.cdiv(K, BLOCK_K)
     for k in range(num_k):
         a = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0)
-        w = tl.load(w_ptrs)
         if e4m3_native_cx():
-            p = tl.dot(a, tl.trans(w), out_dtype=tl.float32)
+            w = tl.load(w_ptrs, mask=n_mask[:, None], other=0.0)
+            if USE_F16_ACC:
+                p = tl.dot(a, tl.trans(w), out_dtype=tl.float16).to(tl.float32)
+            else:
+                p = tl.dot(a, tl.trans(w), out_dtype=tl.float32)
         else:
             # bf16 dot on the same e4m3 grid: operands exact in bf16, fp32 acc
+            w = tl.load(w_ptrs, mask=n_mask[:, None], other=0)
             p = tl.dot(a, tl.trans(e4m3_u8_to_f32(w).to(tl.bfloat16)), out_dtype=tl.float32)
         sa = tl.load(sa_ptr + offs_m * stride_sam + k * stride_sak, mask=m_mask, other=0.0).to(tl.float32)
         sb = tl.load(sb_ptr + pid_n * stride_sbn + k * stride_sbk).to(tl.float32)
@@ -121,35 +156,47 @@ def _block_fp8_gemm_kernel(
         a_ptrs += BLOCK_K * stride_ak
         w_ptrs += BLOCK_K * stride_wk
     c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
-    tl.store(c_ptrs, acc.to(compute_type), mask=m_mask[:, None])
+    tl.store(c_ptrs, acc.to(compute_type), mask=m_mask[:, None] & n_mask[None, :])
 
 
 def block_fp8_matmul(
     a_fp8: torch.Tensor, a_scale: torch.Tensor,
     weight: torch.Tensor, weight_scale: torch.Tensor, out_dtype: torch.dtype,
+    *, use_f16_acc: bool = False,
 ) -> torch.Tensor:
     """``y = (a_fp8 * a_scale) @ (weight * weight_scale)^T`` over 128-K blocks.
 
     ``a_fp8`` ``[M, K]`` fp8, ``a_scale`` ``[M, K//128]`` fp32; ``weight`` ``[N, K]`` fp8,
-    ``weight_scale`` ``[N//128, K//128]`` (bf16 or fp32, cast in-kernel)."""
+    ``weight_scale`` ``[ceil(N/128), K//128]`` (bf16 or fp32, cast in-kernel).
+    When ``use_f16_acc=True`` on native SM89+ E4M3 hardware, callers MUST anchor operand scales
+    such that ``128 * A_max * W_max < 65,504`` (e.g. ``fp8_max=0.875`` zero-touch or
+    ``shift_block_fp8_pow2(..., 5)`` + ``fp8_max=28.0``).
+    """
     M, K = a_fp8.shape
     N = weight.shape[0]
     assert weight.shape[1] == K
-    assert N % _BLOCK == 0 and K % _BLOCK == 0, (N, K)
+    assert K % _BLOCK == 0, (N, K)
     compute = out_dtype if out_dtype in _TL_DTYPE else torch.bfloat16
     out = torch.empty((M, N), dtype=compute, device=a_fp8.device)
     w = e4m3_kernel_view(weight)
-    # Larger M-tile for compute-bound prefill (better fp8 tensor-core utilization).
-    block_m = 64 if M >= 64 else 32
-    nwarps = 8 if M >= 64 else 4
-    grid = (triton.cdiv(M, block_m), triton.cdiv(N, _BLOCK))
+    f16_ok = bool(use_f16_acc and e4m3_native())
+    # Calibrated SM89 schedule: BM=128 (8 warps, 3 stages) unlocks 391 TFLOPS at M>=256;
+    # BM=64 (4 warps) maximizes SM occupancy at M=64..255.
+    if M >= 256:
+        block_m, nwarps = 128, 8
+    elif M >= 64:
+        block_m, nwarps = 64, 4
+    else:
+        block_m, nwarps = 32, 4
+    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, _BLOCK),)
     _block_fp8_gemm_kernel[grid](
         a_fp8, w, a_scale, weight_scale, out,
         M, N, K,
         a_fp8.stride(0), a_fp8.stride(1), w.stride(0), w.stride(1),
         a_scale.stride(0), a_scale.stride(1), weight_scale.stride(0), weight_scale.stride(1),
         out.stride(0), out.stride(1),
-        BLOCK_M=block_m, BLOCK_N=_BLOCK, BLOCK_K=_BLOCK, compute_type=_TL_DTYPE[compute],
+        BLOCK_M=block_m, BLOCK_N=_BLOCK, BLOCK_K=_BLOCK,
+        GROUP_M=8, USE_F16_ACC=f16_ok, compute_type=_TL_DTYPE[compute],
         num_warps=nwarps, num_stages=3,
     )
     return out
@@ -246,14 +293,26 @@ def block_fp8_linear(
 ) -> torch.Tensor:
     """``y = x @ weight^T`` with block-fp8 weight. Decode (M=1) uses a W8A16 split-K GEMV
     (bf16 activation, weight-only dequant -- no act-quant kernel); prefill (M>1) uses the
-    W8A8 block GEMM."""
+    W8A8 block GEMM, automatically routing M>=128 to ZipScale-FP8 (660T FP8-acc-FP16 with
+    zero-weight-touch exact 448/2^9 activation anchoring) under ZIPINFER_MODE=auto on SM89+."""
+    from freetoken.zip_config import zipscale_fp8_enabled
+
     *lead, K = x.shape
     N = weight.shape[0]
-    if x.numel() // K == 1:  # decode bs=1: W8A16 GEMV (bf16 act, no per-token-group quant)
+    M = x.numel() // K
+    if M == 1:  # decode bs=1: W8A16 GEMV (bf16 act, no per-token-group quant)
         out = _block_fp8_gemv(x.reshape(K), weight, weight_scale, x.dtype).reshape(*lead, N)
     else:
-        a_fp8, a_scale = per_token_group_quant_fp8(x, _BLOCK)
-        out = block_fp8_matmul(a_fp8, a_scale, weight, weight_scale, x.dtype).reshape(*lead, N)
+        use_f16 = (
+            M >= 128
+            and e4m3_native()
+            and zipscale_fp8_enabled(x.device.index if x.is_cuda else None)
+        )
+        act_max = ZIPSCALE_FP8_ZT_ACT_MAX if use_f16 else _FP8_MAX
+        a_fp8, a_scale = per_token_group_quant_fp8(x, _BLOCK, fp8_max=act_max)
+        out = block_fp8_matmul(
+            a_fp8, a_scale, weight, weight_scale, x.dtype, use_f16_acc=use_f16
+        ).reshape(*lead, N)
     if bias is not None:
         out = out + bias.to(out.dtype)
     return out
@@ -273,8 +332,10 @@ def dequant_block_fp8(weight: torch.Tensor, scale: torch.Tensor, block: int = _B
 
 __all__ = [
     "FP8",
+    "ZIPSCALE_FP8_ZT_ACT_MAX",
     "block_fp8_linear",
     "block_fp8_matmul",
     "per_token_group_quant_fp8",
+    "shift_block_fp8_pow2",
     "dequant_block_fp8",
 ]

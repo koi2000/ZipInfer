@@ -1,0 +1,103 @@
+/* ZipInfer Documentation Site — Clean Technical Styling */
+
+.zi-hero {
+  padding: 1.5rem 0 0.75rem 0;
+}
+
+.zi-hero h1 {
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  margin-bottom: 0.4rem;
+}
+
+.zi-subtitle {
+  font-size: 1.08rem;
+  opacity: 0.88;
+  margin-bottom: 1.1rem;
+  max-width: 56rem;
+}
+
+.zi-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 1.25rem;
+}
+
+.zi-cta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  margin: 1.1rem 0 1.5rem 0;
+}
+
+.zi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15.5rem, 1fr));
+  gap: 0.9rem;
+  margin: 1.2rem 0 1.6rem 0;
+}
+
+.zi-card {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.65rem;
+  padding: 0.95rem 1.05rem;
+  background: var(--md-code-bg-color);
+  transition: border-color 0.18s ease, transform 0.18s ease;
+}
+
+.zi-card:hover {
+  border-color: var(--md-accent-fg-color);
+  transform: translateY(-2px);
+}
+
+.zi-card h3 {
+  margin: 0 0 0.35rem 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+}
+
+.zi-card p {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.48;
+  opacity: 0.9;
+}
+
+.zi-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0 1.5rem 0;
+}
+
+.zi-kpi {
+  border-left: 3px solid var(--md-accent-fg-color);
+  background: var(--md-code-bg-color);
+  border-radius: 0 0.5rem 0.5rem 0;
+  padding: 0.7rem 0.9rem;
+}
+
+.zi-kpi-val {
+  font-size: 1.35rem;
+  font-weight: 800;
+  line-height: 1.2;
+}
+
+.zi-kpi-lbl {
+  font-size: 0.78rem;
+  opacity: 0.82;
+  margin-top: 0.2rem;
+}
+
+.md-typeset img {
+  border-radius: 0.45rem;
+}
+
+.md-typeset table:not([class]) {
+  font-size: 0.82rem;
+}
+
+.md-typeset table:not([class]) th {
+  white-space: nowrap;
+}

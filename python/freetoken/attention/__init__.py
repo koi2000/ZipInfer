@@ -68,7 +68,11 @@ def create_trtllm_backend(config: ModelConfig):
 )
 def create_fi_backend(config: ModelConfig):
     from .gqa_zip_tiered import ZipGQAAttnBackend, zip_gqa_kv_enabled
-    if zip_gqa_kv_enabled() and getattr(config, "head_dim", 0) == 256 and getattr(config, "num_kv_heads", 0) == 2:
+    if (
+        zip_gqa_kv_enabled()
+        and getattr(config, "head_dim", 0) == 256
+        and getattr(config, "num_kv_heads", 0) in (2, 4, 8)
+    ):
         return ZipGQAAttnBackend(config)
     from .fi import FlashInferBackend
 

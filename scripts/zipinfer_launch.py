@@ -114,7 +114,20 @@ def build_launch_env(
         full_env["CUDA_HOME"] = cuda_home
         full_env["PATH"] = os.path.join(cuda_home, "bin") + ":" + full_env.get("PATH", "")
 
-    user_tunable_keys = {"FREETOKEN_Q36_ZIP_KV", "FREETOKEN_Q38_ZIP_KV", "FREETOKEN_ZIPMP_MIN_M", "FREETOKEN_ZIPMP_PEEL"}
+    # Scrub stale legacy per-kernel FREETOKEN_* flags so unified ZIPINFER_MODE is authoritative
+    _legacy_scrub = (
+        "FREETOKEN_ZIPMP", "FREETOKEN_ZIPMP_MODE", "FREETOKEN_ZIPMP_MOE",
+        "FREETOKEN_ZIPMP_MOE_SUPERBATCH", "FREETOKEN_ZIPMP_DENSE_ZF",
+        "FREETOKEN_ZIPMP_SWAP", "FREETOKEN_ZIPMP_STREAM_LOAD",
+        "FREETOKEN_Q38_ZIP_DENSE", "FREETOKEN_Q38_ZIP_MEGA", "FREETOKEN_Q36_ZIP_DENSE",
+        "FREETOKEN_Q38_ZIP_BF16_MOE", "FREETOKEN_Q38_LAYER_FIRST_PREFILL",
+        "FREETOKEN_Q36_LAYER_FIRST", "FREETOKEN_Q38_TC_PAGEMAX", "FREETOKEN_Q38_ZIP_ACT",
+        "FREETOKEN_Q38_DECODE_OVERLAP", "FREETOKEN_Q38_VERIFY_OPT",
+    )
+    for k in _legacy_scrub:
+        full_env.pop(k, None)
+
+    user_tunable_keys = {"ZIPINFER_KV_TIER", "FREETOKEN_Q36_ZIP_KV", "FREETOKEN_Q38_ZIP_KV"}
     for k, v in plan_env.items():
         if k in user_tunable_keys and k in full_env and full_env[k].strip() != "":
             continue
@@ -122,10 +135,7 @@ def build_launch_env(
     if no_l2_persist or not enable_l2:
         full_env["FREETOKEN_ZIP_L2_PERSIST"] = "0"
     if deterministic:
-        full_env["FREETOKEN_ZIPMP"] = "1"
-        full_env["FREETOKEN_ZIPMP_MODE"] = "zipdet"
-        full_env["FREETOKEN_ZIPMP_MOE"] = "0"
-        full_env.pop("FREETOKEN_ZIPMP_MOE_SUPERBATCH", None)
+        full_env["ZIPINFER_MODE"] = "deterministic"
     return full_env
 
 

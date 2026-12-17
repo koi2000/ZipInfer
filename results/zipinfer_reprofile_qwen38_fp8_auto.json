@@ -1,0 +1,236 @@
+{
+  "model_tag": "qwen38_fp8",
+  "mode": "auto",
+  "extra_cli": [],
+  "scenes": {
+    "S1": {
+      "prompt_tokens": 3653,
+      "completion_tokens": 128,
+      "ttft_ms": 2214.84,
+      "tpot_ms": 22.925,
+      "decode_tok_s": 43.62,
+      "vmm_hit_pct": 57.86,
+      "telemetry": {
+        "vmm_switches_in_scene": 0,
+        "layer_first_log_hits": 0,
+        "warnings": [],
+        "moe_hit_pct": 40.37,
+        "moe_miss_per_layer": 6.26,
+        "moe_fetch_per_layer": 0.59,
+        "moe_cpu_per_layer": 5.68
+      },
+      "gpu": {
+        "n_samples": 18,
+        "mean_power_w": 163.4,
+        "peak_power_w": 230.1,
+        "mean_sm_mhz": 2750.0,
+        "min_sm_mhz": 2520.0,
+        "peak_vram_mib": 22693,
+        "mean_gpu_util": 87.4,
+        "sw_power_cap_pct": 0.0
+      },
+      "diagnosis": {
+        "bottleneck": "CPU-Offload / Host-DDR Bound + VRAM-Slot-Starvation",
+        "est_offload_ms": 12.06,
+        "est_gpu_hbm_ms": 10.86,
+        "offload_share_pct": 52.6,
+        "slot_residency_pct": 9.6
+      }
+    },
+    "S2": {
+      "avg_prompt_tokens": 3779.0,
+      "avg_ttft_ms": 4348.59,
+      "tpot_ms": 29.803,
+      "decode_tok_s_per_req": 33.55,
+      "agg_decode_tok_s": 134.2,
+      "telemetry": {
+        "vmm_switches_in_scene": 3,
+        "layer_first_log_hits": 0,
+        "warnings": [],
+        "moe_hit_pct": 54.03,
+        "moe_miss_per_layer": 7.42,
+        "moe_fetch_per_layer": 0.81,
+        "moe_cpu_per_layer": 6.61
+      },
+      "gpu": {
+        "n_samples": 42,
+        "mean_power_w": 176.5,
+        "peak_power_w": 231.4,
+        "mean_sm_mhz": 2760.0,
+        "min_sm_mhz": 2760.0,
+        "peak_vram_mib": 23911,
+        "mean_gpu_util": 93.5,
+        "sw_power_cap_pct": 0.0
+      },
+      "diagnosis": {
+        "bottleneck": "CPU-Offload / Host-DDR Bound (Unique-Expert Fan-out)",
+        "est_cpu_ms": 14.04,
+        "cpu_share_pct": 47.1
+      }
+    },
+    "S3": {
+      "512": {
+        "prompt_tokens": 465,
+        "ttft_ms": 878.95,
+        "prefill_tok_s": 529.0,
+        "tpot_ms": 24.084
+      },
+      "2K": {
+        "prompt_tokens": 1791,
+        "ttft_ms": 1474.15,
+        "prefill_tok_s": 1214.9,
+        "tpot_ms": 24.332
+      },
+      "7K": {
+        "prompt_tokens": 6268,
+        "ttft_ms": 4472.2,
+        "prefill_tok_s": 1401.5,
+        "tpot_ms": 24.212
+      },
+      "gpu": {
+        "n_samples": 27,
+        "mean_power_w": 151.6,
+        "peak_power_w": 228.9,
+        "mean_sm_mhz": 2760.0,
+        "min_sm_mhz": 2760.0,
+        "peak_vram_mib": 23911,
+        "mean_gpu_util": 95.7,
+        "sw_power_cap_pct": 0.0
+      },
+      "telemetry": {
+        "vmm_switches_in_scene": 1,
+        "layer_first_log_hits": 0,
+        "warnings": [],
+        "moe_hit_pct": 48.1,
+        "moe_miss_per_layer": 7.07,
+        "moe_fetch_per_layer": 0.79,
+        "moe_cpu_per_layer": 6.29
+      },
+      "diagnosis": {
+        "bottleneck": "PCIe-H2D Bound (Full-Layer Weight Stream on Cold Short Prefill)",
+        "full_weight_gb": 113.1,
+        "est_pcie_share_512_pct": 95.0
+      }
+    },
+    "S4": {
+      "32K": {
+        "prompt_tokens": 27886,
+        "ttft_ms": 4877.13,
+        "prefill_tok_s": 5717.7,
+        "tpot_ms": 23.289,
+        "decode_tok_s": 42.94,
+        "vram_peak_mib": 23911,
+        "sw_power_cap_pct": 27.3,
+        "mean_power_w": 288.4,
+        "mean_sm_mhz": 2747.0,
+        "vmm_switches": 7,
+        "graph_recapture": 0,
+        "active_moe_slots": 2278,
+        "vram_kv_pages": 440,
+        "host_kv_pages": 436,
+        "telemetry": {
+          "vmm_switches_in_scene": 4,
+          "layer_first_log_hits": 2,
+          "warnings": [],
+          "moe_hit_pct": 39.0,
+          "moe_miss_per_layer": 6.1,
+          "moe_fetch_per_layer": 0.6,
+          "moe_cpu_per_layer": 5.5
+        }
+      },
+      "128K": {
+        "prompt_tokens": 117330,
+        "ttft_ms": 14697.01,
+        "prefill_tok_s": 7983.3,
+        "tpot_ms": 24.469,
+        "decode_tok_s": 40.87,
+        "vram_peak_mib": 24079,
+        "sw_power_cap_pct": 64.3,
+        "mean_power_w": 376.4,
+        "mean_sm_mhz": 2709.0,
+        "vmm_switches": 13,
+        "graph_recapture": 0,
+        "active_moe_slots": 1950,
+        "vram_kv_pages": 1849,
+        "host_kv_pages": 0,
+        "telemetry": {
+          "vmm_switches_in_scene": 6,
+          "layer_first_log_hits": 1,
+          "warnings": [],
+          "moe_hit_pct": 31.3,
+          "moe_miss_per_layer": 6.87,
+          "moe_fetch_per_layer": 0.75,
+          "moe_cpu_per_layer": 6.12
+        }
+      },
+      "diagnosis": {
+        "bottleneck": "GPU-Compute / Act-PCIe",
+        "chunks_C": 15,
+        "layer_first_detected": true,
+        "est_pcie_share_pct": 30.2,
+        "amdahl_layer_first_speedup": 1.0
+      }
+    },
+    "S5": {
+      "turn0_prompt_tokens": 11049,
+      "turn0_cold_ttft_ms": 4616.6,
+      "turn1_prompt_tokens": 11114,
+      "turn1_cached_tokens": 11072,
+      "turn1_cache_hit_pct": 99.6,
+      "turn1_delta_ttft_ms": 344.12,
+      "mm_1img": {
+        "prompt_tokens": 900,
+        "ttft_ms": 1223.64,
+        "tpot_ms": 22.402
+      },
+      "mm_3img": {
+        "prompt_tokens": 2664,
+        "ttft_ms": 1987.49,
+        "tpot_ms": 22.869
+      },
+      "telemetry": {
+        "vmm_switches_in_scene": 7,
+        "layer_first_log_hits": 2,
+        "warnings": [],
+        "moe_hit_pct": 42.6,
+        "moe_miss_per_layer": 5.74,
+        "moe_fetch_per_layer": 0.54,
+        "moe_cpu_per_layer": 5.21
+      },
+      "diagnosis": {
+        "bottleneck": "Balanced Radix Delta + ViT Stream",
+        "radix_speedup": 13.42,
+        "vit_1img_ttft_ms": 1223.64,
+        "vit_3img_ttft_ms": 1987.49
+      }
+    },
+    "S6": {
+      "decode_tokens": 200,
+      "burst_prompt_tokens": 3842,
+      "burst_ttft_ms": 2083.5,
+      "baseline_p50_itl_ms": 21.49,
+      "burst_p95_itl_ms": 2124.93,
+      "burst_p99_itl_ms": 2124.93,
+      "slo_le_30ms_pct": 91.8,
+      "diagnosis": {
+        "bottleneck": "Mixed P+D Contention / Prefill Stall (SLO > 30ms)",
+        "p99_over_p50": 98.88
+      }
+    }
+  },
+  "meta": {
+    "model_id": "Qwen3.8-Flash-Next-FP8",
+    "is_fp8": true,
+    "num_layers": 48,
+    "num_experts": 512,
+    "hidden_size": 2560,
+    "inter_size": 640,
+    "expert_mib": 4.711,
+    "moe_cache_slots": 2360,
+    "vmm_pool": "10.90 GiB",
+    "min_moe_slots": 1180,
+    "boot_s": 92.71,
+    "vram_idle_mib": 21761,
+    "cuda_graph_skips": 0
+  }
+}

@@ -13,8 +13,8 @@ HEADS, KV_HEADS, HEAD_DIM, WINDOW = 8, 2, 128, 2048
 RING = WINDOW + 64
 
 
-def _ref_ring_attention(q, ring_k, ring_v, layer, rows, starts, block, scale):
-    """Gather every position a block query may see, then an explicit-mask softmax: non-causal over the block, a window behind it, nothing before position 0."""
+def _ref_ring_attention(q, ring_k, ring_v, layer, rows, starts, block, scale, *, is_causal: bool = False):
+    """Gather every position a block query may see, then an explicit-mask softmax: non-causal or causal over the block, a window behind it, nothing before position 0."""
     group, n = HEADS // KV_HEADS, WINDOW - 1 + block
     t = torch.arange(n, device=DEV)
     j = torch.arange(block, device=DEV)
@@ -26,15 +26,18 @@ def _ref_ring_attention(q, ring_k, ring_v, layer, rows, starts, block, scale):
         qb = q[b * block : (b + 1) * block].float().view(block, HEADS, HEAD_DIM)
         scores = torch.einsum("jhd,nhd->jhn", qb, k) * scale
         keep = (t[None, :] >= j[:, None]) & (pos >= 0)[None, :]
+        if is_causal:
+            keep = keep & (pos[None, :] <= (starts[b] + j)[:, None])
         probs = torch.softmax(scores.masked_fill(~keep[:, None, :], float("-inf")), dim=-1)
         outs.append(torch.einsum("jhn,nhd->jhd", probs, v).reshape(block, HEADS * HEAD_DIM))
     return torch.cat(outs)
 
 
+@pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize("block", [4, 8])
-@pytest.mark.parametrize("starts, rows", [([5000, 3], [2, 0]), ([10, 2500], [1, 2]), ([70000], [0])])
-def test_ring_attention_matches_gathered_reference(block, starts, rows):
-    """Sequences shorter than the window, wrapped rings and a block at the very start all see the same keys as the reference."""
+@pytest.mark.parametrize("starts, rows", [([5000, 3], [2, 0]), ([10, 2500], [1, 2]), ([70000], [0]), ([0, 2050], [0, 1])])
+def test_ring_attention_matches_gathered_reference(block, starts, rows, is_causal):
+    """Sequences shorter than the window, wrapped rings and a block at the very start all see the same keys as the reference (both non-causal and causal)."""
     from freetoken.kernel.triton.dflash import ring_attention, ring_attention_workspace
 
     torch.manual_seed(0)
@@ -51,11 +54,51 @@ def test_ring_attention_matches_gathered_reference(block, starts, rows):
     q = torch.randn(len(starts) * block, HEADS * HEAD_DIM, device=DEV, dtype=torch.bfloat16)
     scale = HEAD_DIM**-0.5
 
-    got = ring_attention(q, ring_k, ring_v, 1, rows_t, starts_t, WINDOW, scale, workspace)
-    want = _ref_ring_attention(q, ring_k, ring_v, 1, rows_t, starts_t, block, scale)
+    got = ring_attention(q, ring_k, ring_v, 1, rows_t, starts_t, WINDOW, scale, workspace, is_causal=is_causal)
+    want = _ref_ring_attention(q, ring_k, ring_v, 1, rows_t, starts_t, block, scale, is_causal=is_causal)
 
     assert got.dtype == q.dtype
     torch.testing.assert_close(got.float(), want, atol=1e-2, rtol=1e-2)
+
+    # CUDA Graph capture & replay bit-exactness for both causal & non-causal
+    g = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream(device=DEV)
+    with torch.cuda.stream(stream):
+        _ = ring_attention(q, ring_k, ring_v, 1, rows_t, starts_t, WINDOW, scale, workspace, is_causal=is_causal)
+    stream.synchronize()
+    with torch.cuda.graph(g, stream=stream):
+        got_g = ring_attention(q, ring_k, ring_v, 1, rows_t, starts_t, WINDOW, scale, workspace, is_causal=is_causal)
+    stream.synchronize()
+    g.replay()
+    torch.cuda.synchronize(DEV)
+    assert torch.equal(got_g, got)
+
+
+@pytest.mark.parametrize("block", [4, 8])
+@pytest.mark.parametrize("starts, rows", [([0, 2050], [0, 1]), ([5000, 32768], [2, 0])])
+def test_ring_attention_causal_zero_future_leak(block, starts, rows):
+    """With is_causal=True, corrupting future block slots [start+j+1..start+block-1] with 1e4 must leave query j 0-ULP bit-exact."""
+    from freetoken.kernel.triton.dflash import ring_attention, ring_attention_workspace
+
+    torch.manual_seed(7)
+    layers, num_rows = 2, 3
+    ring_k = torch.randn(layers, num_rows, RING, KV_HEADS, HEAD_DIM, device=DEV, dtype=torch.bfloat16)
+    ring_v = torch.randn_like(ring_k)
+    workspace = ring_attention_workspace(num_rows, block, HEADS, KV_HEADS, HEAD_DIM, RING, DEV)
+    starts_t, rows_t = torch.tensor(starts, device=DEV), torch.tensor(rows, device=DEV)
+    q = torch.randn(len(starts) * block, HEADS * HEAD_DIM, device=DEV, dtype=torch.bfloat16)
+    scale = HEAD_DIM**-0.5
+
+    ref_out = ring_attention(q, ring_k, ring_v, 1, rows_t, starts_t, WINDOW, scale, workspace, is_causal=True)
+    # Corrupt the last block position (start + block - 1) with huge values: queries j < block-1 must be 100% untouched!
+    ring_v_corrupt = ring_v.clone()
+    for b, start in enumerate(starts):
+        ring_v_corrupt[1, rows[b], (start + block - 1) % RING] = 1e4
+    got_out = ring_attention(q, ring_k, ring_v_corrupt, 1, rows_t, starts_t, WINDOW, scale, workspace, is_causal=True)
+    for b in range(len(starts)):
+        assert torch.equal(got_out[b * block : b * block + block - 1], ref_out[b * block : b * block + block - 1])
+        # While query j == block - 1 MUST observe the change
+        assert not torch.equal(got_out[b * block + block - 1], ref_out[b * block + block - 1])
 
 
 def test_selector_walk_never_draws_a_zero_q_candidate():

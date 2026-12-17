@@ -22,10 +22,11 @@ from freetoken.core import get_global_ctx
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, VocabParallelEmbedding
 from freetoken.models.blocks import BaseLLMModel
 from freetoken.utils import nvtx_annotate
+from freetoken.zip_config import zipinfer_active
 
 from .attention import Qwen4ExpAttention
 from .config import PLE_NGRAM_STATE
-from .hc import GatedResidual
+from .hc import GatedResidual, GroupedPlusOneRMSNorm
 from .moe import Qwen4ExpMoE
 from .ple import PLELayer
 from freetoken.models.blocks import embed_input_ids
@@ -74,18 +75,70 @@ class Qwen4ExpDecoderLayer(BaseOP):
             PLELayer(config, layer_id, prefix=f"{prefix}.ple") if layer_id in config.qwen4_args.ple_layer_ids else None
         )
 
-    @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
-    def forward(self, hidden: torch.Tensor, batch: Batch) -> torch.Tensor:
+    def _forward_impl(
+        self,
+        hidden: torch.Tensor,
+        batch: Batch,
+        *,
+        attn_rn: torch.Tensor | None = None,
+        next_norm: GroupedPlusOneRMSNorm | None = None,
+        use_fusion: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.ple is not None:
             hidden = hidden + self.ple.forward(hidden, batch)
-        block_input, inject = self.attn_hyper_connection.mix(hidden)
+            attn_rn = None
+        if attn_rn is not None:
+            block_input, inject = self.attn_hyper_connection.mix_from_normed(attn_rn)
+        else:
+            block_input, inject = self.attn_hyper_connection.mix(hidden)
         if self._is_linear:
             block_output = self.linear_attn.forward(block_input)
         else:
             block_output = self.self_attn.forward(block_input, batch)
-        hidden = self.attn_hyper_connection.combine(hidden, block_output, inject)
-        block_input, inject = self.mlp_hyper_connection.mix(hidden)
-        return self.mlp_hyper_connection.combine(hidden, self.mlp.forward(block_input), inject)
+        if use_fusion:
+            hidden, mlp_rn = self.attn_hyper_connection.combine_and_rmsnorm(
+                hidden, block_output, inject, self.mlp_hyper_connection.hc_norm
+            )
+            block_input, inject = self.mlp_hyper_connection.mix_from_normed(mlp_rn)
+        else:
+            hidden = self.attn_hyper_connection.combine(hidden, block_output, inject)
+            block_input, inject = self.mlp_hyper_connection.mix(hidden)
+        mlp_output = self.mlp.forward(block_input)
+        if use_fusion and next_norm is not None:
+            return self.mlp_hyper_connection.combine_and_rmsnorm(hidden, mlp_output, inject, next_norm)
+        return self.mlp_hyper_connection.combine(hidden, mlp_output, inject), None
+
+    @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
+    def forward(self, hidden: torch.Tensor, batch: Batch) -> torch.Tensor:
+        return self._forward_impl(
+            hidden, batch, use_fusion=hidden.is_cuda and zipinfer_active()
+        )[0]
+
+    @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
+    def forward_fused(
+        self,
+        hidden: torch.Tensor,
+        batch: Batch,
+        *,
+        attn_rn: torch.Tensor | None = None,
+        next_norm: GroupedPlusOneRMSNorm | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run one decoder layer with fused combine+RMSNorm, optionally reusing ``attn_rn``
+        from the previous layer and pre-normalizing for ``next_norm``."""
+        return self._forward_impl(
+            hidden, batch, attn_rn=attn_rn, next_norm=next_norm, use_fusion=True
+        )
+
+
+def _can_use_fused_layer(layer: Qwen4ExpDecoderLayer, hidden: torch.Tensor, batch: Batch) -> bool:
+    """True unless ``layer.forward`` was patched for an active decode megakernel or custom hook."""
+    fn = getattr(layer.forward, "__func__", None)
+    if fn is Qwen4ExpDecoderLayer.forward:
+        return True
+    # zip_mega_q38 hooks layer.forward strictly for T==1 decode and delegates all other calls to orig_forward.
+    if fn is not None and fn.__name__ in ("_gdn_layer_forward", "_qsa_layer_forward"):
+        return hidden.shape[0] != 1 or getattr(batch, "phase", None) != "decode"
+    return False
 
 
 class Qwen4ExpModel(BaseOP):
@@ -124,8 +177,29 @@ class Qwen4ExpModel(BaseOP):
                 ple.start_prefetch(batch, meta)
         features = batch.features
         wanted = features.wanted_layers if features is not None else ()
-        for i, layer in enumerate(self.layers.op_list):
-            hidden = layer.forward(hidden, batch)
+        use_gr_fusion = hidden.is_cuda and zipinfer_active()
+        layers = self.layers.op_list
+        num_layers = len(layers)
+        fhc = self.hyper_connection_mixer
+        fhc_patched = getattr(fhc.mix, "__func__", None) is not GatedResidual.mix
+        fuse_final_mixer = use_gr_fusion and not (fhc_patched and hidden.shape[0] == 1)
+
+        next_rn: torch.Tensor | None = None
+        for i, layer in enumerate(layers):
+            if use_gr_fusion and _can_use_fused_layer(layer, hidden, batch):
+                next_norm: GroupedPlusOneRMSNorm | None = None
+                if i + 1 < num_layers:
+                    nxt = layers[i + 1]
+                    if nxt.ple is None and _can_use_fused_layer(nxt, hidden, batch):
+                        next_norm = nxt.attn_hyper_connection.hc_norm
+                elif fuse_final_mixer:
+                    next_norm = fhc.hc_norm
+                hidden, next_rn = layer.forward_fused(
+                    hidden, batch, attn_rn=next_rn, next_norm=next_norm
+                )
+            else:
+                hidden = layer.forward(hidden, batch)
+                next_rn = None
             if i in wanted:
                 features.layer_output(i, hidden, num_streams=self.hc_count)
         if meta is not None and meta.is_verify:
@@ -138,7 +212,9 @@ class Qwen4ExpModel(BaseOP):
         if features is not None:
             # a draft reads the residual streams before the final mix
             features.final_hidden(hidden)
-        return self.hyper_connection_mixer.mix(hidden)[0]
+        if next_rn is not None:
+            return fhc.mix_from_normed(next_rn)[0]
+        return fhc.mix(hidden)[0]
 
 
 class Qwen4ExpForCausalLM(BaseLLMModel):

@@ -1,6 +1,6 @@
 """Triton kernels for Qwen3.8-Flash-Next QSA sparse attention."""
 
-from .attend import qsa_sparse_paged_attention
+from .attend import qsa_sparse_paged_attention, qsa_sparse_paged_attention_qb4
 from .compress import qsa_compress_groups, qsa_index_norm_rope, qsa_store_rows
 from .expand import expand_qsa_block_indices
 from .score import qsa_mqa_paged
@@ -14,5 +14,6 @@ __all__ = [
     "qsa_index_norm_rope",
     "qsa_mqa_paged",
     "qsa_sparse_paged_attention",
+    "qsa_sparse_paged_attention_qb4",
     "qsa_store_rows",
 ]

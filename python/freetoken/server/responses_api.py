@@ -31,6 +31,9 @@ from openai.types.responses import (
     ResponseContentPartAddedEvent,
     ResponseContentPartDoneEvent,
     ResponseCreatedEvent,
+    ResponseCustomToolCall,
+    ResponseCustomToolCallInputDeltaEvent,
+    ResponseCustomToolCallInputDoneEvent,
     ResponseError,
     ResponseFailedEvent,
     ResponseFunctionCallArgumentsDeltaEvent,
@@ -49,6 +52,7 @@ from openai.types.responses import (
     ResponseTextDoneEvent,
 )
 from openai.types.responses.response import IncompleteDetails
+from openai.types.responses.response_output_item import LocalShellCall, LocalShellCallAction
 from openai.types.responses.response_reasoning_item import Content as ReasoningTextContent
 from openai.types.responses.response_usage import (
     InputTokensDetails,
@@ -186,7 +190,11 @@ async def handle_responses(
         )
         if request is not None:
             events = state.stream_with_cancellation(events, request, uid)
-        return StreamingResponse(events, media_type="text/event-stream")
+        return StreamingResponse(
+            events,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     try:
         result = await generate_full(uid, spec, state, source="/v1/responses")
@@ -231,6 +239,7 @@ def convert_responses_to_genspec(
                 else:
                     other.append(m)
         other = _merge_assistant_run(other)
+        other = _coalesce_tool_images(other)
 
     messages: list[dict[str, Any]] = []
     system_text = "\n\n".join(t for t in system_texts if t)
@@ -244,8 +253,14 @@ def convert_responses_to_genspec(
     tc = req.tool_choice
     if isinstance(tc, str):
         disabled = tc == "none"
-    elif isinstance(tc, dict) and tc.get("type") == "function":
-        selected = tc.get("name") or (tc.get("function") or {}).get("name")
+    elif isinstance(tc, dict):
+        tc_type = tc.get("type")
+        if tc_type == "function":
+            selected = tc.get("name") or (tc.get("function") or {}).get("name")
+        elif tc_type == "custom":
+            selected = tc.get("name")
+        elif tc_type in ("local_shell", "shell"):
+            selected = "local_shell"
     if disabled:
         template_tools, parser_tools = None, None
     else:
@@ -287,6 +302,7 @@ def _convert_input_item(item: dict[str, Any]) -> list[dict[str, Any]]:
         return [
             {
                 "role": "assistant",
+                "content": "",
                 "tool_calls": [
                     {
                         "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:8]}",
@@ -299,23 +315,61 @@ def _convert_input_item(item: dict[str, Any]) -> list[dict[str, Any]]:
                 ],
             }
         ]
-    if itype == "function_call_output":
+    if itype == "custom_tool_call":
+        return [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:8]}",
+                        "type": "function",
+                        "function": {
+                            "name": item.get("name", ""),
+                            "arguments": json.dumps({"input": item.get("input") or ""}),
+                        },
+                    }
+                ],
+            }
+        ]
+    if itype == "local_shell_call":
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        return [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:8]}",
+                        "type": "function",
+                        "function": {
+                            "name": "local_shell",
+                            "arguments": json.dumps(action),
+                        },
+                    }
+                ],
+            }
+        ]
+    if itype in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
         output = item.get("output")
         content = _input_content(output) if isinstance(output, list) else _stringify(output)
         tool_msg = {"role": "tool", "tool_call_id": item.get("call_id", ""), "content": content}
-        if isinstance(content, str):
-            return [tool_msg]
-        # Chat templates render tool messages as text, so the images ride on a user turn after the tool message (the Anthropic path does the same).
-        tool_msg["content"] = "".join(p["text"] for p in content if p["type"] == "text")
-        return [tool_msg, {"role": "user", "content": [p for p in content if p["type"] == "image"]}]
+        return [tool_msg]
     if itype == "reasoning":
-        # Folded into its assistant turn by _merge_assistant_run; summary-only /
-        # encrypted items carry no recoverable text.
+        # Folded into its assistant turn by _merge_assistant_run. Fall back to summary text
+        # only for unencrypted reasoning items (encrypted_content items are opaque OpenAI blobs
+        # that cannot be meaningfully replayed as raw reasoning_content).
         text = "".join(
             c.get("text") or ""
             for c in (item.get("content") or [])
             if isinstance(c, dict) and c.get("type") == "reasoning_text"
         )
+        if not text and not item.get("encrypted_content"):
+            text = "\n".join(
+                s.get("text") or ""
+                for s in (item.get("summary") or [])
+                if isinstance(s, dict) and s.get("text")
+            )
         if text:
             return [{"role": "assistant", "reasoning_content": text}]
         return []
@@ -399,25 +453,155 @@ def _stringify(value: Any) -> str:
     return str(value)
 
 
+def _custom_tool_names(tools: list[dict[str, Any]] | None) -> set[str]:
+    names: set[str] = set()
+    for tool in (tools or []):
+        if isinstance(tool, dict) and tool.get("type") == "custom" and tool.get("name"):
+            names.add(str(tool["name"]))
+    return names
+
+
+def _unpack_custom_input(args: str) -> str:
+    if not args:
+        return ""
+    try:
+        parsed = json.loads(args)
+        if isinstance(parsed, dict) and "input" in parsed and isinstance(parsed["input"], str):
+            return parsed["input"]
+    except (json.JSONDecodeError, ValueError):
+        pass
+    return args
+
+
+def _coalesce_tool_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Lift multimodal images from contiguous ``role: 'tool'`` outputs into ONE follow-up
+    ``role: 'user'`` turn so parallel tool outputs never interleave ``tool, user, tool, user``."""
+    out: list[dict[str, Any]] = []
+    pending_images: list[dict[str, Any]] = []
+    for m in messages:
+        content = m.get("content")
+        if m.get("role") == "tool":
+            if isinstance(content, list):
+                images = [p for p in content if isinstance(p, dict) and p.get("type") == "image"]
+                text = "".join(p.get("text") or "" for p in content if isinstance(p, dict) and p.get("type") == "text")
+                tool_copy = dict(m)
+                tool_copy["content"] = text
+                out.append(tool_copy)
+                if images:
+                    pending_images.extend(images)
+                continue
+            out.append(m)
+            continue
+        if pending_images:
+            out.append({"role": "user", "content": pending_images})
+            pending_images = []
+        out.append(m)
+    if pending_images:
+        out.append({"role": "user", "content": pending_images})
+    return out
+
+
+def _has_local_shell_tool(tools: list[dict[str, Any]] | None) -> bool:
+    return any(isinstance(t, dict) and t.get("type") == "local_shell" for t in (tools or []))
+
+
+def _unpack_local_shell_action(args: str) -> LocalShellCallAction:
+    """Parse tool arguments into a Responses ``LocalShellCallAction(type='exec', ...)``."""
+    parsed: dict[str, Any] = {}
+    if args:
+        try:
+            obj = json.loads(args)
+            if isinstance(obj, dict):
+                parsed = obj
+        except (json.JSONDecodeError, ValueError):
+            parsed = {"command": ["bash", "-lc", args]}
+    cmd_raw = parsed.get("command")
+    if isinstance(cmd_raw, list):
+        cmd = [str(c) for c in cmd_raw]
+    elif isinstance(cmd_raw, str) and cmd_raw:
+        cmd = ["bash", "-lc", cmd_raw]
+    else:
+        cmd = []
+    env_raw = parsed.get("env")
+    env = {str(k): str(v) for k, v in env_raw.items()} if isinstance(env_raw, dict) else {}
+    timeout_raw = parsed.get("timeout_ms")
+    timeout_ms = int(timeout_raw) if isinstance(timeout_raw, (int, float)) else None
+    wd = parsed.get("working_directory")
+    return LocalShellCallAction(
+        type="exec",
+        command=cmd,
+        env=env,
+        timeout_ms=timeout_ms,
+        working_directory=str(wd) if isinstance(wd, str) and wd else None,
+        user=str(parsed["user"]) if isinstance(parsed.get("user"), str) and parsed["user"] else None,
+    )
+
+
 def _convert_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
     if not tools:
         return None
     converted: list[dict[str, Any]] = []
     for tool in tools:
-        if tool.get("type") not in (None, "function"):
-            # Built-in tools (web_search, code_interpreter, ...) are unsupported; skip.
-            continue
-        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-        converted.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": fn.get("name", ""),
-                    "description": fn.get("description"),
-                    "parameters": fn.get("parameters") or {"type": "object"},
-                },
-            }
-        )
+        ttype = tool.get("type")
+        if ttype in (None, "function"):
+            fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+            converted.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": fn.get("name", ""),
+                        "description": fn.get("description"),
+                        "parameters": fn.get("parameters") or {"type": "object"},
+                    },
+                }
+            )
+        elif ttype == "custom" and tool.get("name"):
+            # Codex CLI sends freeform tools (e.g. `apply_patch`) as type="custom".
+            # Map to a single-field function schema for the chat template and unwrap
+            # back to ResponseCustomToolCall on output.
+            fmt = tool.get("format") if isinstance(tool.get("format"), dict) else {}
+            fmt_hint = fmt.get("definition") or fmt.get("syntax") or ""
+            desc = tool.get("description") or f"Freeform tool {tool['name']}"
+            if fmt_hint:
+                desc = f"{desc}\nFormat: {fmt_hint}"
+            converted.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": str(tool["name"]),
+                        "description": desc,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "input": {
+                                    "type": "string",
+                                    "description": "Raw freeform input string for this tool.",
+                                }
+                            },
+                            "required": ["input"],
+                        },
+                    },
+                }
+            )
+        elif ttype == "local_shell":
+            converted.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "local_shell",
+                        "description": "Execute a shell command in the local workspace.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "command": {"type": "array", "items": {"type": "string"}},
+                                "working_directory": {"type": "string"},
+                                "timeout_ms": {"type": "integer"},
+                            },
+                            "required": ["command"],
+                        },
+                    },
+                }
+            )
     return converted or None
 
 
@@ -455,17 +639,41 @@ def build_responses_response(
                 content=[ResponseOutputText(type="output_text", text=result.content, annotations=[])],
             )
         )
+    custom_names = _custom_tool_names(req.tools)
+    has_local_shell = _has_local_shell_tool(req.tools)
     for call in result.tool_calls:
-        output.append(
-            ResponseFunctionToolCall(
-                type="function_call",
-                id=f"fc_{uuid.uuid4().hex}",
-                call_id=f"call_{uuid.uuid4().hex[:24]}",
-                name=call.name or "",
-                arguments=call.parameters or "",
-                status="completed",
+        cname = call.name or ""
+        if cname in custom_names:
+            output.append(
+                ResponseCustomToolCall(
+                    type="custom_tool_call",
+                    id=f"ctc_{uuid.uuid4().hex}",
+                    call_id=f"call_{uuid.uuid4().hex[:24]}",
+                    name=cname,
+                    input=_unpack_custom_input(call.parameters or ""),
+                )
             )
-        )
+        elif has_local_shell and cname == "local_shell":
+            output.append(
+                LocalShellCall(
+                    type="local_shell_call",
+                    id=f"lsc_{uuid.uuid4().hex}",
+                    call_id=f"call_{uuid.uuid4().hex[:24]}",
+                    action=_unpack_local_shell_action(call.parameters or ""),
+                    status=item_status,
+                )
+            )
+        else:
+            output.append(
+                ResponseFunctionToolCall(
+                    type="function_call",
+                    id=f"fc_{uuid.uuid4().hex}",
+                    call_id=f"call_{uuid.uuid4().hex[:24]}",
+                    name=cname,
+                    arguments=call.parameters or "",
+                    status=item_status,
+                )
+            )
 
     return _response_obj(
         response_id, created, req.model, output,
@@ -473,16 +681,34 @@ def build_responses_response(
         usage=_usage(
             result.prompt_tokens, result.completion_tokens,
             result.cached_tokens if cache_report else 0,
+            reasoning_tokens=result.reasoning_tokens,
         ),
         incomplete_reason="max_output_tokens" if truncated else None,
         timings=timings_block(state, result.timings),
+        parallel_tool_calls=True if req.parallel_tool_calls is None else bool(req.parallel_tool_calls),
+        tool_choice=req.tool_choice if req.tool_choice is not None else "auto",
     )
+
+
+def _normalize_tool_choice(tool_choice: Any) -> Any:
+    if isinstance(tool_choice, str) and tool_choice in ("none", "auto", "required"):
+        return tool_choice
+    if isinstance(tool_choice, dict):
+        tc_type = tool_choice.get("type")
+        if tc_type == "function" and tool_choice.get("name"):
+            return {"type": "function", "name": str(tool_choice["name"])}
+        if tc_type == "custom" and tool_choice.get("name"):
+            return {"type": "custom", "name": str(tool_choice["name"])}
+        if tc_type in ("local_shell", "shell"):
+            return {"type": "shell"}
+    return "auto"
 
 
 def _response_obj(
     response_id: str, created: int, model: str, output: list[Any],
     *, status: str, usage: ResponseUsage | None, error: ResponseError | None = None,
     incomplete_reason: str | None = None, timings: dict[str, Any] | None = None,
+    parallel_tool_calls: bool = True, tool_choice: Any = "auto",
 ) -> Response:
     # Response allows extra fields, so timings rides along without forking the schema.
     extra: dict[str, Any] = {"timings": timings} if timings is not None else {}
@@ -496,14 +722,19 @@ def _response_obj(
         usage=usage,
         error=error,
         incomplete_details=IncompleteDetails(reason=incomplete_reason) if incomplete_reason else None,
-        parallel_tool_calls=True,
-        tool_choice="auto",
+        parallel_tool_calls=parallel_tool_calls,
+        tool_choice=_normalize_tool_choice(tool_choice),
         tools=[],
         **extra,
     )
 
 
-def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> ResponseUsage:
+def _usage(
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int = 0,
+    reasoning_tokens: int = 0,
+) -> ResponseUsage:
     # input_tokens stays inclusive of the cached prefix (OpenAI semantics);
     # cached_tokens is nonzero only under --enable-cache-report.
     return ResponseUsage(
@@ -511,7 +742,7 @@ def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -
         output_tokens=completion_tokens,
         total_tokens=prompt_tokens + completion_tokens,
         input_tokens_details=InputTokensDetails(cached_tokens=cached_tokens, cache_write_tokens=0),
-        output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
+        output_tokens_details=OutputTokensDetails(reasoning_tokens=max(0, int(reasoning_tokens))),
     )
 
 
@@ -541,7 +772,12 @@ async def responses_stream_generator(
         return _response_obj(
             response_id, created, req.model, output,
             status=status, usage=usage, incomplete_reason=incomplete_reason,
+            parallel_tool_calls=True if req.parallel_tool_calls is None else bool(req.parallel_tool_calls),
+            tool_choice=req.tool_choice if req.tool_choice is not None else "auto",
         )
+
+    custom_names = _custom_tool_names(req.tools)
+    has_local_shell = _has_local_shell_tool(req.tools)
 
     yield _sse(ResponseCreatedEvent(
         type="response.created", sequence_number=seq.next(), response=snapshot("in_progress", []),
@@ -557,6 +793,7 @@ async def responses_stream_generator(
     usage_pt = 0
     usage_ct = 0
     usage_cached = 0
+    usage_rt = 0
 
     def close_current() -> list[str]:
         nonlocal current, output_index
@@ -572,7 +809,7 @@ async def responses_stream_generator(
             done_item = ResponseReasoningItem(
                 id=item_id, type="reasoning", summary=[],
                 content=[ReasoningTextContent(type="reasoning_text", text=text)],
-                status="completed",
+                status="incomplete" if finish_reason == "length" else "completed",
             )
         elif current["kind"] == "message":
             item_id, text = current["id"], current["text"]
@@ -593,6 +830,30 @@ async def responses_stream_generator(
                 type="message",
                 content=[ResponseOutputText(type="output_text", text=text, annotations=[])],
             )
+        elif current["kind"] == "custom_tool_call":
+            item_id = current["id"]
+            raw_input = _unpack_custom_input(current["args"])
+            if raw_input and not current.get("delta_sent"):
+                frames.append(_sse(ResponseCustomToolCallInputDeltaEvent(
+                    type="response.custom_tool_call_input.delta", sequence_number=seq.next(),
+                    item_id=item_id, output_index=output_index, delta=raw_input,
+                )))
+                current["delta_sent"] = True
+            frames.append(_sse(ResponseCustomToolCallInputDoneEvent(
+                type="response.custom_tool_call_input.done", sequence_number=seq.next(),
+                item_id=item_id, output_index=output_index, input=raw_input,
+            )))
+            done_item = ResponseCustomToolCall(
+                type="custom_tool_call", id=item_id, call_id=current["call_id"],
+                name=current["name"], input=raw_input,
+            )
+        elif current["kind"] == "local_shell_call":
+            item_id = current["id"]
+            done_item = LocalShellCall(
+                type="local_shell_call", id=item_id, call_id=current["call_id"],
+                action=_unpack_local_shell_action(current["args"]),
+                status="incomplete" if finish_reason == "length" else "completed",
+            )
         else:  # function_call
             item_id, args = current["id"], current["args"]
             frames.append(_sse(ResponseFunctionCallArgumentsDoneEvent(
@@ -601,7 +862,8 @@ async def responses_stream_generator(
             )))
             done_item = ResponseFunctionToolCall(
                 type="function_call", id=item_id, call_id=current["call_id"],
-                name=current["name"], arguments=args, status="completed",
+                name=current["name"], arguments=args,
+                status="incomplete" if finish_reason == "length" else "completed",
             )
         frames.append(_sse(ResponseOutputItemDoneEvent(
             type="response.output_item.done", sequence_number=seq.next(),
@@ -615,8 +877,40 @@ async def responses_stream_generator(
     def open_function_call(name: str, ordinal: int | None) -> list[str]:
         nonlocal current
         frames = close_current()
-        item_id = f"fc_{uuid.uuid4().hex}"
         call_id = f"call_{uuid.uuid4().hex[:24]}"
+        if name in custom_names:
+            item_id = f"ctc_{uuid.uuid4().hex}"
+            current = {
+                "kind": "custom_tool_call", "id": item_id,
+                "call_id": call_id, "name": name, "args": "", "ordinal": ordinal,
+                "delta_sent": False,
+            }
+            frames.append(_sse(ResponseOutputItemAddedEvent(
+                type="response.output_item.added", sequence_number=seq.next(),
+                output_index=output_index,
+                item=ResponseCustomToolCall(
+                    type="custom_tool_call", id=item_id, call_id=call_id,
+                    name=name, input="",
+                ),
+            )))
+            return frames
+        if has_local_shell and name == "local_shell":
+            item_id = f"lsc_{uuid.uuid4().hex}"
+            current = {
+                "kind": "local_shell_call", "id": item_id,
+                "call_id": call_id, "name": name, "args": "", "ordinal": ordinal,
+            }
+            frames.append(_sse(ResponseOutputItemAddedEvent(
+                type="response.output_item.added", sequence_number=seq.next(),
+                output_index=output_index,
+                item=LocalShellCall(
+                    type="local_shell_call", id=item_id, call_id=call_id,
+                    action=LocalShellCallAction(type="exec", command=[], env={}),
+                    status="in_progress",
+                ),
+            )))
+            return frames
+        item_id = f"fc_{uuid.uuid4().hex}"
         current = {
             "kind": "function_call", "id": item_id,
             "call_id": call_id, "name": name, "args": "", "ordinal": ordinal,
@@ -705,22 +999,27 @@ async def responses_stream_generator(
                     yield f
 
             elif isinstance(ev, ToolCallArgsDelta):
-                if current is None or current["kind"] != "function_call":
-                    continue  # defensive: fragment without an open call
+                if (
+                    current is None
+                    or current["kind"] not in ("function_call", "custom_tool_call", "local_shell_call")
+                    or (current.get("ordinal") is not None and ev.tool_index != current.get("ordinal"))
+                ):
+                    continue  # defensive: fragment without a matching open call
                 current["args"] += ev.fragment
-                yield args_delta_frame(ev.fragment)
+                if current["kind"] == "function_call":
+                    yield args_delta_frame(ev.fragment)
 
             elif isinstance(ev, ToolCallsDelta):
                 for call in ev.calls:
                     if (
                         current is not None
-                        and current["kind"] == "function_call"
+                        and current["kind"] in ("function_call", "custom_tool_call", "local_shell_call")
                         and current.get("ordinal") == call.tool_index
                     ):
                         # Close of a ToolCallStart-opened call: the final arguments
                         # are authoritative — top up whatever wasn't streamed yet.
                         final = call.parameters or ""
-                        if final.startswith(current["args"]):
+                        if current["kind"] == "function_call" and final.startswith(current["args"]):
                             remainder = final[len(current["args"]):]
                             if remainder:
                                 yield args_delta_frame(remainder)
@@ -735,7 +1034,8 @@ async def responses_stream_generator(
                         yield f
                     args = call.parameters or ""
                     current["args"] = args
-                    yield args_delta_frame(args)
+                    if current["kind"] == "function_call":
+                        yield args_delta_frame(args)
                     for f in close_current():
                         yield f
 
@@ -743,6 +1043,7 @@ async def responses_stream_generator(
                 finish_reason = ev.finish_reason
                 usage_pt, usage_ct = ev.prompt_tokens, ev.completion_tokens
                 usage_cached = ev.cached_tokens if cache_report else 0
+                usage_rt = ev.reasoning_tokens
                 final_timings = timings_block(state, ev.timings)
                 for f in close_current():
                     yield f
@@ -751,7 +1052,7 @@ async def responses_stream_generator(
                         type="response.incomplete", sequence_number=seq.next(),
                         response=snapshot(
                             "incomplete", output_items,
-                            usage=_usage(usage_pt, usage_ct, usage_cached),
+                            usage=_usage(usage_pt, usage_ct, usage_cached, reasoning_tokens=usage_rt),
                             incomplete_reason="max_output_tokens",
                         ),
                         **({"timings": final_timings} if final_timings is not None else {}),
@@ -761,7 +1062,7 @@ async def responses_stream_generator(
                         type="response.completed", sequence_number=seq.next(),
                         response=snapshot(
                             "completed", output_items,
-                            usage=_usage(usage_pt, usage_ct, usage_cached),
+                            usage=_usage(usage_pt, usage_ct, usage_cached, reasoning_tokens=usage_rt),
                         ),
                         **({"timings": final_timings} if final_timings is not None else {}),
                     ))

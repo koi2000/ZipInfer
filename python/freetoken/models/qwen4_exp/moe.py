@@ -24,7 +24,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         router_logits = self.gate.forward(hidden_states)
         batch = get_global_ctx().batch
         if (
-            1 <= num_tokens <= 16
+            1 <= num_tokens <= 64
             and not batch.is_prefill
             and hasattr(self.experts, "forward_decode_overlapped")
         ):
@@ -37,7 +37,22 @@ class Qwen4ExpMoE(Qwen3_5MoE):
                     gt = shared_gate_sigmoid(hidden_states, self.shared_expert_gate.weight.view(-1))
                     shared_pair.append((sh, gt))
 
-                routed = self.experts.forward_decode_overlapped(hidden_states, router_logits, _run_shared_multi)
+                if num_tokens <= 32:
+                    routed = self.experts.forward_decode_overlapped(hidden_states, router_logits, _run_shared_multi)
+                else:
+                    # Chunk T in (32, 64] (e.g., B=4 DFlash2 k=15 verify) into <=32-token TC32 overlapped slices
+                    # instead of falling off into zip_bf16_moe_q38's serial per-token GEMV loop.
+                    routed = torch.empty_like(hidden_states)
+                    _noop = lambda: None
+                    for c0 in range(0, num_tokens, 32):
+                        c1 = min(c0 + 32, num_tokens)
+                        routed[c0:c1].copy_(
+                            self.experts.forward_decode_overlapped(
+                                hidden_states[c0:c1],
+                                router_logits[c0:c1],
+                                _run_shared_multi if c0 == 0 else _noop,
+                            )
+                        )
                 shared, gate = shared_pair[0]
                 return shared_gate_mul_add(routed, shared, gate).view(num_tokens, hidden_dim)
 

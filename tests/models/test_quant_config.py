@@ -1,6 +1,6 @@
 """What each checkpoint's quant config resolves to: the dialect, the method behind every layer, and agreement with the stored tensors.
 
-Rows need the checkpoint's config.json locally (/mnt/nvme/models or the HF cache); absent ones skip. The
+Rows need the checkpoint's config.json locally ($MODEL_ROOT / $FREETOKEN_TEST_MODELS_ROOT or the HF cache); absent ones skip. The
 stored-tensor scan also reads $FREETOKEN_TEST_MODELS_ROOT.
 """
 
@@ -49,7 +49,7 @@ from freetoken.third_party import gguf
 from freetoken.utils.hf import sidecar_quantization_config
 from freetoken.utils.torch_utils import torch_dtype
 
-MODELS = "/mnt/nvme/models"
+MODELS = os.environ.get("MODEL_ROOT", "")
 # the stored-tensor scan takes every checkpoint under this root (the case table above matches by name)
 SCAN_ROOT = os.environ.get("FREETOKEN_TEST_MODELS_ROOT", MODELS)
 HF_CACHE = os.path.expanduser("~/.cache/huggingface/hub")

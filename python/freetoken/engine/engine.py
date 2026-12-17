@@ -579,15 +579,61 @@ class Engine:
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
         # ======================= Model initialization ========================
-        # Opt-in dense layer swap (FREETOKEN_DENSE_STAGE_LAYERS): parse before the load so the
-        # loader keeps those layers on the host. The scratch buffer is allocated after the weight
-        # residency snapshot so staged bytes are not charged as resident, but before the KV budget
-        # so the pool sizing sees it.
+        # Opt-in dense layer swap (FREETOKEN_DENSE_STAGE_LAYERS) or ZipInfer auto-staging when a
+        # dense BF16 model exceeds single-GPU VRAM (zero manual env vars required!).
         self._dense_stage_layer_ids = _dense_stage_layer_ids(config)
         self._dense_swapper = None
         set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
+        if not self._dense_stage_layer_ids and not config.model_config.is_moe:
+            from freetoken.zip_config import dense_swap_zip_enabled, zipinfer_active
+
+            if zipinfer_active() and dense_swap_zip_enabled():
+                from freetoken.models.dense_swap import layer_id_of_key
+
+                mstate_meta = self.model.state_dict()
+                layer_bytes: dict[int, int] = {}
+                non_layer_bytes = 0
+                for k, t in mstate_meta.items():
+                    lid = layer_id_of_key(k)
+                    nb = int(t.numel() * t.element_size())
+                    if lid is not None:
+                        layer_bytes[lid] = layer_bytes.get(lid, 0) + nb
+                    else:
+                        non_layer_bytes += nb
+                total_comp = int((sum(layer_bytes.values()) + non_layer_bytes) * 0.72)
+                usable_budget = int(init_free_memory * config.memory_ratio)
+                spec_reserve = 0
+                if config.speculative_algorithm is not None:
+                    sr = _spec_runner()
+                    spec_reserve += sr.weight_bytes(config)
+                    spec_fixed, _ = sr.budget(config)
+                    spec_reserve += spec_fixed
+                    if getattr(config, "spec_slot_states", ()):
+                        n_slots = _linear_pool_num_slots(config)
+                        for s in config.spec_slot_states:
+                            el = (s.dtype or config.dtype).itemsize
+                            spec_reserve += max(1, len(s.layer_ids)) * n_slots * math.prod(s.shape) * el
+                # Leave room for KV cache (~2.2 GiB), double-buffered swap scratch (~1.1 GiB), runtime (~1.5 GiB),
+                # plus speculative draft weights and runtime buffers (e.g. DFlash2 27B draft = 3.68 GiB + ring/window).
+                target_resident = max(0, usable_budget - int(4.8 * (1 << 30)) - spec_reserve)
+                if total_comp > target_resident and layer_bytes:
+                    # Keep non-layer weights (lm_head/embed) + as many leading layers as fit in VRAM
+                    acc = int(non_layer_bytes * 0.72)
+                    staged: list[int] = []
+                    for lid in sorted(layer_bytes.keys()):
+                        l_comp = int(layer_bytes[lid] * 0.72)
+                        if acc + l_comp <= target_resident:
+                            acc += l_comp
+                        else:
+                            staged.append(lid)
+                    if staged:
+                        self._dense_stage_layer_ids = tuple(staged)
+                        logger.info_rank0(
+                            f"ZipInfer auto dense-swap: staging {len(staged)}/{len(layer_bytes)} trailing layers "
+                            f"({staged[0]}..{staged[-1]}) in compressed pinned host RAM to fit {mem_GB(usable_budget)} VRAM budget"
+                        )
         self._load_weights(config)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
@@ -599,24 +645,44 @@ class Engine:
                 )
             # before the residency snapshot, so streamed blocks are not charged as resident weights
             self.model.place_encoder_weights(config.mm.encoder_weights)
-        # draft weights load before any pool is sized, so every free-memory read below counts them
-        self.spec: SpecRuntime | None = _spec_runner()(config, self) if config.speculative_algorithm is not None else None
-        # Research opt-in (FREETOKEN_Q38_ZIP_MEGA=1): compress all BF16 dense weights to lossless ZipFloat
-        # and attach occupancy-aware decode megakernel BEFORE measuring _weights_bytes / auto cache plan!
-        from freetoken.models.qwen4_exp.zip_mega_q38 import attach_q38_zip_mega, zip_mega_q38_enabled
-        if zip_mega_q38_enabled():
+        # Unified ZipInfer auto-attach (ZERO manual env vars in ZIPINFER_MODE=auto; clean OFF in ZIPINFER_MODE=off)
+        from freetoken.zip_config import dense_zip_enabled, model_zip_family, zipinfer_active
+
+        zip_fam = model_zip_family(self.model, config) if zipinfer_active() else "off"
+        if (
+            zip_fam == "qwen4"
+            and dense_zip_enabled("qwen4")
+            and self.dtype == torch.bfloat16
+            and int(config.model_config.hidden_size) in (2048, 2560)
+        ):
+            from freetoken.models.qwen4_exp.zip_mega_q38 import attach_q38_zip_mega
+
             attach_q38_zip_mega(self.model, config, self.device)
-        from freetoken.models.qwen3_5_moe.zip_mega_q36 import attach_q36_zip_dense, zip_dense_q36_enabled
-        if zip_dense_q36_enabled():
+        elif zip_fam == "qwen36" and dense_zip_enabled("qwen36") and self.dtype == torch.bfloat16:
+            from freetoken.models.qwen3_5_moe.zip_mega_q36 import attach_q36_zip_dense
+
             attach_q36_zip_dense(self.model, config, self.device)
-        from freetoken.kernel.zipmp import attach_resident_dense_zipfloat, zipmp_dense_zf_enabled
-        if zipmp_dense_zf_enabled():
+        if zipinfer_active() and dense_zip_enabled("generic_dense"):
+            from freetoken.kernel.zipmp import attach_resident_dense_zipfloat
+
             n_p, r_b, c_b = attach_resident_dense_zipfloat(self.model, self.device)
             if n_p > 0:
                 logger.info_rank0(
-                    f"ZipMP+ZipFloat resident compression: {n_p} linears "
+                    f"ZipInfer OS-ZipFloat resident compression: {n_p} linears "
                     f"({r_b / 2**30:.2f} -> {c_b / 2**30:.2f} GiB, freed {(r_b - c_b) / 2**30:.2f} GiB VRAM!)"
                 )
+        # draft weights load after target ZipFloat compression (avoiding peak VRAM overlap with
+        # target encoding / lm_head CertLOD spike) and before any pool is sized, so every
+        # free-memory read below counts them
+        self.spec: SpecRuntime | None = _spec_runner()(config, self) if config.speculative_algorithm is not None else None
+        _lm_root = getattr(self.model, "language_model", self.model)
+        self._lm_head_op = getattr(_lm_root, "lm_head", None)
+        self._lm_head_certlod = getattr(self._lm_head_op, "_certlod_zf", None)
+        if self._lm_head_certlod is not None:
+            logger.info_rank0(
+                f"ZipInfer CertLOD-ZipFloat LM-Head active: V={self._lm_head_certlod.V}, K={self._lm_head_certlod.K} "
+                f"(P0 index={self._lm_head_certlod.index_bytes / 2**20:.1f} MiB, exact Top-1 greedy/MTP fast path!)"
+            )
         post_weights_free = self._sync_get_memory()[0]
         self._weights_bytes = self._baseline_free - post_weights_free
         # Pool-budget baseline for the desktop cache sliders: free VRAM after the weights are
@@ -634,6 +700,8 @@ class Engine:
             )
         self.moe_offload_cache = None
         self.cpu_moe_executor = None
+        self.vmm_pool = None
+        self.vmm_controller = None
         # Host-side auxiliary stores (--embed-weights host tables, qwen4_exp's pinned PLE table): after the weights so a
         # load failure is not masked, before the MoE offload cache so the bank residency
         # planning sees the pin quota the table already spent.
@@ -654,11 +722,15 @@ class Engine:
         self.encoder_cache = None
         self.mm_processor = None
         if config.active_encoders:
-            from freetoken.mm.encoder_cache import EncoderCache
+            from freetoken.mm.encoder_cache import DEFAULT_HOST_LRU_BYTES, EncoderCache
             from freetoken.mm.processor import get_mm_processor
 
             self.mm_processor = get_mm_processor(config.model_path, config.mm)
-            self.encoder_cache = EncoderCache(storage=config.mm.embed_cache_device)
+            lru_bytes = DEFAULT_HOST_LRU_BYTES if config.mm.embed_cache_device == "cpu" else 0
+            self.encoder_cache = EncoderCache(
+                storage=config.mm.embed_cache_device,
+                max_lru_bytes=lru_bytes,
+            )
             logger.info_rank0(
                 f"Multimodal enabled: {type(self.mm_processor).__name__}, encoders "
                 f"{[e.kind for e in config.active_encoders]} on {config.mm.encoder_weights}, serving {sorted(config.served_modalities)}"
@@ -685,12 +757,37 @@ class Engine:
             page_bytes, fixed_bytes = self._pool_cls.kv_cost(config)[:2]
             available_memory = fixed_bytes + (available_memory - spec_fixed - fixed_bytes) * page_bytes // (page_bytes + draft_page)
         self.num_pages = self._pool_cls.solve_num_pages(config, available_memory)
+        if self.vmm_pool is not None:
+            # In Unified VMM mode, KV's static GPU pool is replaced by fixed-VA VMM slabs + Pinned Host
+            # backing (0 throwaway GPU allocation spike!). Set AFTER solve_num_pages (which refreshes
+            # _last_tier via kv_cost) and RIGHT BEFORE create_kv_pool so _alloc_pools uses Pinned Host directly.
+            from freetoken.attention.gqa_zip_tiered import ZipMHAKVCache
+            from freetoken.attention.qsa_zip_tiered import ZipQSAKVCache
+
+            if self._pool_cls is ZipQSAKVCache:
+                ZipQSAKVCache._last_tier = "host_zip"
+            elif self._pool_cls is ZipMHAKVCache:
+                ZipMHAKVCache._last_planned_tier = "host_zip"
         self.ctx.kv_cache = self.kv_cache = create_kv_pool(
             config, self.num_pages, device=self.device, dtype=self.dtype
         )
         alloc_pages = getattr(self.kv_cache, "allocated_num_pages", None)
         if alloc_pages is not None:
             self.num_pages = int(alloc_pages)
+        if self.vmm_pool is not None and hasattr(self.kv_cache, "attach_vmm_pool"):
+            from freetoken.engine.unified_vmm_pool import UnifiedVMMController
+
+            init_q = int(getattr(self, "_vmm_init_kv_quanta", 2))
+            self.kv_cache.attach_vmm_pool(self.vmm_pool, initial_vram_quanta=init_q)
+            self.vmm_controller = UnifiedVMMController(
+                self.vmm_pool,
+                self.moe_offload_cache,
+                self.kv_cache,
+                min_vram_quanta=init_q,
+            )
+            # Reclaim any extra unmapped slabs into MoE if KV needed fewer than reserved
+            if self.moe_offload_cache is not None and self.vmm_pool.free_slabs > 0:
+                self.moe_offload_cache.grow_slots_from_vmm()
         num_tokens = self.num_pages * config.page_size
 
         # ======================= Linear (GatedDeltaNet) state initialization ========================
@@ -831,18 +928,34 @@ class Engine:
         staged_keys = _online_quant_keys(self.model, config)
         swap_keys = staged_layer_keys(self.model.state_dict(), self._dense_stage_layer_ids)
         stream_zf_keys: frozenset[str] = frozenset()
-        if os.environ.get("FREETOKEN_ZIPMP_STREAM_LOAD", "").strip().lower() in {"1", "true", "yes", "on"}:
+        from freetoken.zip_config import dense_stream_load_enabled
+
+        _explicit_stream = os.environ.get("FREETOKEN_ZIPMP_STREAM_LOAD", "").strip().lower() in {"1", "true", "yes", "on"}
+        _auto_stream = (
+            not config.model_config.is_moe
+            and dense_stream_load_enabled()
+            and bool(self._dense_stage_layer_ids)
+        )
+        if _explicit_stream or _auto_stream:
             _mm_prefixes = (
                 "visual.", "vision_tower.", "vision_model.", "audio_tower.",
                 "audio_model.", "aligner.", "merger.", "mm_projector.", "multi_modal_projector.",
             )
             mstate = self.model.state_dict()
+            # Embedding tables (VocabParallelEmbedding) are NOT patched by attach_resident_dense_zipfloat;
+            # never stage them into unpinned CPU RAM or CUDA indexing (cudaHostGetDevicePointer) will crash!
+            embed_ids = {
+                id(op.weight)
+                for op in iter_ops(self.model)
+                if type(op) is VocabParallelEmbedding and getattr(op, "weight", None) is not None
+            }
+            embed_keys = frozenset(k for k, t in mstate.items() if id(t) in embed_ids)
             stream_zf_keys = frozenset(
                 k for k, t in mstate.items()
                 if k not in host_keys
                 and k not in swap_keys
                 and k not in staged_keys
-                and "lm_head" not in k
+                and k not in embed_keys
                 and not k.startswith(_mm_prefixes)
                 and t.dtype == torch.bfloat16
                 and t.ndim == 2
@@ -853,7 +966,7 @@ class Engine:
             if stream_zf_keys:
                 staged_keys = staged_keys | stream_zf_keys
                 logger.info_rank0(
-                    f"ZipMP streaming compressed residency: staging {len(stream_zf_keys)} resident BF16 linears on CPU for zero-peak ZipFloat load"
+                    f"ZipInfer streaming compressed residency: staging {len(stream_zf_keys)} resident BF16 linears on CPU for zero-peak ZipFloat load"
                 )
         if config.online_quant:
             logger.info_rank0(f"--online-quant {config.online_quant}: converting {len(staged_keys)} weights at load")
@@ -941,22 +1054,74 @@ class Engine:
         planned = {row[1] for row in batch.mm_gather_plan}
         orphans = [item.hash for item in jobs if item.hash not in planned]
         assert not orphans, f"encoder jobs without gather rows: {orphans}"
-        for item in jobs:
-            if not cache.has(item.hash):
+        from freetoken.zip_config import zipinfer_deterministic
+
+        def _validate_emb_rows(it, emb_t: torch.Tensor) -> None:
+            if it.offsets and int(emb_t.shape[0]) != int(it.num_tokens):
+                raise RuntimeError(
+                    f"encoder row mismatch for item {it.hash}: "
+                    f"got {int(emb_t.shape[0])}, expected {int(it.num_tokens)}"
+                )
+
+        allow_batch = (not zipinfer_deterministic()) and hasattr(self.model, "encode_batch")
+        to_encode_images = []
+        try:
+            for item in jobs:
+                if cache.has(item.hash):
+                    item.feature = None
+                    item.precomputed_embeddings = None
+                    continue
                 if item.precomputed_embeddings is not None:
                     emb = item.precomputed_embeddings.to(self.device, non_blocking=True)
+                    _validate_emb_rows(item, emb)
+                    cache.put(item.hash, emb)
+                    item.feature = None
+                    item.precomputed_embeddings = None
+                elif item.modality == "image" and allow_batch:
+                    to_encode_images.append(item)
                 else:
                     emb = self.model.encode(item)
-                cache.put(item.hash, emb)
-            # cached now; free the ~MiB feature buffer
-            item.feature = None
-            item.precomputed_embeddings = None
-        parts = []
-        for uid, item_hash, lo, hi, _, _ in batch.mm_gather_plan:
-            parts.append(cache.get_slice(item_hash, lo, hi, self.device))
-            cache.consume(item_hash, uid, hi - lo)
-        if parts:
-            batch.mm_embeds = torch.cat([p.to(self.dtype) for p in parts], dim=0)
+                    _validate_emb_rows(item, emb)
+                    cache.put(item.hash, emb)
+                    item.feature = None
+                    item.precomputed_embeddings = None
+            if to_encode_images:
+                # Deduplicate identical image hashes within the same chunk before batch encoding.
+                uniq_items = []
+                seen_hashes: set[int] = set()
+                for it in to_encode_images:
+                    if it.hash not in seen_hashes and not cache.has(it.hash):
+                        seen_hashes.add(it.hash)
+                        uniq_items.append(it)
+                if len(uniq_items) > 1:
+                    embs = self.model.encode_batch(uniq_items)
+                    if len(embs) != len(uniq_items):
+                        raise RuntimeError(
+                            f"encode_batch returned {len(embs)} embeddings for {len(uniq_items)} items"
+                        )
+                    for it, emb in zip(uniq_items, embs):
+                        _validate_emb_rows(it, emb)
+                        cache.put(it.hash, emb)
+                elif len(uniq_items) == 1:
+                    emb0 = self.model.encode(uniq_items[0])
+                    _validate_emb_rows(uniq_items[0], emb0)
+                    cache.put(uniq_items[0].hash, emb0)
+                for it in to_encode_images:
+                    it.feature = None
+                    it.precomputed_embeddings = None
+            parts = []
+            for uid, item_hash, lo, hi, _, _ in batch.mm_gather_plan:
+                parts.append(cache.get_slice(item_hash, lo, hi, self.device))
+                cache.consume(item_hash, uid, hi - lo)
+            if parts:
+                batch.mm_embeds = torch.cat([p.to(self.dtype) for p in parts], dim=0)
+        except Exception:
+            by_uid: dict[int, list[int]] = {}
+            for uid, item_hash, _, _, _, _ in batch.mm_gather_plan:
+                by_uid.setdefault(uid, []).append(item_hash)
+            for uid, hashes in by_uid.items():
+                cache.release(uid, hashes)
+            raise
 
     def _resolve_auto_moe_cache_size(self, config: EngineConfig, banks, method=None, max_slots=None) -> tuple[int, int, bool]:
         """Resolve --moe-cache-auto into (moe_cache_size, num_pages, prefill_overlap).
@@ -967,6 +1132,25 @@ class Engine:
         from freetoken.engine.cache_budget import expert_bytes_per_slot, resolve_moe_cache_auto
 
         cache_per_page, fixed_cache_size, page_tokens, min_reserve = self._pool_cls.kv_cost(config)
+        # Under Unified CUDA VMM, KV pools start in host_zip backing + 2 initial VMM quanta and
+        # dynamically borrow physical 2 MiB slabs from MoE as context grows — never reserve full
+        # static vram_zip pages against the startup MoE+KV arithmetic budget!
+        from freetoken.zip_config import unified_vmm_enabled
+        if unified_vmm_enabled() and self._pool_cls.__name__ in ("ZipQSAKVCache", "ZipMHAKVCache"):
+            if self._pool_cls.__name__ == "ZipQSAKVCache":
+                from freetoken.attention.qsa_zip_tiered import ZIPIDX_STRIDE, _ROPE_POS_BYTES
+                n_qsa_l = sum(s.num_layers for s in config.model_config.kv_cache_group_specs() if not s.is_swa)
+                cache_per_page = n_qsa_l * ZIPIDX_STRIDE + (
+                    _ROPE_POS_BYTES * page_tokens if config.model_config.model_is_mrope else 0
+                )
+                fixed_cache_size = max(fixed_cache_size, n_qsa_l * 4 * (2 << 20) + (32 << 20))
+            else:
+                specs = [s for s in config.model_config.kv_cache_group_specs() if not s.is_swa and s.num_layers > 0]
+                n_gqa_l = sum(s.num_layers for s in specs)
+                nkv = int(getattr(config.model_config, "num_kv_heads", 2) or 2)
+                head_scale = max(1, nkv // 2)
+                cache_per_page = n_gqa_l * 272 * head_scale * page_tokens
+                fixed_cache_size = max(fixed_cache_size, n_gqa_l * 4 * (2 << 20) + (48 << 20) * head_scale)
         fixed_cache_size += state_pool_bytes(config)  # sibling GDN state pool, engine-summed
         spec_fixed, draft_page = self._spec_budget(config)
         fixed_cache_size += spec_fixed
@@ -1058,10 +1242,18 @@ class Engine:
         zip_bf16_raw_cpu = None
         is_bf16_moe = (method is not None and method.kind is QuantKind.NONE and layer_methods is None)
         if is_bf16_moe:
-            from freetoken.moe.zip_bf16_moe_q38 import build_or_load_zip_bf16_banks_direct, zip_bf16_moe_enabled
-            if zip_bf16_moe_enabled():
+            from freetoken.moe.zip_bf16_moe_q38 import (
+                build_or_load_zip_bf16_banks_direct,
+                is_zip_bf16_moe_compatible,
+                zip_bf16_moe_enabled,
+            )
+            if zip_bf16_moe_enabled() and is_zip_bf16_moe_compatible(
+                config.model_path,
+                config.model_config.hidden_size,
+                config.model_config.moe_intermediate_size,
+            ):
                 # P2-A3: Unified ZipFloat-Primary BF16 MoE — BOTH GPU & CPU AVX2 read the exact same
-                # 161.2 GiB pinned 2-blob banks (0 double weights, 0 disk mmap page faults, +40% GPU slots!)
+                # pinned 2-blob banks (0 double weights, 0 disk mmap page faults, +40% GPU slots!)
                 banks, zip_bf16_raw_cpu = build_or_load_zip_bf16_banks_direct(
                     config.model_path,
                     num_moe_layers,
@@ -1176,6 +1368,108 @@ class Engine:
             # GGUF layers and ZipFloat-Primary BF16 2-blob banks read their exact row layout off banks.sources
             layout = None if (method.kind is QuantKind.GGUF or zip_bf16_blob_active) else method.layout()
             max_slots = method.slot_limit()
+        from freetoken.zip_config import moe_prefill_hit_d2d_enabled, unified_vmm_enabled
+
+        vmm_pool_arg = None
+        min_moe_slots_arg = 0
+        if (
+            unified_vmm_enabled()
+            and self.device.type == "cuda"
+            and len(pool_sizes) == 1
+            and config.moe_cache_scope == "unified"
+            and layer_methods is None
+        ):
+            from freetoken.attention.gqa_zip_tiered import ZipMHAKVCache
+            from freetoken.attention.qsa_zip_tiered import ZipQSAKVCache
+            from freetoken.engine.unified_vmm_pool import UnifiedVMMPool, vmm_granularity, vmm_supported
+
+            dev_idx = int(self.device.index if self.device.index is not None else torch.cuda.current_device())
+            is_vmm_kv = self._pool_cls in (ZipQSAKVCache, ZipMHAKVCache)
+            planned_kv_tier = (
+                getattr(ZipQSAKVCache, "_last_tier", "vram_zip")
+                if self._pool_cls is ZipQSAKVCache
+                else getattr(ZipMHAKVCache, "_last_planned_tier", "vram_zip")
+            )
+            if is_vmm_kv and planned_kv_tier != "raw_host" and vmm_supported(dev_idx):
+                try:
+                    slab_b = vmm_granularity(dev_idx)
+                    # Determine exact per-slot row bytes for each MoE bank (from layer 0 bank_sources)
+                    row_bytes_list: list[int] = []
+                    for _bname, _bsrc in banks.sources.items():
+                        if isinstance(_bsrc, (list, tuple)) and len(_bsrc) > 0:
+                            t0 = _bsrc[0]
+                            if isinstance(t0, torch.Tensor) and t0.ndim >= 1 and t0.shape[0] > 0:
+                                row_bytes_list.append(int(t0.nbytes // int(t0.shape[0])))
+                    kv_specs = [s for s in config.model_config.kv_cache_group_specs() if not s.is_swa and s.num_layers > 0]
+                    n_kv_layers = sum(s.num_layers for s in kv_specs)
+                    init_kv_quanta = 2
+                    kv_init_slabs = init_kv_quanta * 2 * n_kv_layers
+                    if self._pool_cls is ZipMHAKVCache:
+                        # Reserve initial VMM overflow slabs (~64 MiB max initial) for fixed-VA _shared_ov_buf
+                        kv_init_slabs += 16
+
+                    moe_slabs_est = sum(max(1, math.ceil(config.moe_cache_size * rb / slab_b)) for rb in row_bytes_list if rb > 0)
+
+                    # Keep full (1 - memory_ratio) activation/prefill/graph headroom + post-init pools
+                    # (ZipIdx, GDN state, draft KV, page_table) outside UnifiedVMMPool without double-counting!
+                    fixed_post_bytes = state_pool_bytes(config) + (64 << 20)
+                    res_p = int(config.num_page_override or max(1, int(getattr(config, "kv_reserve_tokens", 8192)) // max(1, config.page_size)))
+                    if self._pool_cls is ZipQSAKVCache:
+                        fixed_post_bytes += (res_p + 1) * n_kv_layers * 2976 + (32 << 20)
+                    if self.spec is not None:
+                        sf, dp = self._spec_budget(config)
+                        fixed_post_bytes += sf + (res_p + 1) * dp
+                    runtime_headroom = max(int((1.0 - float(config.memory_ratio)) * self._baseline_free), 1024 << 20)
+
+                    want_slabs = moe_slabs_est + kv_init_slabs
+                    vmm_pool = UnifiedVMMPool(
+                        want_slabs * slab_b,
+                        self.device,
+                        safety_free_bytes=fixed_post_bytes + runtime_headroom,
+                    )
+                    avail_moe_slabs = vmm_pool.total_slabs - kv_init_slabs
+                    num_e = int(config.model_config.num_experts)
+                    tot_e = int(config.model_config.num_moe_layers) * num_e
+                    min_floor_req = 2 * num_e if config.moe_prefill_overlap else num_e
+
+                    def _slots_slabs(n_s: int) -> int:
+                        return sum(max(1, math.ceil(n_s * rb / slab_b)) for rb in row_bytes_list if rb > 0)
+
+                    # Largest moe_init_slots <= size_cap that fits in avail_moe_slabs
+                    lo_s, hi_s = min_floor_req, min(size_cap, config.moe_cache_size)
+                    if hi_s >= min_floor_req and _slots_slabs(min_floor_req) <= avail_moe_slabs:
+                        best_s = min_floor_req
+                        while lo_s <= hi_s:
+                            mid = (lo_s + hi_s) // 2
+                            if _slots_slabs(mid) <= avail_moe_slabs:
+                                best_s = mid
+                                lo_s = mid + 1
+                            else:
+                                hi_s = mid - 1
+                        moe_init_slots = best_s
+                        min_moe_slots_arg = min(
+                            moe_init_slots,
+                            max(min_floor_req, min(moe_init_slots // 2, tot_e // 5)),
+                        )
+                        object.__setattr__(config, "moe_cache_size", moe_init_slots)
+                        pool_sizes = [moe_init_slots]
+                        self.vmm_pool = vmm_pool
+                        self._vmm_init_kv_quanta = init_kv_quanta
+                        vmm_pool_arg = vmm_pool
+                        logger.info_rank0(
+                            f"UnifiedVMM enabled: pool={vmm_pool.total_bytes / 2**30:.2f} GiB "
+                            f"({vmm_pool.total_slabs} slabs), moe_init={moe_init_slots} slots "
+                            f"(min_moe_slots={min_moe_slots_arg}), init_kv_quanta={init_kv_quanta}"
+                        )
+                    else:
+                        vmm_pool.close()
+                        logger.warning_rank0("UnifiedVMM skipped: insufficient VMM slabs for min_moe_slots floor; falling back to static allocation")
+                except Exception as _vmm_exc:
+                    if self.vmm_pool is not None:
+                        self.vmm_pool.close()
+                        self.vmm_pool = None
+                    logger.warning_rank0(f"UnifiedVMM init failed ({_vmm_exc!r}); falling back to static allocation")
+
         cache = OffloadMoeCache(
             # Models with leading dense layers (GLM-4) only have experts on the MoE
             # layers; num_moe_layers == num_layers when first_k_dense_replace == 0.
@@ -1185,7 +1479,7 @@ class Engine:
             device=self.device,
             cache_policy=config.moe_cache_policy,
             prefill_overlap=config.moe_prefill_overlap,
-            prefill_hit_d2d=config.moe_prefill_hit_d2d,
+            prefill_hit_d2d=bool(config.moe_prefill_hit_d2d or moe_prefill_hit_d2d_enabled()),
             quant_format=banks.quant_format,
             decode_target=decode_target,
             hybrid_max_fetch=config.moe_hybrid_max_fetch,
@@ -1194,6 +1488,8 @@ class Engine:
             max_slots=max_slots,
             pool_of_layer=pool_of_layer(pools, config.model_config.num_moe_layers),
             pool_sizes=pool_sizes,
+            vmm_pool=vmm_pool_arg,
+            min_moe_slots=min_moe_slots_arg,
         )
         # before set_bank_sources: the residency validation and the copy plan's skip of non-pinned layers key on the CPU-layer set
         cache.cpu_layer_ids = cpu_layer_ids
@@ -1210,7 +1506,9 @@ class Engine:
             )
         # Must be set before CUDA graph capture so the (device-side) accumulation ops are
         # captured and re-run on every decode replay.
-        cache.collect_stats = config.moe_collect_stats
+        cache.collect_stats = bool(
+            config.moe_collect_stats or (self.vmm_pool is not None and getattr(config, "enable_timings_report", False))
+        )
         if getattr(config, "moe_collect_routes", False):
             cache.collect_decode_freq = True
         if os.environ.get("FREETOKEN_MOE_ROUTE_TRACE") == "1":
@@ -1302,7 +1600,12 @@ class Engine:
         if env_frac:
             auto_frac = float(env_frac)
         elif verify_opt_enabled():
-            auto_frac = 0.23 if cache.quant_format == "fp8_block" else 0.26
+            # Hardware-calibrated hybrid fetch split:
+            # - fp8_block (9.6% residency, 5-18 misses/layer): 0.16 matches contended PCIe_ov (~20 GB/s) /
+            #   (PCIe_ov + AVX2 ~104 GB/s), cutting B=4 UVA over-fetch (+13.4% agg tok/s, +3.9% B=1).
+            # - bf16/zip_bf16_blob (33%+ residency, 2-4 misses/layer): 0.26 preserves fast LRU cache warm-up
+            #   (83.6% hit rate; lowering to 0.16 rounds F=0 on 2-3 misses and starves cache fill).
+            auto_frac = 0.16 if cache.quant_format == "fp8_block" else 0.26
 
         layer_rows = self._profile_layer_rows()
         if layer_rows is None:
@@ -1382,6 +1685,11 @@ class Engine:
         # round a batch up to the largest captured size; cover both.
         max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
         max_tokens *= config.decode_rows_per_req
+        from freetoken.zip_config import moe_agent_sparse_prefill_enabled
+
+        if config.moe_strategy == "hybrid" and moe_agent_sparse_prefill_enabled():
+            # Size pinned CPU MoE IO for Heavy-Tail Hybrid GPU/CPU Prefill (<=4096 tok)
+            max_tokens = max(max_tokens, 4096)
         # Match GraphRunner's explicit-size precedence, including an empty list.
         if config.cuda_graph_bs is not None:
             graph_enabled = bool(config.cuda_graph_bs)
@@ -1621,19 +1929,35 @@ class Engine:
             self.spec.attach(self)
         # reuse the startup-resolved bs set (see above)
         self.graph_runner = self._make_graph_runner(prior_graph_bs, free_min, aligned_max_seq_len)
+        if getattr(self, "vmm_controller", None) is not None:
+            self.vmm_controller._graph_recapture_count += 1
 
     def _make_graph_runner(self, cuda_graph_bs, free_memory: int, max_seq_len: int) -> GraphRunner:
         """The target's graphs: the decode family, or with speculative decoding the verify family in its place."""
         config = self.config
         rows = config.decode_rows_per_req
-        verify = {}
+        split_lm = self._lm_head_certlod is not None
+        out_dt = self.dtype if split_lm else torch.float32
+        verify: dict[str, Any] = {}
+
+        def _decode_hook(batch: Batch) -> None:
+            if split_lm:
+                batch._return_hidden_only = True
+
+        def _verify_hook(batch: Batch) -> None:
+            self._prepare_verify_batch(batch)
+            if split_lm:
+                batch._return_hidden_only = True
+
         if rows > 1:
             # every decode step is a verify; the verify scratch has max_running_req rows
             cuda_graph_bs = [
                 bs for bs in _determine_cuda_graph_bs(cuda_graph_bs, config.cuda_graph_max_bs, free_memory)
                 if bs <= config.max_running_req
             ]
-            verify = dict(rows_per_req=rows, phase="verify", batch_hook=self._prepare_verify_batch)
+            verify = dict(rows_per_req=rows, phase="verify", batch_hook=_verify_hook)
+        elif split_lm:
+            verify = dict(batch_hook=_decode_hook)
         runner = GraphRunner(
             stream=self.stream,
             device=self.device,
@@ -1646,31 +1970,32 @@ class Engine:
             dummy_req=self.dummy_req,
             moe_offload_cache=self.moe_offload_cache,
             mrope=config.model_config.model_is_mrope,
-            out_dtype=torch.float32,
+            out_dtype=out_dt,
             linear_backend=self.linear_backend,
             **verify,
         )
         if self.spec is not None:
             self.spec.capture_graphs(runner.graph_bs_list, runner.graph_pool)
         self.graph_runners = {rows: runner}
-        if self.spec is not None and getattr(config, "spec_adaptive_k", False) and rows > 5:
-            alt_rows = 5
-            try:
-                alt_dummy = replace(self.dummy_req, input_ids=torch.zeros(alt_rows, dtype=torch.int32))
-                alt = GraphRunner(
-                    stream=self.stream, device=self.device, forward=self.model.forward,
-                    attn_backend=self.attn_backend, cuda_graph_bs=runner.graph_bs_list,
-                    cuda_graph_max_bs=runner.max_graph_bs, free_memory=get_free_memory(self.device),
-                    max_seq_len=max_seq_len, dummy_req=alt_dummy,
-                    moe_offload_cache=self.moe_offload_cache,
-                    mrope=config.model_config.model_is_mrope, out_dtype=torch.float32,
-                    linear_backend=self.linear_backend, rows_per_req=alt_rows, phase="verify",
-                    batch_hook=self._prepare_verify_batch, pool=runner.graph_pool,
-                )
-                self.graph_runners[alt_rows] = alt
-                logger.info_rank0(f"SpecOffload: captured alternate verify graph rows={alt_rows}")
-            except Exception as exc:
-                logger.warning_rank0(f"SpecOffload: alternate verify graph failed: {exc!r}")
+        if self.spec is not None and getattr(self.spec, "adaptive", False) and rows > 2:
+            alt_rows_list = [5] if rows > 5 else list(range(2, rows))
+            for alt_rows in alt_rows_list:
+                try:
+                    alt_dummy = replace(self.dummy_req, input_ids=torch.zeros(alt_rows, dtype=torch.int32))
+                    alt = GraphRunner(
+                        stream=self.stream, device=self.device, forward=self.model.forward,
+                        attn_backend=self.attn_backend, cuda_graph_bs=runner.graph_bs_list,
+                        cuda_graph_max_bs=runner.max_graph_bs, free_memory=get_free_memory(self.device),
+                        max_seq_len=max_seq_len, dummy_req=alt_dummy,
+                        moe_offload_cache=self.moe_offload_cache,
+                        mrope=config.model_config.model_is_mrope, out_dtype=out_dt,
+                        linear_backend=self.linear_backend, rows_per_req=alt_rows, phase="verify",
+                        batch_hook=_verify_hook, pool=runner.graph_pool,
+                    )
+                    self.graph_runners[alt_rows] = alt
+                    logger.info_rank0(f"SpecOffload: captured alternate verify graph rows={alt_rows}")
+                except Exception as exc:
+                    logger.warning_rank0(f"SpecOffload: alternate verify graph rows={alt_rows} failed: {exc!r}")
         return runner
 
     def graph_runner_for(self, batch: Batch) -> GraphRunner:
@@ -1691,6 +2016,8 @@ class Engine:
             self.linear_state_pool.commit_verify([gdn_slot(r) for r in reqs], counts)
         if hasattr(self.attn_backend, "commit_verify"):
             self.attn_backend.commit_verify(reqs, counts)
+        if self.spec is not None and hasattr(self.spec, "commit_verify"):
+            self.spec.commit_verify(reqs, counts)
         for req, n, tokens in zip(reqs, counts, out):
             if req.output_token_counts is not None:
                 req.output_token_counts.scatter_add_(0, tokens[:n], req.output_token_counts.new_ones(n))
@@ -1702,25 +2029,28 @@ class Engine:
         fixed, per_token = self.spec.budget(config)
         return fixed, per_token * config.page_size
 
-    def forward_logits(
+    def _forward_model_output(
         self,
         batch: Batch,
         *,
         check_overflow: bool = True,
         auto_recover: bool = True,
+        return_hidden_only: bool = False,
     ) -> torch.Tensor:
-        """The batch's logits from its captured graph, or eagerly when none fits.
-
-        When a compressed zip-KV cache is active (providing ``check_overflow_bounds``), runs
-        pre-commit overflow verification BEFORE returning logits to any caller (``forward_batch``,
-        ``SpecRunner.verify_step``, or direct eval callers). On saturation, atomically restores
-        active-request KV and recurrent GDN state (leaving live sibling requests untouched),
-        expands the overflow slab preserving committed entries bit-for-bit, and replays eagerly.
-        """
         kv_cache = getattr(self, "kv_cache", None)
         kv_chk = getattr(kv_cache, "check_overflow_bounds", None) if check_overflow else None
         capturing = torch.cuda.is_current_stream_capturing()
         guard_active = (kv_chk is not None) and (not capturing)
+        rows_per_req = max(1, int(getattr(batch, "rows_per_req", 1) or 1))
+        if (
+            guard_active
+            and (batch.is_decode or getattr(batch, "phase", None) == "verify")
+            and hasattr(kv_cache, "has_safe_decode_headroom")
+            and kv_cache.has_safe_decode_headroom(batch.size * rows_per_req)
+        ):
+            # Conservative host-side upper bound guarantees overflow is mathematically impossible
+            # on this decode/verify step -> zero GPU state snapshot allocs and zero `.item()` stream syncs!
+            guard_active = False
 
         runner = self.graph_runner_for(batch)
         if hasattr(runner, "is_overflow_stale") and runner.is_overflow_stale():
@@ -1733,10 +2063,6 @@ class Engine:
             use_graph = False
         if use_graph and batch.phase == "verify" and not getattr(getattr(self, "attn_backend", None), "_supports_verify_cuda_graph", True):
             use_graph = False
-        if use_graph and type(getattr(self, "attn_backend", None)).__name__ == "ZipQSASparseAttnBackend":
-            padded = getattr(batch, "padded_reqs", None) or getattr(batch, "reqs", None) or []
-            if any(int(r.table_idx) != bi for bi, r in enumerate(padded[: batch.size])):
-                use_graph = False
 
         kv_snap = None
         lin_snap = None
@@ -1751,9 +2077,11 @@ class Engine:
 
         from freetoken.attention.qsa_zip_tiered import KVOverflowError
 
+        prev_ret_h = getattr(batch, "_return_hidden_only", False)
+        batch._return_hidden_only = return_hidden_only
         try:
             with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
-                logits = runner.replay(batch) if use_graph else self.model.forward()
+                out = runner.replay(batch) if use_graph else self.model.forward()
             if guard_active:
                 kv_chk()
         except KVOverflowError:
@@ -1781,17 +2109,48 @@ class Engine:
             self._overflow_recoveries = int(getattr(self, "_overflow_recoveries", 0)) + 1
             try:
                 with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, False):
-                    logits = self.model.forward()
+                    out = self.model.forward()
                 kv_chk()
             except BaseException:
                 _restore_both()
                 raise
+        finally:
+            batch._return_hidden_only = prev_ret_h
 
         if self.cpu_moe_executor is not None:
             # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator
             # -> stale expert outputs) as a loud error instead of silent corruption.
             self.cpu_moe_executor.raise_if_unhealthy()
-        return logits
+        return out
+
+    def forward_hidden(
+        self,
+        batch: Batch,
+        *,
+        check_overflow: bool = True,
+        auto_recover: bool = True,
+    ) -> torch.Tensor:
+        """Execute backbone (graphed or eager) and return pre-LM-Head hidden states `[B_rows, H]`."""
+        return self._forward_model_output(
+            batch, check_overflow=check_overflow, auto_recover=auto_recover, return_hidden_only=True
+        )
+
+    def forward_logits(
+        self,
+        batch: Batch,
+        *,
+        check_overflow: bool = True,
+        auto_recover: bool = True,
+    ) -> torch.Tensor:
+        """The batch's logits from its captured graph, or eagerly when none fits."""
+        if self._lm_head_certlod is not None and self._lm_head_op is not None:
+            hidden = self._forward_model_output(
+                batch, check_overflow=check_overflow, auto_recover=auto_recover, return_hidden_only=True
+            )
+            return self._lm_head_op.logits(hidden)
+        return self._forward_model_output(
+            batch, check_overflow=check_overflow, auto_recover=auto_recover, return_hidden_only=False
+        )
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
@@ -1800,15 +2159,25 @@ class Engine:
         spec_prefill = self.spec is not None and batch.is_prefill
         if spec_prefill:
             batch.features = self.spec.feature_sink(batch)
-        # Pre-commit overflow guard (+ atomic rollback/expand/replay) executes inside forward_logits
-        # strictly BEFORE advancing req.complete_one(), sampling tokens, or feeding spec.on_prefill.
-        logits = self.forward_logits(batch)
-
-        for req in batch.reqs:
-            req.complete_one()
-
-        batch_logits = logits[: batch.size]
-        next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
+        # Pre-commit overflow guard (+ atomic rollback/expand/replay) executes BEFORE advancing
+        # req.complete_one(), sampling tokens, or feeding spec.on_prefill.
+        use_certlod_greedy = (
+            self._lm_head_certlod is not None
+            and args.temperatures is None
+            and not args.penalties
+            and 1 <= batch.size <= 16
+        )
+        if use_certlod_greedy:
+            hidden = self.forward_hidden(batch)
+            for req in batch.reqs:
+                req.complete_one()
+            next_tokens_gpu = self._lm_head_certlod.argmax_exact_gpu(hidden[: batch.size]).to(torch.int32)
+        else:
+            logits = self.forward_logits(batch)
+            for req in batch.reqs:
+                req.complete_one()
+            batch_logits = logits[: batch.size]
+            next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
@@ -1878,10 +2247,39 @@ class Engine:
             f"in {started.elapsed_time(ended) / 1000.0:.3f} s"
         )
 
+    def vmm_pool_status(self, *, include_moe_hit_rate: bool = False) -> dict | None:
+        """Return live Unified CUDA VMM pool telemetry (or None when static allocation is active)."""
+        ctrl = getattr(self, "vmm_controller", None)
+        if ctrl is None:
+            return None
+        st = ctrl.status()
+        moe = getattr(self, "moe_offload_cache", None)
+        if include_moe_hit_rate and moe is not None and getattr(moe, "collect_stats", False):
+            try:
+                if moe.decode_target == "hybrid":
+                    active = int(moe.stat_active_layer.sum().item())
+                    missing = int(moe.stat_missing_layer.sum().item())
+                else:
+                    from freetoken.moe.offload_cache import Stat
+
+                    active = int(moe.lru_stats[:, Stat.ACTIVE].sum().item())
+                    missing = int(moe.lru_stats[:, Stat.MISS].sum().item())
+                if active > 0:
+                    st["moe_hit_rate"] = round(max(0.0, 1.0 - missing / active), 4)
+                    st["moe_stat_active"] = active
+                    st["moe_stat_missing"] = missing
+            except Exception:
+                pass
+        return st
+
     def shutdown(self) -> None:
         for r in getattr(self, "graph_runners", {}).values():
             r.destroy_cuda_graphs()
         self.graph_runner.destroy_cuda_graphs()
+        if getattr(self, "vmm_pool", None) is not None:
+            self.vmm_pool.close()
+            self.vmm_pool = None
+            self.vmm_controller = None
         torch.distributed.destroy_process_group()
         destroy_distributed()
 
@@ -2712,6 +3110,25 @@ def _adjust_config(config: EngineConfig):
     if is_moe:
         object.__setattr__(model_config, "moe_strategy", config.moe_strategy)
         object.__setattr__(model_config, "decode_target", _decode_target(config))
+
+    if getattr(config, "embed_weights", "gpu") == "auto":
+        from freetoken.zip_config import zipinfer_active
+
+        if (
+            zipinfer_active()
+            and is_moe
+            and is_offload_moe_strategy(config.moe_strategy)
+            and not _is_unified_memory_gpu()
+            and not getattr(model_config, "tie_word_embeddings", False)
+            and getattr(config, "online_quant", None) is None
+            and not getattr(config, "use_dummy_weight", False)
+        ):
+            override("embed_weights", "host")
+            logger.info_rank0(
+                "ZipInfer auto-selected --embed-weights host (untied MoE offload -> +~1 GiB VRAM for GPU expert slots)"
+            )
+        else:
+            override("embed_weights", "gpu")
 
     # Must stay LAST: page_size is only final here (_adjust_dsv4_config sets P=128, the
     # TRTLLM block sets 64). Also covers the programmatic LLM(...) path that bypasses parse_args.

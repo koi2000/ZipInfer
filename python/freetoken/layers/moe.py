@@ -706,9 +706,11 @@ class OffloadMoELayer(MoELayer):
                     gu_fn(x_1d, miss_1d, gu_blobs, mid_buf)
                     dn_fn(mid_buf, miss_1d, w_1d, dn_blobs, f32_tmp, out_buf.view(-1), True)
                 gpu_routed = out_buf
-            elif tc16_moe_enabled() and M_tok <= 16:
+            elif tc16_moe_enabled() and M_tok <= 32 and (M_tok * topk) <= 512:
                 from freetoken.kernel import moe_sum_reduce_triton
 
+                map_cols = 16 if M_tok <= 16 else 32
+                pack_fn = ext.pack_unique_slots_tc16 if map_cols == 16 else ext.pack_unique_slots_tc32
                 tsc_map = getattr(cache, "_zip_bf16_ov_tc16_scratch", None)
                 if tsc_map is None:
                     tsc_map = {}
@@ -718,9 +720,9 @@ class OffloadMoELayer(MoELayer):
                 if sc_tc is None:
                     sc_tc = (
                         torch.empty((M_tok * topk,), dtype=torch.int32, device=dev),
-                        torch.empty((M_tok * topk, 16), dtype=torch.int16, device=dev),
+                        torch.empty((M_tok * topk, map_cols), dtype=torch.int16, device=dev),
                         torch.empty((M_tok * topk,), dtype=torch.int32, device=dev),
-                        torch.empty((M_tok * topk, 16), dtype=torch.int16, device=dev),
+                        torch.empty((M_tok * topk, map_cols), dtype=torch.int16, device=dev),
                         torch.empty((M_tok * topk, I_dim), dtype=torch.bfloat16, device=dev),
                         torch.empty((M_tok, topk, H_dim), dtype=torch.bfloat16, device=dev),
                         torch.empty((M_tok, H_dim), dtype=torch.bfloat16, device=dev),
@@ -732,8 +734,8 @@ class OffloadMoELayer(MoELayer):
                 w_c = gpu_w.contiguous()
 
                 # 2. Main Stream: deduplicate & run ALL GPU Cache Hit Experts on SM89 Tensor Cores under PCIe H2D!
-                ext.pack_unique_slots_tc16(hit_slots, u_hit, map_hit)
-                ext.pack_unique_slots_tc16(miss_slots, u_miss, map_miss)
+                pack_fn(hit_slots, u_hit, map_hit)
+                pack_fn(miss_slots, u_miss, map_miss)
                 ext.zip_bf16_tc16_moe_gu_silu(x_c, gu_blobs, u_hit, map_hit, ic2)
                 ext.zip_bf16_tc16_moe_down(ic2, dn_blobs, w_c, u_hit, map_hit, ic3)
 
@@ -787,12 +789,18 @@ class OffloadMoELayer(MoELayer):
             alpha, limit = float(self.alpha), limit_or_inf(self)
 
             if (
-                2 <= M_tok <= 16
+                1 <= M_tok <= 32
+                and (M_tok * topk) <= 512
+                and (H % 128 == 0)
+                and (inter % 128 == 0)
+                and dt == torch.bfloat16
                 and tc16_moe_enabled()
                 and self.activation == "silu"
                 and alpha == 1.0
                 and limit == float("inf")
             ):
+                map_cols = 16 if M_tok <= 16 else 32
+                pack_fn = ext.pack_unique_slots_tc16 if map_cols == 16 else ext.pack_unique_slots_tc32
                 ftc_map = getattr(cache, "_q38_fp8_tc16_scratch", None)
                 if ftc_map is None:
                     ftc_map = {}
@@ -802,9 +810,9 @@ class OffloadMoELayer(MoELayer):
                 if fsc_tc is None:
                     fsc_tc = (
                         torch.empty((M_tok * topk,), dtype=torch.int32, device=dev),
-                        torch.empty((M_tok * topk, 16), dtype=torch.int16, device=dev),
+                        torch.empty((M_tok * topk, map_cols), dtype=torch.int16, device=dev),
                         torch.empty((M_tok * topk,), dtype=torch.int32, device=dev),
-                        torch.empty((M_tok * topk, 16), dtype=torch.int16, device=dev),
+                        torch.empty((M_tok * topk, map_cols), dtype=torch.int16, device=dev),
                         torch.empty((M_tok * topk, inter), device=dev, dtype=dt),
                         torch.empty((M_tok, topk, H), device=dev, dtype=dt),
                         torch.empty((M_tok, H), device=dev, dtype=dt),
@@ -816,8 +824,8 @@ class OffloadMoELayer(MoELayer):
                 w_c = gpu_w.contiguous()
 
                 # 2. Main Stream: deduplicate & run ALL GPU Cache Hit Experts on SM89 Tensor Cores under PCIe H2D!
-                ext.pack_unique_slots_tc16(hit_slots, u_hit, map_hit)
-                ext.pack_unique_slots_tc16(miss_slots, u_miss, map_miss)
+                pack_fn(hit_slots, u_hit, map_hit)
+                pack_fn(miss_slots, u_miss, map_miss)
                 ext.fp8_tc16_moe_gu_silu(x_c, gu, gu_s, u_hit, map_hit, ic2)
                 ext.fp8_tc16_moe_down(ic2, dn, dn_s, w_c, u_hit, map_hit, ic3)
 
@@ -905,6 +913,93 @@ class OffloadMoELayer(MoELayer):
                 alphas=cache.alphas_for_layer(self.layer_id),
                 is_prefill=True,
             )
+
+        # Agent-Aware 2-Tier Sparse Delta Prefill (zero env vars under ZIPINFER_MODE=auto):
+        #   - Tier 4B (T <= 16): Cache-preserving on-demand fetch + TC16 MoE (zero LRU wipe, 4-15x faster!)
+        #   - Tier 4C (17 <= T <= num_experts): Active-only + Hit-D2D sparse buffer-0 fetch (0 dead experts!)
+        T_pf = int(hidden_states.shape[0])
+        from freetoken.zip_config import moe_agent_sparse_prefill_enabled
+
+        if (
+            moe_agent_sparse_prefill_enabled()
+            and not cache.is_cpu_layer(self.layer_id)
+            and self.layer_id not in cache._unpinned_layers
+            and cache.device.type == "cuda"
+        ):
+            if (
+                1 <= T_pf <= 16
+                and (T_pf * self.top_k) <= min(cache.pool_sizes)
+                and (T_pf * self.top_k) <= int(cache.evict_slots.shape[0])
+            ):
+                if (
+                    cache.decode_target == "hybrid"
+                    and cache.cpu_executor is not None
+                    and T_pf <= int(cache.cpu_executor.max_tokens)
+                ):
+                    return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+                cache.ensure_experts(self.layer_id, topk_ids)
+                cache.copy_missing()
+                return self._expert_gemm(
+                    cache,
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    views=cache.pool_bank_views(self.layer_id),
+                    n=None,
+                    alphas=cache.alphas_for_slots(self.layer_id),
+                    is_prefill=False,
+                )
+            is_3way_fmt = bool(
+                getattr(cache, "_zip_bf16_blob_mode", False) or cache.quant_format == "fp8_block"
+            )
+            if (
+                17 <= T_pf <= 4096
+                and cache.decode_target == "hybrid"
+                and cache.cpu_executor is not None
+                and T_pf <= int(cache.cpu_executor.max_tokens)
+                and is_3way_fmt
+            ):
+                plan = cache.plan_and_materialize_hybrid_active_prefill_layer(
+                    self.layer_id, hidden_states, topk_weights, topk_ids
+                )
+                if plan is not None:
+                    views, gpu_ids, pending = plan
+                    cache._active_prefill_has_masked_routes = (pending is not None)
+                    try:
+                        gpu_out = self._expert_gemm(
+                            cache,
+                            hidden_states,
+                            topk_weights,
+                            gpu_ids,
+                            views=views,
+                            n=self.num_experts,
+                            alphas=cache.alphas_for_layer(self.layer_id),
+                            is_prefill=True,
+                        )
+                    finally:
+                        cache._active_prefill_has_masked_routes = False
+                        cache.release_prefill_layer(self.layer_id)
+                    if pending is not None:
+                        return cache.cpu_executor.decode_sync(pending, add_to=gpu_out)
+                    return gpu_out
+            if 17 <= T_pf <= int(self.num_experts * 1.5) and is_3way_fmt:
+                views = cache.materialize_active_prefill_layer(self.layer_id, topk_ids)
+                if views is not None:
+                    try:
+                        out = self._expert_gemm(
+                            cache,
+                            hidden_states,
+                            topk_weights,
+                            topk_ids,
+                            views=views,
+                            n=self.num_experts,
+                            alphas=cache.alphas_for_layer(self.layer_id),
+                            is_prefill=True,
+                        )
+                    finally:
+                        cache.release_prefill_layer(self.layer_id)
+                    return out
+
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache)
             out = self._expert_gemm(

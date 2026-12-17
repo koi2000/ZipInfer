@@ -64,6 +64,11 @@ class SpecRunner:
         proposer_class(config).prepare_target(config, model)
 
     @classmethod
+    def weight_bytes(cls, config) -> int:
+        fn = getattr(proposer_class(config), "weight_bytes", None)
+        return int(fn(config)) if fn is not None else 0
+
+    @classmethod
     def budget(cls, config) -> tuple[int, int]:
         return proposer_class(config).budget(config)
 
@@ -74,7 +79,9 @@ class SpecRunner:
     def attach(self, engine) -> None:
         """Second construction phase, after the pools and before graph capture."""
         self.engine = engine
-        self._host = torch.zeros(self.config.max_running_req + 1, self.k + 2, dtype=torch.int64, pin_memory=True)
+        self._host = torch.zeros(
+            self.config.max_running_req + 1, self.k + 2, dtype=torch.int64, pin_memory=self.device.type == "cuda"
+        )
         pool = engine.linear_state_pool
         states = {s.name: pool.slot_state(s.name) for s in self.config.spec_slot_states} if pool is not None else {}
         self.proposer.attach(DraftContext(
@@ -109,24 +116,47 @@ class SpecRunner:
         # each request's rows read its pending token then its drafts
         drafts = batch.input_ids[: bs * width].view(bs, width)[:, 1:].to(torch.int64)
         batch.features = self.feature_sink(batch)
-        logits = engine.forward_logits(batch)[: bs * width]
         proposal, self._proposal = self._proposal, None
-        if proposal.draft_support_probs is not None:
-            out, emitted = reject_with_draft_probs(
-                logits, drafts, proposal.draft_support_ids, proposal.draft_support_probs, sample_args, engine.sampler,
-            )
+        cert = getattr(engine, "_lm_head_certlod", None)
+        n_rows = bs * width
+        if (
+            cert is not None
+            and proposal.draft_support_probs is None
+            and sample_args.temperatures is None
+            and not sample_args.penalties
+            and 1 <= n_rows <= 64
+        ):
+            hidden = engine.forward_hidden(batch)[:n_rows]
+            k = drafts.shape[1]
+            max_b = max(1, int(getattr(cert, "_max_b", 16)))
+            if n_rows <= max_b:
+                argmax_ids = cert.argmax_exact_gpu(hidden)
+            else:
+                argmax_ids = torch.cat(
+                    [cert.argmax_exact_gpu(hidden[s : s + max_b]) for s in range(0, n_rows, max_b)],
+                    dim=0,
+                )
+            out = argmax_ids.view(bs, k + 1).to(torch.int64)
+            emitted = (drafts == out[:, :k]).to(torch.int64).cumprod(dim=1).sum(dim=1)
         else:
-            out, emitted = reject(logits, drafts, sample_args, engine.sampler)
+            logits = engine.forward_logits(batch)[:n_rows]
+            if proposal.draft_support_probs is not None:
+                out, emitted = reject_with_draft_probs(
+                    logits, drafts, proposal.draft_support_ids, proposal.draft_support_probs, sample_args, engine.sampler,
+                )
+            else:
+                out, emitted = reject(logits, drafts, sample_args, engine.sampler)
         host = self._host[:bs, : width + 1]
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
-        copy_done = torch.cuda.Event()
-        copy_done.record(engine.stream)
+        copy_done = torch.cuda.Event() if self.device.type == "cuda" else None
+        if copy_done is not None:
+            copy_done.record(engine.stream)
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
         self.proposer.post_verify(batch, out, emitted)
         return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
 
     def observe_accept(self, counts: List[int]) -> None:
-        """Research controller: shrink k when accepted drafts are low, grow when high."""
+        """Adaptive speculative step controller: shrink k when accepted drafts are low, grow when high."""
         if not self.adaptive or not counts:
             return
         accepted = sum(max(0, int(c) - 1) for c in counts) / len(counts)
@@ -134,10 +164,21 @@ class SpecRunner:
         self._adapt_steps += 1
         if self._adapt_steps % 4:
             return
-        if self._accept_ema <= 0.4 * self.active_k and self.active_k > 4:
-            self.active_k = max(4, self.active_k // 2)
-        elif self._accept_ema >= 0.75 * self.active_k and self.active_k < self.k:
-            self.active_k += 1
+        if self.k <= 4:
+            # MTP regime (k in 1..4): step smoothly between 1..k based on marginal draft yield
+            if self._accept_ema <= 0.60 * self.active_k and self.active_k > 1:
+                self.active_k -= 1
+            elif self._accept_ema >= 0.85 * self.active_k and self.active_k < self.k:
+                self.active_k += 1
+        else:
+            if self._accept_ema <= 0.4 * self.active_k and self.active_k > 4:
+                self.active_k = max(4, self.active_k // 2)
+            elif self._accept_ema >= 0.75 * self.active_k and self.active_k < self.k:
+                self.active_k += 1
 
     def release(self, req: Req) -> None:
         self.proposer.release(req)
+
+    def commit_verify(self, reqs: List[Req], counts: List[int]) -> None:
+        if hasattr(self.proposer, "commit_verify"):
+            self.proposer.commit_verify(reqs, counts)

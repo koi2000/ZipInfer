@@ -55,8 +55,12 @@ class LLM(Scheduler):
             raise RequestAllFinished()
         results: List[BaseBackendMsg] = []
         added, sum_input_len = 0, 0
+        min_batch = max(1, int(getattr(self.config, "max_running_req", 1) or 1))
         for tokens_or_prompt, sampling_params, images in self.pending_requests:
-            if sum_input_len >= self.prefill_budget:
+            # Always feed at least max_running_req requests into PrefillManager so concurrent
+            # prefix-sharing requests (e.g. parallel Agent subagents sharing a cached 4K+ prefix)
+            # coalesce into ONE prefill batch; PrefillAdder enforces prefill_budget on uncached tokens.
+            if added >= min_batch and sum_input_len >= self.prefill_budget:
                 break
             input_ids = self._tokenize_one(tokens_or_prompt)
             msg = UserMsg(uid=0, input_ids=input_ids, sampling_params=sampling_params)

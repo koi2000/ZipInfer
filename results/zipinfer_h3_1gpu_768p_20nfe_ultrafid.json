@@ -1,0 +1,88 @@
+{
+  "model": "MiniMax-H3",
+  "mode": "ultrafid",
+  "gpus": "1",
+  "num_gpus": 1,
+  "short_edge": 768,
+  "steps": 20,
+  "seed": 1101,
+  "returncode": 0,
+  "proc_wall_s": 743.02,
+  "stages": {
+    "InputValidationStage": 0.03,
+    "MiniMaxH3PartitionAdmissionStage": 0.0,
+    "MiniMaxH3TextEncodingStage": 4.318,
+    "MiniMaxH3VisualEncodingStage": 0.001,
+    "MiniMaxH3AudioEncodingStage": 0.0,
+    "MiniMaxH3LatentPreparationStage": 0.1,
+    "MiniMaxH3TimestepPreparationStage": 0.046,
+    "MiniMaxH3DenoisingStage": 169.26,
+    "MiniMaxH3DecodingStage": 13.813,
+    "Scheduler.return_result.spill_arrays": 0.0,
+    "Scheduler.return_result.spill_cuda": 0.0,
+    "SchedulerClient.materialize_file_refs": 0.0,
+    "perf_total_s": 187.798,
+    "denoise_steps_s": [
+      17.715,
+      7.718,
+      7.733,
+      7.772,
+      7.784,
+      7.802,
+      7.813,
+      7.827,
+      7.837,
+      7.838,
+      7.847,
+      7.845,
+      7.855,
+      7.852,
+      7.857,
+      7.853,
+      7.868,
+      7.865,
+      7.859,
+      7.871
+    ],
+    "step0_s": 17.715,
+    "median_step_s": 7.847,
+    "peak_reserved_mb": 20460.0,
+    "peak_allocated_mb": 17936.3,
+    "TextEncoding_s": 4.318,
+    "Denoising_s": 169.26,
+    "Decoding_s": 13.813
+  },
+  "env_snapshot": {
+    "ZIPH3_ATTN": "v3_bk128",
+    "ZIPH3_FUSED_QKROPE": "0",
+    "ZIPH3_GEMM": "perrow_ultrafid",
+    "ZIPH3_M_CHUNK": "16384",
+    "ZIPH3_RING_V3": "0",
+    "ZIPH3_SHM_RING": "0",
+    "ZIPH3_V3_PV_SKIP_TAU": "0.0"
+  },
+  "git_head": "ae062c8fedf0dc5cba60e5df3fd6498d1c852252",
+  "git_dirty": true,
+  "quality": {
+    "cand_sha256": "f06bdac233b562397cddebcb6e92b7eb7aa4d4090cf4ca4ce76f1d0b23347786",
+    "ref_sha256": "2f62c69ff8fc9be84a1e2120b5175661fd415c85b44a316f8cfa1b87991f8f09",
+    "mp4_bit_exact": false,
+    "video": {
+      "frames": 107,
+      "shape": [
+        768,
+        1344,
+        3
+      ],
+      "max_abs_diff": 233,
+      "mean_abs_diff": 9.0432,
+      "global_psnr_db": 23.34,
+      "mean_frame_psnr_db": 23.719,
+      "mean_ssim": 0.7832
+    },
+    "audio": {
+      "max_abs_diff": 0.070583,
+      "mean_abs_diff": 0.00274
+    }
+  }
+}

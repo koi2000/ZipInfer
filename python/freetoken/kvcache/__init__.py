@@ -70,7 +70,14 @@ def resolve_pool_class(model_config: ModelConfig) -> type[BaseKVCachePool]:
         return MLAKVCache
     if AttnType.QSA in types:
         from freetoken.attention.qsa_zip_tiered import ZipQSAKVCache, zip_kv_enabled
-        if zip_kv_enabled():
+        qsa_specs = [s for s in specs if s.attn_type == AttnType.QSA]
+        if (
+            zip_kv_enabled()
+            and len(qsa_specs) == 1
+            and qsa_specs[0].head_dim == 256
+            and qsa_specs[0].num_kv_heads == 2
+            and qsa_specs[0].index_ratio == 4
+        ):
             return ZipQSAKVCache
         from .qsa_pool import QSAKVCache
 
@@ -79,8 +86,9 @@ def resolve_pool_class(model_config: ModelConfig) -> type[BaseKVCachePool]:
         from .bsa_pool import BSAKVCache
 
         return BSAKVCache
+    import torch
     from freetoken.attention.gqa_zip_tiered import ZipMHAKVCache, zip_gqa_kv_enabled
-    if zip_gqa_kv_enabled() and getattr(model_config, "head_dim", 0) == 256 and getattr(model_config, "num_kv_heads", 0) == 2:
+    if zip_gqa_kv_enabled() and getattr(model_config, "head_dim", 0) == 256 and getattr(model_config, "num_kv_heads", 0) in (2, 4, 8):
         return ZipMHAKVCache
     from .mha_pool import MHAKVCache
 
@@ -218,11 +226,21 @@ def create_kvcache_pool(
     # layer_ids is mandatory here -- the model is hybrid-linear, and letting MHAKVCache back
     # all num_layers would allocate K/V slabs for the GDN layers too.
     if len(kv_specs) == 1 and kv_specs[0].attn_type == _AttnType.QSA:
+        import torch as _torch
         from freetoken.attention.qsa_zip_tiered import ZipQSAKVCache, zip_kv_enabled
         from .qsa_pool import QSAKVCache
 
-        pool_cls = ZipQSAKVCache if zip_kv_enabled() else QSAKVCache
         spec = kv_specs[0]
+        use_zip_qsa = (
+            zip_kv_enabled()
+            and page_size == 64
+            and spec.index_ratio == 4
+            and spec.head_dim == 256
+            and spec.num_kv_heads == 2
+            and dtype == _torch.bfloat16
+            and kv_format == NONE
+        )
+        pool_cls = ZipQSAKVCache if use_zip_qsa else QSAKVCache
         if num_req_slots is None:
             raise ValueError("QSA pools need num_req_slots (max_running_req + 1)")
         return pool_cls(
@@ -287,8 +305,9 @@ def create_kvcache_pool(
     spec = kv_specs[0] if len(kv_specs) == 1 else None
     n_kvh = spec.num_kv_heads if spec is not None else model_config.num_kv_heads
     h_dim = spec.head_dim if spec is not None else model_config.head_dim
+    import torch
     from freetoken.attention.gqa_zip_tiered import ZipMHAKVCache, zip_gqa_kv_enabled
-    if zip_gqa_kv_enabled() and h_dim == 256 and n_kvh == 2:
+    if zip_gqa_kv_enabled() and h_dim == 256 and n_kvh in (2, 4, 8) and dtype == torch.bfloat16:
         return ZipMHAKVCache(
             num_kv_heads=n_kvh,
             num_pages=num_pages,

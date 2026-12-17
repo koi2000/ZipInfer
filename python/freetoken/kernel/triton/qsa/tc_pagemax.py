@@ -26,7 +26,9 @@ import triton.language as tl
 
 
 def qsa_tc_pagemax_enabled() -> bool:
-    return os.getenv("FREETOKEN_Q38_TC_PAGEMAX", "1").strip().lower() not in {"0", "false", "no", "off"}
+    from freetoken.zip_config import tc_pagemax_enabled_cfg
+
+    return tc_pagemax_enabled_cfg()
 
 
 @triton.jit

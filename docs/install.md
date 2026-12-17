@@ -1,58 +1,64 @@
-# Install
+# Installation
 
-AMD users: see the [AMD ROCm installation guide (WIP)](install_amd.md).
+AMD ROCm users: see the [AMD ROCm installation guide (WIP)](install_amd.md).
 
 ## Requirements
 
-- Linux x86_64, NVIDIA GPU, driver r580+ (CUDA 13)
-- Python >= 3.10, with [uv](https://docs.astral.sh/uv/) recommended (plain
-  `pip` + `venv` works too)
+- **OS**: Linux x86_64
+- **GPU**: NVIDIA GPU (Flagship: RTX 4090 SM89 24 GiB; compatible down to 12–16 GiB consumer GPUs and SM80/SM90 datacenter GPUs)
+- **Driver &amp; CUDA**: NVIDIA driver r580+ with CUDA 12.4 / 13.0–13.2 toolkit (`nvcc` on `PATH` for JIT CUDA kernel compilation)
+- **Python**: `>= 3.10` ([uv](https://docs.astral.sh/uv/) recommended; plain `pip` + `venv` works too)
 
-## Method 1: Install from PyPI
+---
+
+## Method 1: Install ZipInfer from Source (Recommended)
 
 ```bash
+git clone https://github.com/koi2000/ZipInfer.git
+cd ZipInfer
 uv venv && source .venv/bin/activate
-uv pip install "freetoken[accel]"
+uv pip install -e ".[accel,dev]"
 ```
 
-CUDA kernels are JIT-compiled on first use, need a CUDA 13 toolkit with `nvcc` on PATH.
-
-## Method 2: Install from source
+With plain `pip`:
 
 ```bash
-git clone https://github.com/FlashML-org/FreeToken.git && cd FreeToken
-uv venv && source .venv/bin/activate
-uv pip install -e ".[accel]"
+git clone https://github.com/koi2000/ZipInfer.git
+cd ZipInfer
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]" --no-build-isolation
 ```
 
-## Method 3: Nightly wheels
-
-Every night `main` is built into a wheel pair on the rolling
-[`nightly` release](https://github.com/FlashML-org/FreeToken/releases/tag/nightly):
-the `freetoken` runtime (CPython 3.12, Linux x86_64) and the matching
-`freetoken-kernel-cache` with FreeToken's own CUDA kernels prebuilt.
-Install both from the URLs on that release page:
+Or run directly from a source checkout without installing:
 
 ```bash
-uv pip install \
-  "freetoken[accel] @ https://github.com/FlashML-org/FreeToken/releases/download/nightly/<runtime wheel>" \
-  "https://github.com/FlashML-org/FreeToken/releases/download/nightly/<kernel-cache wheel>"
+export PYTHONPATH="$(pwd)/python:${PYTHONPATH:-}"
 ```
 
-Filenames carry a `+g<sha>` build stamp and change every night, and the `nightly`
-tag moves with them. Pin a wheel URL, never the tag. A local copy of the tag goes
-stale: `git fetch` leaves it alone and `git fetch --tags` refuses to overwrite it;
-refresh it with `git fetch --force origin tag nightly`. `engine-linux_x86_64.json`
-next to the wheels names the current pair for scripts.
+!!! tip "CUDA Toolkit Selection"
+    Custom SM89 CUDA/PTX extensions (`OS-ZipFloat`, `ZipScale-FP16/FP8`, `ZipMP-4Pipe`, `ZipKV`, `CertLOD`, `ZipDet`) JIT-compile on first launch and cache automatically under `~/.cache/freetoken/`. Ensure `CUDA_HOME` / `nvcc` matches your PyTorch CUDA major version (e.g., `CUDA_HOME=/usr/local/cuda-13.2` for PyTorch `cu130`).
 
-## Verify
+---
+
+## Optional Extras
+
+| Extra | Command | Purpose |
+| :--- | :--- | :--- |
+| **`accel`** | `uv pip install -e ".[accel]"` | Native FlashInfer (`fi`) + `sglang-kernel` (`sgl`) fast paths |
+| **`dev`** | `uv pip install -e ".[dev]"` | `pytest` test suite |
+| **`docs`** | `uv pip install -e ".[docs]"` | Build/preview this MkDocs Material site locally (`mkdocs serve`) |
+
+---
+
+## Verify Installation
 
 ```bash
-source .venv/bin/activate
-ft --version
-ft serve --model ~/path/to/Qwen3.6-35B-A3B
-curl http://127.0.0.1:1919/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen3.6-35B-A3B","messages":[{"role":"user","content":"hi"}]}'
+# 1. Pure-CPU codec & hardware-planner smoke tests (0 GPU required)
+CUDA_VISIBLE_DEVICES="" pytest tests/test_convert_zipfloat_cpu.py tests/test_zipinfer_profile_cpu.py
+
+# 2. Check CLI & launch a server
+zipinfer --version
+python scripts/zipinfer_launch.py --model /path/to/Qwen4-35B-A3B --ctx 131072 --concurrency 4 --dry-run
 ```
 
-Then head to [quickstart.md](quickstart.md).
+Next step: head to the [Quickstart](quickstart.md) guide.

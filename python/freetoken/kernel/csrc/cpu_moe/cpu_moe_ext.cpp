@@ -285,31 +285,62 @@ struct CpuMoeExecutor {
       const int h0 = static_cast<int>(p) * p2_blk;
       const int h1 = std::min(H, h0 + p2_blk);
       const int hlen = h1 - h0;
-      float route_part[kMaxMultiTokens * kMaxTopK * kRowBlock];
-      float tmp_part[kMaxMultiTokens * kRowBlock];
       const MoeFormat& f = format_of(t);
-      for (const ExpertGroup& eg : expert_groups) {
-        f.down_expert_multi(static_cast<int>(t.layer), eg.e, eg.dn_items, eg.count, h0, h1, tmp_part);
-        for (int j = 0; j < eg.count; ++j) {
-          std::memcpy(route_part + static_cast<size_t>(eg.dn_items[j].r) * kRowBlock,
-                      tmp_part + static_cast<size_t>(j) * kRowBlock,
-                      sizeof(float) * static_cast<size_t>(hlen));
-        }
-      }
       const bool rounds_routes = f.rounds_routes();
-      for (const int tok : active_tokens) {
-        bf16_t* y_row = io_y + static_cast<size_t>(tok) * H;
-        for (int h = h0; h < h1; ++h) {
-          float acc = 0.0f;
-          for (int k = 0; k < top_k; ++k) {
-            const size_t r = static_cast<size_t>(tok) * top_k + k;
-            const int e = io_ids[r];
-            if (e < 0 || e >= num_experts) continue;
-            const float w = apply_on_input ? 1.0f : io_w[r];
-            const float v = route_part[r * kRowBlock + (h - h0)] * w;
-            acc += rounds_routes ? bf16_to_f32(f32_to_bf16(v)) : v;
+      float tmp_part[kMaxMultiTokens * kRowBlock];
+      if (static_cast<int>(t.num_tokens) <= kMaxMultiTokens) {
+        float route_part[kMaxMultiTokens * kMaxTopK * kRowBlock];
+        for (const ExpertGroup& eg : expert_groups) {
+          f.down_expert_multi(static_cast<int>(t.layer), eg.e, eg.dn_items, eg.count, h0, h1, tmp_part);
+          for (int j = 0; j < eg.count; ++j) {
+            std::memcpy(route_part + static_cast<size_t>(eg.dn_items[j].r) * kRowBlock,
+                        tmp_part + static_cast<size_t>(j) * kRowBlock,
+                        sizeof(float) * static_cast<size_t>(hlen));
           }
-          y_row[h] = f32_to_bf16(acc);
+        }
+        for (const int tok : active_tokens) {
+          bf16_t* y_row = io_y + static_cast<size_t>(tok) * H;
+          for (int h = h0; h < h1; ++h) {
+            float acc = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+              const size_t r = static_cast<size_t>(tok) * top_k + k;
+              const int e = io_ids[r];
+              if (e < 0 || e >= num_experts) continue;
+              const float w = apply_on_input ? 1.0f : io_w[r];
+              const float v = route_part[r * kRowBlock + (h - h0)] * w;
+              acc += rounds_routes ? bf16_to_f32(f32_to_bf16(v)) : v;
+            }
+            y_row[h] = f32_to_bf16(acc);
+          }
+        }
+      } else {
+        // Large-batch sparse Agent delta prefill path (num_tokens > kMaxMultiTokens):
+        // L1-resident per-token accumulator ([num_tokens, hlen] <= 16 KiB for T<=512, hlen<=8)
+        // reads each deduplicated tail expert from Host RAM ONCE across all its routed tokens!
+        thread_local std::vector<float> tok_acc;
+        const size_t need = static_cast<size_t>(t.num_tokens) * static_cast<size_t>(hlen);
+        if (tok_acc.size() < need) tok_acc.resize(need);
+        for (const int tok : active_tokens) {
+          std::memset(tok_acc.data() + static_cast<size_t>(tok) * hlen, 0, sizeof(float) * static_cast<size_t>(hlen));
+        }
+        for (const ExpertGroup& eg : expert_groups) {
+          f.down_expert_multi(static_cast<int>(t.layer), eg.e, eg.dn_items, eg.count, h0, h1, tmp_part);
+          for (int j = 0; j < eg.count; ++j) {
+            const int tok = eg.dn_items[j].tok;
+            const int64_t r = eg.dn_items[j].r;
+            const float w = apply_on_input ? 1.0f : io_w[r];
+            float* acc = tok_acc.data() + static_cast<size_t>(tok) * hlen;
+            const float* src = tmp_part + static_cast<size_t>(j) * kRowBlock;
+            for (int dh = 0; dh < hlen; ++dh) {
+              const float v = src[dh] * w;
+              acc[dh] += rounds_routes ? bf16_to_f32(f32_to_bf16(v)) : v;
+            }
+          }
+        }
+        for (const int tok : active_tokens) {
+          bf16_t* y_row = io_y + static_cast<size_t>(tok) * H + h0;
+          const float* acc = tok_acc.data() + static_cast<size_t>(tok) * hlen;
+          for (int dh = 0; dh < hlen; ++dh) y_row[dh] = f32_to_bf16(acc[dh]);
         }
       }
       return;
@@ -430,7 +461,7 @@ struct CpuMoeExecutor {
       else
         std::memset(io_y + static_cast<size_t>(tok) * params.H, 0, sizeof(bf16_t) * params.H);
     }
-    use_expert_dedup = dedup_env_enabled && (num_tokens > 1) && (num_tokens <= kMaxMultiTokens) && !active_routes.empty();
+    use_expert_dedup = dedup_env_enabled && (num_tokens > 1) && !active_routes.empty();
     if (use_expert_dedup) {
       expert_groups.clear();
       const int top_k = params.top_k, H = params.H, I = params.I;
@@ -438,7 +469,7 @@ struct CpuMoeExecutor {
         const int tok = static_cast<int>(r / top_k);
         const int e = io_ids[r];
         int gidx = group_of_expert[e];
-        if (gidx < 0) {
+        if (gidx < 0 || expert_groups[gidx].count >= kMaxMultiTokens) {
           gidx = static_cast<int>(expert_groups.size());
           group_of_expert[e] = gidx;
           expert_groups.emplace_back();

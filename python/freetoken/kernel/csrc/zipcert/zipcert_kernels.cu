@@ -2169,6 +2169,620 @@ std::vector<torch::Tensor> attn_stage2_splitS_inorder_masked(
     return {out, kept};
 }
 
+// ============================================================================
+// PART 3: Single-Copy CertLOD-ZipFloat (0 W_bf16 duplicate, 0 W_p1, <16 b/w VRAM!)
+//   - Stage 1: Fused P0 4-bit scan -> writes ONLY L2-hot upper_out[B, V] + GPU atomicMax
+//              of (s_hat, v) seed & lower-bound tau[B] (0 s_hat/lower HBM traffic, 0 argmax!)
+//   - Stage 2: Exact OS-ZipFloat seed verify on B rows -> tightens tau[B] (~2 us)
+//   - Stage 3: Warp-ballot compaction from L2-hot upper_out -> (surv_b, surv_v, d_n_surv)
+//   - Stage 4: Direct single-row OS-ZipFloat decode & exact BF16 dot on survivors +
+//              GPU uint64 atomicMax argmax with deterministic smallest-v tie-breaking!
+// ============================================================================
+
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
+    uint32_t u = __float_as_uint(f);
+    uint32_t mask = -static_cast<int32_t>(u >> 31) | 0x80000000u;
+    return u ^ mask;
+}
+
+__device__ __forceinline__ float ordered_u32_to_float(uint32_t o) {
+    uint32_t mask = ((o >> 31) - 1u) | 0x80000000u;
+    return __uint_as_float(o ^ mask);
+}
+
+// Pack (score, v) into uint64 so atomicMax picks largest score and, on ties, smallest v!
+__device__ __forceinline__ uint64_t pack_score_vid(float score, int v) {
+    uint64_t hi = static_cast<uint64_t>(float_to_ordered_u32(score));
+    uint64_t lo = static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(v));
+    return (hi << 32) | lo;
+}
+
+__device__ __forceinline__ void atomic_max_f32(float* addr, float val) {
+    int* iaddr = reinterpret_cast<int*>(addr);
+    int old = *iaddr, assumed;
+    do {
+        assumed = old;
+        if (__int_as_float(assumed) >= val) break;
+        old = atomicCAS(iaddr, assumed, __float_as_int(val));
+    } while (assumed != old);
+}
+
+// Exact single-row OS-ZipFloat dot product with BF16 activation row (1 warp per row, K % blk == 0).
+__device__ __forceinline__ float zf_row_dot_bf16_warp(
+    int v, int K, int blk,
+    const uint8_t* __restrict__ p8,
+    const uint8_t* __restrict__ ec,
+    const uint8_t* __restrict__ lut,
+    const int32_t* __restrict__ eo,
+    const uint8_t* __restrict__ esc,
+    const __nv_bfloat16* __restrict__ x_row,
+    int lane
+) {
+    const int nb_per_row = K / blk;
+    const int plane = blk >> 3;
+    const int bid0 = v * nb_per_row;
+    float acc = 0.0f;
+
+    for (int b = 0; b < nb_per_row; ++b) {
+        const int bid = bid0 + b;
+        const uint8_t* p8_b = p8 + static_cast<size_t>(bid) * blk;
+        const uint8_t* ec0_b = ec + static_cast<size_t>(bid) * (3 * plane);
+        const uint8_t* ec1_b = ec0_b + plane;
+        const uint8_t* ec2_b = ec1_b + plane;
+        const uint2 lw = *reinterpret_cast<const uint2*>(lut + static_cast<size_t>(bid) * 8);
+        const uint32_t lut0 = lw.x, lut1 = lw.y;
+        const uint8_t* esc_b = esc + __ldg(&eo[bid]);
+        int esc_run = 0;
+
+        for (int p_base = 0; p_base < plane; p_base += 32) {
+            int p = p_base + lane;
+            uint32_t m0 = (p < plane) ? __ldcs(&ec0_b[p]) : 0u;
+            uint32_t m1 = (p < plane) ? __ldcs(&ec1_b[p]) : 0u;
+            uint32_t m2 = (p < plane) ? __ldcs(&ec2_b[p]) : 0u;
+            uint32_t em = m0 & m1 & m2;
+            int my_esc = esc_run;
+            if (__any_sync(0xFFFFFFFFu, em != 0u)) {
+                int ecnt = __popc(em);
+                int pref = ecnt;
+                #pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    int val = __shfl_up_sync(0xFFFFFFFFu, pref, off);
+                    if (lane >= off) pref += val;
+                }
+                my_esc = esc_run + (pref - ecnt);
+                esc_run += __shfl_sync(0xFFFFFFFFu, pref, 31);
+            }
+            if (p < plane) {
+                int k0 = b * blk + (p << 3);
+                uint2 p8v = __ldcs(reinterpret_cast<const uint2*>(p8_b + (p << 3)));
+                uint4 xv = *reinterpret_cast<const uint4*>(x_row + k0);
+                const __nv_bfloat16* x8 = reinterpret_cast<const __nv_bfloat16*>(&xv);
+                auto dec_mul = [&](uint32_t sm, int j) -> float {
+                    uint32_t c = ((m0 >> j) & 1u) | (((m1 >> j) & 1u) << 1) | (((m2 >> j) & 1u) << 2);
+                    uint32_t ex = __byte_perm(lut0, lut1, c) & 0xFFu;
+                    if (em & (1u << j)) ex = static_cast<uint32_t>(__ldcs(&esc_b[my_esc++]));
+                    uint16_t bf_u16 = static_cast<uint16_t>(((sm & 0x80u) << 8) | ((ex & 0xFFu) << 7) | (sm & 0x7Fu));
+                    __nv_bfloat16 wb = *reinterpret_cast<const __nv_bfloat16*>(&bf_u16);
+                    return __bfloat162float(wb) * __bfloat162float(x8[j]);
+                };
+                acc += dec_mul((p8v.x >>  0) & 0xFFu, 0) + dec_mul((p8v.x >>  8) & 0xFFu, 1)
+                     + dec_mul((p8v.x >> 16) & 0xFFu, 2) + dec_mul((p8v.x >> 24) & 0xFFu, 3)
+                     + dec_mul((p8v.y >>  0) & 0xFFu, 4) + dec_mul((p8v.y >>  8) & 0xFFu, 5)
+                     + dec_mul((p8v.y >> 16) & 0xFFu, 6) + dec_mul((p8v.y >> 24) & 0xFFu, 7);
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    return acc;
+}
+
+template <int B_TILE>
+__global__ void __launch_bounds__(256, 3) zipcert_p0_scan_fused_kernel(
+    const uint8_t* __restrict__ W_p0,      // [V, K/2] uint8
+    const __nv_bfloat16* __restrict__ S,   // [V, K/128] bf16
+    const float* __restrict__ R_p0,        // [V] fp32
+    const __nv_bfloat16* __restrict__ X,   // [B, K] bf16
+    const float* __restrict__ X_norm,      // [B] fp32
+    float* __restrict__ upper_out,         // [B, V] fp32 (ONLY 1 buffer, L2-resident!)
+    unsigned long long* __restrict__ seed_packed, // [B] packed (s_hat, v)
+    float* __restrict__ batch_tau,         // [B] max lower bound
+    int B, int V, int K
+) {
+    __shared__ __nv_bfloat16 sm_X[B_TILE][256]; // Half the SMEM of FP32 -> 3-4 CTAs/SM!
+    __shared__ unsigned long long sm_seed[B_TILE][8];
+    __shared__ float sm_tau[B_TILE][8];
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int v = blockIdx.x * 8 + wid;
+    const bool valid_v = (v < V);
+
+    const int num_blocks = K >> 7;
+    const int pair_blocks = num_blocks >> 1;
+    const uint8_t* w_row = valid_v ? (W_p0 + (size_t)v * (K >> 1)) : W_p0;
+    const __nv_bfloat16* s_row = valid_v ? (S + (size_t)v * num_blocks) : S;
+
+    float acc[B_TILE];
+    #pragma unroll
+    for (int bi = 0; bi < B_TILE; ++bi) acc[bi] = 0.0f;
+
+    const int half_id = lane >> 4;
+    const int half_lane = lane & 15;
+    const int total_u4 = B_TILE * 32; // B_TILE * 256 bf16 / 8
+
+    for (int bp = 0; bp < pair_blocks; ++bp) {
+        const int k_base = bp * 256;
+        for (int idx = tid; idx < total_u4; idx += 256) {
+            int bi = idx >> 5;
+            int u4_off = idx & 31;
+            uint4 val = (bi < B) ? *reinterpret_cast<const uint4*>(X + (size_t)bi * K + k_base + u4_off * 8)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sm_X[bi][u4_off * 8]) = val;
+        }
+        __syncthreads();
+
+        if (valid_v) {
+            const int b_idx = (bp << 1) + half_id;
+            const float scale = 16.0f * __bfloat162float(__ldg(&s_row[b_idx]));
+            const uint32_t packed4 = __ldcs(reinterpret_cast<const uint32_t*>(w_row + (size_t)bp * 128 + lane * 4));
+
+            const uint8_t c0 = packed4 & 0xFFu;
+            const uint8_t c1 = (packed4 >> 8) & 0xFFu;
+            const uint8_t c2 = (packed4 >> 16) & 0xFFu;
+            const uint8_t c3 = (packed4 >> 24) & 0xFFu;
+            const float w0 = (float)((int)(c0 & 0xFu) - 8) * scale;
+            const float w1 = (float)((int)(c0 >> 4) - 8) * scale;
+            const float w2 = (float)((int)(c1 & 0xFu) - 8) * scale;
+            const float w3 = (float)((int)(c1 >> 4) - 8) * scale;
+            const float w4 = (float)((int)(c2 & 0xFu) - 8) * scale;
+            const float w5 = (float)((int)(c2 >> 4) - 8) * scale;
+            const float w6 = (float)((int)(c3 & 0xFu) - 8) * scale;
+            const float w7 = (float)((int)(c3 >> 4) - 8) * scale;
+
+            const int sm_off = half_id * 128 + half_lane * 8;
+            #pragma unroll
+            for (int bi = 0; bi < B_TILE; ++bi) {
+                uint4 xv = *reinterpret_cast<const uint4*>(&sm_X[bi][sm_off]);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                float2 f0 = __bfloat1622float2(x2[0]);
+                float2 f1 = __bfloat1622float2(x2[1]);
+                float2 f2 = __bfloat1622float2(x2[2]);
+                float2 f3 = __bfloat1622float2(x2[3]);
+                acc[bi] += w0 * f0.x + w1 * f0.y + w2 * f1.x + w3 * f1.y
+                         + w4 * f2.x + w5 * f2.y + w6 * f3.x + w7 * f3.y;
+            }
+        }
+        __syncthreads();
+    }
+
+    const float r_v = valid_v ? __ldg(&R_p0[v]) : 0.0f;
+    #pragma unroll
+    for (int bi = 0; bi < B_TILE; ++bi) {
+        if (bi < B) {
+            float val = acc[bi];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, off);
+            if (lane == 0) {
+                if (valid_v) {
+                    float delta = X_norm[bi] * r_v * 1.0001f + 1e-5f;
+                    upper_out[(size_t)bi * V + v] = val + delta;
+                    sm_seed[bi][wid] = pack_score_vid(val, v);
+                    sm_tau[bi][wid] = val - delta;
+                } else {
+                    sm_seed[bi][wid] = 0ULL;
+                    sm_tau[bi][wid] = -1e30f;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // CTA-level reduction -> 1 atomic per CTA per batch item (zero contention!)
+    if (wid == 0 && lane < B && lane < B_TILE) {
+        unsigned long long best_s = sm_seed[lane][0];
+        float best_t = sm_tau[lane][0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_seed[lane][w] > best_s) best_s = sm_seed[lane][w];
+            best_t = fmaxf(best_t, sm_tau[lane][w]);
+        }
+        atomicMax(&seed_packed[lane], best_s);
+        atomic_max_f32(&batch_tau[lane], best_t);
+    }
+}
+
+// Exact 2-nibble (1 byte of 4-bit P0) -> packed bf16x2 in registers (0 SMEM, 0 bank conflicts).
+// Every integer in [-8, +7] is 100% exact in IEEE BF16 (lower 16 bits of FP32 are all zero).
+__device__ __forceinline__ uint32_t p0_byte_to_bf16x2(uint32_t c) {
+    float f_lo = static_cast<float>(static_cast<int>(c & 0xFu) - 8);
+    float f_hi = static_cast<float>(static_cast<int>((c >> 4) & 0xFu) - 8);
+    return __byte_perm(__float_as_uint(f_lo), __float_as_uint(f_hi), 0x7632u);
+}
+
+__device__ __forceinline__ int p0_swizzle_c8(int r, int c8) {
+    return (r << 4) | (c8 ^ (r & 7));
+}
+
+// Register-Fused 4-bit P0 -> BF16 Tensor Core (mma.sync.m16n8k16) Batched Scan (2 <= B <= 16):
+// Processes 256 K-elements (2 P0 blocks = EXACT 128-byte cache line per row!) per iteration ->
+// 100% L2 cache-line utilization, 2x fewer __syncthreads(), 0 scale multiply inside inner K-loop!
+__global__ void __launch_bounds__(256, 3) zipcert_p0_scan_tc_kernel(
+    const uint8_t* __restrict__ W_p0,             // [V, K/2] uint8
+    const __nv_bfloat16* __restrict__ S,          // [V, K/128] bf16
+    const float* __restrict__ R_p0,               // [V] fp32
+    const __nv_bfloat16* __restrict__ X,          // [B, K] bf16
+    const float* __restrict__ X_norm,             // [B] fp32
+    float* __restrict__ upper_out,                // [B, V] fp32
+    unsigned long long* __restrict__ seed_packed, // [B]
+    float* __restrict__ batch_tau,                // [B]
+    int B, int V, int K
+) {
+    // 2 x (16 x 128 bf16) = 512 int4s = 8192 bytes (0 bank conflicts, 4+ CTAs/SM!)
+    __shared__ int4 sm_X[2][256];
+    __shared__ unsigned long long sm_seed[16][8];
+    __shared__ float sm_tau[16][8];
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int groupID = lane >> 2; // 0..7
+    const int tid4 = lane & 3;     // 0..3
+
+    const int v_warp = blockIdx.x * 64 + wid * 8;
+    const int v_load = v_warp + groupID;
+    const bool valid_load = (v_load < V);
+
+    const int num_blocks = K >> 7;
+    const int pair_blocks = num_blocks >> 1;
+    const uint8_t* w_row = valid_load ? (W_p0 + static_cast<size_t>(v_load) * (K >> 1)) : W_p0;
+    const __nv_bfloat16* s_row = valid_load ? (S + static_cast<size_t>(v_load) * num_blocks) : S;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    const int r_ld = tid >> 4;   // 0..15
+    const int c8_ld = tid & 15;  // 0..15
+    const int ld_r = lane & 15;
+    const int ld_half = (lane >> 4) & 1;
+
+    for (int bp = 0; bp < pair_blocks; ++bp) {
+        const int k_base = bp * 256;
+        // Load both 128-element X halves (16 x 256 bf16 = 512 int4s = 2 loads/thread!)
+        if (r_ld < B) {
+            const __nv_bfloat16* xp = X + static_cast<size_t>(r_ld) * K + k_base + c8_ld * 8;
+            sm_X[0][p0_swizzle_c8(r_ld, c8_ld)] = *reinterpret_cast<const int4*>(xp);
+            sm_X[1][p0_swizzle_c8(r_ld, c8_ld)] = *reinterpret_cast<const int4*>(xp + 128);
+        } else {
+            sm_X[0][p0_swizzle_c8(r_ld, c8_ld)] = make_int4(0, 0, 0, 0);
+            sm_X[1][p0_swizzle_c8(r_ld, c8_ld)] = make_int4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        // Issue BOTH uint4 weight loads upfront = EXACT 128-byte cache-line per row!
+        const uint8_t* wb_ptr = w_row + static_cast<size_t>(bp) * 128 + tid4 * 16;
+        uint4 w_u4_0 = valid_load ? __ldcs(reinterpret_cast<const uint4*>(wb_ptr))      : make_uint4(0u, 0u, 0u, 0u);
+        uint4 w_u4_1 = valid_load ? __ldcs(reinterpret_cast<const uint4*>(wb_ptr + 64)) : make_uint4(0u, 0u, 0u, 0u);
+        __nv_bfloat162 s2 = valid_load
+            ? __ldg(reinterpret_cast<const __nv_bfloat162*>(s_row + (bp << 1)))
+            : __float2bfloat162_rn(0.0f);
+        float2 sf2 = __bfloat1622float2(s2);
+
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            uint4 w_u4 = (half == 0) ? w_u4_0 : w_u4_1;
+            float s_v = 16.0f * ((half == 0) ? sf2.x : sf2.y);
+            float s_even = __shfl_sync(0xFFFFFFFFu, s_v, (tid4 * 2) << 2);
+            float s_odd  = __shfl_sync(0xFFFFFFFFu, s_v, (tid4 * 2 + 1) << 2);
+
+            float blk0 = 0.0f, blk1 = 0.0f, blk2 = 0.0f, blk3 = 0.0f;
+            const int4* sX = sm_X[half];
+
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                int k_c8 = (ks << 1) + ld_half;
+                uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sX[p0_swizzle_c8(ld_r, k_c8)]));
+                uint32_t ra0, ra1, ra2, ra3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(ra0), "=r"(ra1), "=r"(ra2), "=r"(ra3) : "r"(addr));
+
+                const int src_lane = (groupID << 2) | (ks >> 1);
+                uint32_t u_lo = (ks & 1) ? w_u4.z : w_u4.x;
+                uint32_t u_hi = (ks & 1) ? w_u4.w : w_u4.y;
+                u_lo = __shfl_sync(0xFFFFFFFFu, u_lo, src_lane);
+                u_hi = __shfl_sync(0xFFFFFFFFu, u_hi, src_lane);
+                uint32_t rb0 = p0_byte_to_bf16x2((u_lo >> (tid4 * 8)) & 0xFFu);
+                uint32_t rb1 = p0_byte_to_bf16x2((u_hi >> (tid4 * 8)) & 0xFFu);
+
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(blk0), "+f"(blk1), "+f"(blk2), "+f"(blk3)
+                    : "r"(ra0), "r"(ra1), "r"(ra2), "r"(ra3), "r"(rb0), "r"(rb1)
+                );
+            }
+            acc0 += blk0 * s_even;
+            acc1 += blk1 * s_odd;
+            acc2 += blk2 * s_even;
+            acc3 += blk3 * s_odd;
+        }
+        __syncthreads();
+    }
+
+    const int v_even = v_warp + tid4 * 2;
+    const int v_odd  = v_even + 1;
+    const float r_even = (v_even < V) ? __ldg(&R_p0[v_even]) : 0.0f;
+    const float r_odd  = (v_odd  < V) ? __ldg(&R_p0[v_odd])  : 0.0f;
+
+    // Emit upper_out & reduce across tid4=0..3 for row bi0=groupID and bi1=groupID+8
+    auto emit_row = [&](int bi, float val_e, float val_o) {
+        unsigned long long best_s = 0ULL;
+        float best_t = -1e30f;
+        if (bi < B) {
+            float xn = X_norm[bi];
+            if (v_even < V) {
+                float de = xn * r_even * 1.0001f + 1e-5f;
+                upper_out[static_cast<size_t>(bi) * V + v_even] = val_e + de;
+                best_s = pack_score_vid(val_e, v_even);
+                best_t = val_e - de;
+            }
+            if (v_odd < V) {
+                float do_ = xn * r_odd * 1.0001f + 1e-5f;
+                upper_out[static_cast<size_t>(bi) * V + v_odd] = val_o + do_;
+                unsigned long long so = pack_score_vid(val_o, v_odd);
+                if (so > best_s) best_s = so;
+                best_t = fmaxf(best_t, val_o - do_);
+            }
+        }
+        // Reduce across the 4 lanes of groupID (tid4 = 0..3)
+        unsigned long long s1 = __shfl_xor_sync(0xFFFFFFFFu, best_s, 1);
+        if (s1 > best_s) best_s = s1;
+        best_t = fmaxf(best_t, __shfl_xor_sync(0xFFFFFFFFu, best_t, 1));
+        unsigned long long s2 = __shfl_xor_sync(0xFFFFFFFFu, best_s, 2);
+        if (s2 > best_s) best_s = s2;
+        best_t = fmaxf(best_t, __shfl_xor_sync(0xFFFFFFFFu, best_t, 2));
+        if (tid4 == 0 && bi < 16) {
+            sm_seed[bi][wid] = best_s;
+            sm_tau[bi][wid] = best_t;
+        }
+    };
+
+    emit_row(groupID, acc0, acc1);
+    emit_row(groupID + 8, acc2, acc3);
+    __syncthreads();
+
+    if (wid == 0 && lane < B && lane < 16) {
+        unsigned long long best_s = sm_seed[lane][0];
+        float best_t = sm_tau[lane][0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_seed[lane][w] > best_s) best_s = sm_seed[lane][w];
+            best_t = fmaxf(best_t, sm_tau[lane][w]);
+        }
+        atomicMax(&seed_packed[lane], best_s);
+        atomic_max_f32(&batch_tau[lane], best_t);
+    }
+}
+
+__global__ void zipcert_reset_state_kernel(
+    unsigned long long* __restrict__ seed_packed,
+    unsigned long long* __restrict__ best_packed,
+    float* __restrict__ batch_tau,
+    int32_t* __restrict__ d_n_surv,
+    int B
+) {
+    int tid = threadIdx.x;
+    if (tid < B) {
+        seed_packed[tid] = 0ULL;
+        best_packed[tid] = 0ULL;
+        batch_tau[tid] = -1e30f;
+    }
+    if (tid == 0) *d_n_surv = 0;
+}
+
+__global__ void zipcert_seed_zf_kernel(
+    const uint8_t* __restrict__ p8,
+    const uint8_t* __restrict__ ec,
+    const uint8_t* __restrict__ lut,
+    const int32_t* __restrict__ eo,
+    const uint8_t* __restrict__ esc,
+    const __nv_bfloat16* __restrict__ X,
+    const unsigned long long* __restrict__ seed_packed,
+    unsigned long long* __restrict__ best_packed,
+    float* __restrict__ batch_tau,
+    int B, int K, int blk
+) {
+    int bi = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (bi >= B) return;
+    int v = static_cast<int>(0xFFFFFFFFu - static_cast<uint32_t>(seed_packed[bi] & 0xFFFFFFFFULL));
+    float dot = zf_row_dot_bf16_warp(v, K, blk, p8, ec, lut, eo, esc, X + (size_t)bi * K, lane);
+    if (lane == 0) {
+        best_packed[bi] = pack_score_vid(dot, v);
+        batch_tau[bi] = fmaxf(batch_tau[bi], dot) - 1e-4f;
+    }
+}
+
+__global__ void zipcert_compact_upper_kernel(
+    const float* __restrict__ upper_out,
+    const float* __restrict__ batch_tau,
+    int32_t* __restrict__ surv_b,
+    int32_t* __restrict__ surv_v,
+    int32_t* __restrict__ d_n_surv,
+    int B, int V, int max_cap
+) {
+    int bi = blockIdx.y;
+    float tau = batch_tau[bi];
+    const float* u_row = upper_out + (size_t)bi * V;
+    int lane = threadIdx.x & 31;
+    int base_v = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+    int V_pad = (V + 31) & ~31;
+
+    for (int v = base_v; v < V_pad; v += stride) {
+        bool keep = (v < V) && (u_row[v] >= tau);
+        unsigned mask = __ballot_sync(0xFFFFFFFFu, keep);
+        if (mask == 0u) continue;
+        int wcnt = __popc(mask);
+        int pos_base = 0;
+        if (lane == 0) pos_base = atomicAdd(d_n_surv, wcnt);
+        pos_base = __shfl_sync(0xFFFFFFFFu, pos_base, 0);
+        if (keep) {
+            int pos = pos_base + __popc(mask & ((1u << lane) - 1u));
+            if (pos < max_cap) {
+                surv_b[pos] = bi;
+                surv_v[pos] = v;
+            }
+        }
+    }
+}
+
+// Self-healing GPU Exact OS-ZipFloat Verifier (100% CUDA-Graph Safe, 0 CPU sync!):
+// - Fast path (*d_n_surv <= max_cap): verifies exact compacted pairs (typically 1..30 rows -> ~10 us!)
+// - Overflow-safe path (*d_n_surv > max_cap): directly scans L2/HBM upper_out >= batch_tau on GPU
+//   so ZERO survivors are EVER dropped even on pathological flat logits, with ZERO CPU fallback!
+__global__ void zipcert_verify_zf_pairs_argmax_kernel(
+    const uint8_t* __restrict__ p8,
+    const uint8_t* __restrict__ ec,
+    const uint8_t* __restrict__ lut,
+    const int32_t* __restrict__ eo,
+    const uint8_t* __restrict__ esc,
+    const __nv_bfloat16* __restrict__ X,
+    const float* __restrict__ upper_out,
+    const float* __restrict__ batch_tau,
+    const int32_t* __restrict__ surv_b,
+    const int32_t* __restrict__ surv_v,
+    const int32_t* __restrict__ d_n_surv,
+    unsigned long long* __restrict__ best_packed, // [B] initialized to 0
+    int B, int V, int K, int blk, int max_cap
+) {
+    const int raw_surv = *d_n_surv;
+    const int warp_global = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int total_warps = gridDim.x * (blockDim.x >> 5);
+    const int lane = threadIdx.x & 31;
+
+    if (raw_surv <= max_cap) {
+        for (int idx = warp_global; idx < raw_surv; idx += total_warps) {
+            int bi = surv_b[idx];
+            int v = surv_v[idx];
+            float dot = zf_row_dot_bf16_warp(v, K, blk, p8, ec, lut, eo, esc, X + (size_t)bi * K, lane);
+            if (lane == 0) {
+                atomicMax(&best_packed[bi], pack_score_vid(dot, v));
+            }
+        }
+        return;
+    }
+
+    // Overflow-safe exact GPU scan (never drops any surviving row even if n_surv > max_cap!)
+    const int total_pairs = B * V;
+    for (int idx = warp_global; idx < total_pairs; idx += total_warps) {
+        int bi = idx / V;
+        int v = idx - bi * V;
+        if (upper_out[static_cast<size_t>(bi) * V + v] < batch_tau[bi]) continue;
+        float dot = zf_row_dot_bf16_warp(v, K, blk, p8, ec, lut, eo, esc, X + (size_t)bi * K, lane);
+        if (lane == 0) {
+            atomicMax(&best_packed[bi], pack_score_vid(dot, v));
+        }
+    }
+}
+
+__global__ void zipcert_unpack_best_kernel(
+    const unsigned long long* __restrict__ best_packed,
+    int64_t* __restrict__ out_ids,
+    float* __restrict__ out_vals,
+    int B
+) {
+    int bi = threadIdx.x;
+    if (bi >= B) return;
+    unsigned long long pk = best_packed[bi];
+    out_vals[bi] = ordered_u32_to_float(static_cast<uint32_t>(pk >> 32));
+    out_ids[bi]  = static_cast<int64_t>(0xFFFFFFFFu - static_cast<uint32_t>(pk & 0xFFFFFFFFULL));
+}
+
+void lmhead_certlod_zipfloat_argmax_into(
+    torch::Tensor W_p0, torch::Tensor S, torch::Tensor R_p0,
+    std::vector<torch::Tensor> zf_lm, int64_t blk,
+    torch::Tensor X_bf16, torch::Tensor X_norm,
+    torch::Tensor upper_buf,
+    torch::Tensor seed_pk, torch::Tensor best_pk, torch::Tensor batch_tau,
+    torch::Tensor surv_b, torch::Tensor surv_v, torch::Tensor d_n_surv,
+    torch::Tensor out_ids, torch::Tensor out_vals
+) {
+    TORCH_CHECK(X_bf16.is_cuda() && X_bf16.dtype() == torch::kBFloat16 && X_bf16.dim() == 2);
+    TORCH_CHECK(zf_lm.size() >= 5, "Expected 5 OS-ZipFloat tensors");
+    const int B = static_cast<int>(X_bf16.size(0));
+    const int K = static_cast<int>(X_bf16.size(1));
+    const int V = static_cast<int>(W_p0.size(0));
+    const int max_cap = static_cast<int>(surv_b.size(0));
+    TORCH_CHECK(B >= 1 && B <= 16 && (K % 256) == 0 && (K % blk) == 0);
+
+    auto stream = at::cuda::getCurrentCUDAStream(X_bf16.device().index()).stream();
+
+    const auto* w0p = W_p0.data_ptr<uint8_t>();
+    const auto* sp  = reinterpret_cast<const __nv_bfloat16*>(S.data_ptr<at::BFloat16>());
+    const auto* rp  = R_p0.data_ptr<float>();
+    const auto* xp  = reinterpret_cast<const __nv_bfloat16*>(X_bf16.data_ptr<at::BFloat16>());
+    const auto* xnp = X_norm.data_ptr<float>();
+    float* up = upper_buf.data_ptr<float>();
+    auto* seed_p = reinterpret_cast<unsigned long long*>(seed_pk.data_ptr<int64_t>());
+    auto* best_p = reinterpret_cast<unsigned long long*>(best_pk.data_ptr<int64_t>());
+    float* tau_p = batch_tau.data_ptr<float>();
+    int32_t* n_surv_p = d_n_surv.data_ptr<int32_t>();
+
+    // 1 single 16-thread reset kernel (0 cudaMemset / 0 allocator calls -> 100% CUDA-Graph safe!)
+    zipcert_reset_state_kernel<<<1, 32, 0, stream>>>(seed_p, best_p, tau_p, n_surv_p, B);
+
+    if (B == 1) {
+        zipcert_p0_scan_fused_kernel<1><<<(V + 7) / 8, 256, 0, stream>>>(
+            w0p, sp, rp, xp, xnp, up, seed_p, tau_p, B, V, K);
+    } else {
+        zipcert_p0_scan_tc_kernel<<<(V + 63) / 64, 256, 0, stream>>>(
+            w0p, sp, rp, xp, xnp, up, seed_p, tau_p, B, V, K);
+    }
+
+    const uint8_t* z_p8  = zf_lm[0].data_ptr<uint8_t>();
+    const uint8_t* z_ec  = zf_lm[1].data_ptr<uint8_t>();
+    const uint8_t* z_lut = zf_lm[2].data_ptr<uint8_t>();
+    const int32_t* z_eo  = zf_lm[3].data_ptr<int32_t>();
+    const uint8_t* z_esc = zf_lm[4].data_ptr<uint8_t>();
+
+    zipcert_seed_zf_kernel<<<(B + 7) / 8, 256, 0, stream>>>(
+        z_p8, z_ec, z_lut, z_eo, z_esc, xp, seed_p, best_p, tau_p, B, K, static_cast<int>(blk));
+
+    dim3 g_cmp(std::min(512, (V + 255) / 256), B);
+    zipcert_compact_upper_kernel<<<g_cmp, 256, 0, stream>>>(
+        up, tau_p, surv_b.data_ptr<int32_t>(), surv_v.data_ptr<int32_t>(), n_surv_p, B, V, max_cap);
+
+    zipcert_verify_zf_pairs_argmax_kernel<<<256, 256, 0, stream>>>(
+        z_p8, z_ec, z_lut, z_eo, z_esc, xp, up, tau_p,
+        surv_b.data_ptr<int32_t>(), surv_v.data_ptr<int32_t>(), n_surv_p,
+        best_p, B, V, K, static_cast<int>(blk), max_cap);
+
+    zipcert_unpack_best_kernel<<<1, B, 0, stream>>>(best_p, out_ids.data_ptr<int64_t>(), out_vals.data_ptr<float>(), B);
+}
+
+std::vector<torch::Tensor> lmhead_certlod_zipfloat_argmax(
+    torch::Tensor W_p0, torch::Tensor S, torch::Tensor R_p0,
+    std::vector<torch::Tensor> zf_lm, int64_t blk,
+    torch::Tensor X_bf16, torch::Tensor X_norm,
+    torch::Tensor upper_buf, int64_t max_cap
+) {
+    int B = static_cast<int>(X_bf16.size(0));
+    auto dev = X_bf16.device();
+    auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(dev);
+    auto i64_opts = torch::TensorOptions().dtype(torch::kInt64).device(dev);
+    auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto seed_pk = torch::empty({B}, i64_opts);
+    auto best_pk = torch::empty({B}, i64_opts);
+    auto batch_tau = torch::empty({B}, f32_opts);
+    auto surv_b = torch::empty({max_cap}, i32_opts);
+    auto surv_v = torch::empty({max_cap}, i32_opts);
+    auto d_n_surv = torch::empty({1}, i32_opts);
+    auto out_ids = torch::empty({B}, i64_opts);
+    auto out_vals = torch::empty({B}, f32_opts);
+    lmhead_certlod_zipfloat_argmax_into(
+        W_p0, S, R_p0, zf_lm, blk, X_bf16, X_norm, upper_buf,
+        seed_pk, best_pk, batch_tau, surv_b, surv_v, d_n_surv, out_ids, out_vals);
+    return {out_ids, out_vals, d_n_surv};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("lmhead_stage1_p0_batched", &lmhead_stage1_p0_batched);
     m.def("lmhead_stage1_p01_batched", &lmhead_stage1_p01_batched);
@@ -2176,6 +2790,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("lmhead_compact_and_verify_batched", &lmhead_compact_and_verify_batched);
     m.def("lmhead_progressive_p0_p1_bf16_batched", &lmhead_progressive_p0_p1_bf16_batched);
     m.def("lmhead_refine_and_verify_from_p0", &lmhead_refine_and_verify_from_p0);
+    m.def("lmhead_certlod_zipfloat_argmax", &lmhead_certlod_zipfloat_argmax);
+    m.def("lmhead_certlod_zipfloat_argmax_into", &lmhead_certlod_zipfloat_argmax_into);
     m.def("attn_stage1_gqa_p0", &attn_stage1_gqa_p0);
     m.def("attn_stage1_gqa_p01", &attn_stage1_gqa_p01);
     m.def("attn_topk_thresh", &attn_topk_thresh);

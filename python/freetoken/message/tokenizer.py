@@ -53,6 +53,8 @@ class DetokenizeMsg(BaseTokenizerMsg):
     # plus every intermediate reply when sampling_params.timings_per_token was set;
     # None on other intermediate replies, errors and aborts.
     timings: dict | None = None
+    # Live Unified CUDA VMM pool telemetry snapshot (None when static allocation is active).
+    vmm_status: dict | None = None
 
 
 @dataclass

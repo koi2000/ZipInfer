@@ -61,7 +61,7 @@ MODELS: dict[str, dict[str, Any]] = {
     "qwen4_35b": {
         "name": "Qwen4-35B-A3B",
         "path": os.path.join(_MODEL_ROOT, "Qwen4-35B-A3B"),
-        "alias_path": "/tmp/qwen4_arxiv_alias_bf16",
+        "alias_path": os.path.join(os.environ.get("TMPDIR", "/tmp"), "qwen4_arxiv_alias_bf16"),
         "is_moe": True,
         "decode_tokens": 32,
         "max_model_len": 66560,
@@ -95,7 +95,7 @@ MODELS: dict[str, dict[str, Any]] = {
 
 def ensure_q4_alias() -> None:
     orig = Path(_MODEL_ROOT) / "Qwen4-35B-A3B"
-    alias = Path("/tmp/qwen4_arxiv_alias_bf16")
+    alias = Path(os.environ.get("TMPDIR", "/tmp")) / "qwen4_arxiv_alias_bf16"
     alias.mkdir(parents=True, exist_ok=True)
     for item in orig.iterdir():
         dst = alias / item.name
@@ -924,15 +924,20 @@ def run_one_case(
     if engine == "sglang" and draft == "dflash":
         return {"engine": engine, "model_key": model_key, "draft": draft, "status": "UNSUPPORTED_DRAFT", "runs": []}
 
-    tmp_json = f"/tmp/arxiv_sota_{model_key}_{engine}_{draft}_{os.getpid()}.json"
+    import tempfile as _tf
+
+    tmp_json = os.path.join(_tf.gettempdir(), f"arxiv_sota_{model_key}_{engine}_{draft}_{os.getpid()}.json")
     if os.path.exists(tmp_json):
         os.remove(tmp_json)
 
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    env["CUDA_HOME"] = "/usr/local/cuda-13.2"
-    if "/usr/local/cuda-13.2/bin" not in env.get("PATH", ""):
-        env["PATH"] = "/usr/local/cuda-13.2/bin:" + env.get("PATH", "")
+    cuda_home = env.get("CUDA_HOME") or ("/usr/local/cuda" if os.path.isdir("/usr/local/cuda") else "")
+    if cuda_home:
+        env["CUDA_HOME"] = cuda_home
+        cuda_bin = os.path.join(cuda_home, "bin")
+        if os.path.isdir(cuda_bin) and cuda_bin not in env.get("PATH", ""):
+            env["PATH"] = cuda_bin + ":" + env.get("PATH", "")
 
     if engine in ("upstream_freetoken", "ours_zipscale"):
         py = FT_PY
@@ -948,10 +953,7 @@ def run_one_case(
             if model_key == "qwen4_35b":
                 env["PYTHONPATH"] = OURS_FT_PYTHONPATH
                 model_path = m["path"]
-                env["FREETOKEN_ZIPMP"] = "0"
-                env["FREETOKEN_Q38_ZIP_MEGA"] = "0"
-                env["FREETOKEN_Q38_ZIP_BF16_MOE"] = "0"
-                env["FREETOKEN_Q38_LAYER_FIRST_PREFILL"] = "0"
+                env["ZIPINFER_MODE"] = "off"
             else:
                 env["PYTHONPATH"] = UPSTREAM_FT_PYTHONPATH
                 model_path = m["alias_path"]
@@ -1054,11 +1056,16 @@ def run_one_case(
         time.sleep(1.5)
 
     if os.path.exists(tmp_json):
-        res = json.loads(Path(tmp_json).read_text())
-        if res.get("status") == "INIT":
-            res["status"] = "TIMEOUT_OR_CRASH"
-        os.remove(tmp_json)
-        return res
+        try:
+            res = json.loads(Path(tmp_json).read_text())
+            if res.get("status") == "INIT":
+                res["status"] = "TIMEOUT_OR_CRASH"
+            return res
+        finally:
+            try:
+                os.remove(tmp_json)
+            except OSError:
+                pass
     return {
         "engine": engine, "model_key": model_key, "model_name": m["name"],
         "draft": draft, "status": "TIMEOUT_OR_CRASH", "runs": [],

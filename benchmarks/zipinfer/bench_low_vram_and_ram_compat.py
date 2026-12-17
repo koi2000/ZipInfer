@@ -493,9 +493,10 @@ def run_one_cell(
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     env["PYTHONPATH"] = str(_REPO_ROOT / "python")
-    if os.path.isdir("/usr/local/cuda-13.2/bin"):
-        env["CUDA_HOME"] = "/usr/local/cuda-13.2"
-        env["PATH"] = "/usr/local/cuda-13.2/bin:" + env.get("PATH", "")
+    cuda_home = env.get("CUDA_HOME") or ("/usr/local/cuda" if os.path.isdir("/usr/local/cuda") else "")
+    if cuda_home and os.path.isdir(os.path.join(cuda_home, "bin")):
+        env["CUDA_HOME"] = cuda_home
+        env["PATH"] = os.path.join(cuda_home, "bin") + ":" + env.get("PATH", "")
     # Clean all ZipInfer env vars first
     for k in list(env.keys()):
         if k.startswith("FREETOKEN_ZIPMP") or k.startswith("FREETOKEN_Q38_") or k.startswith("FREETOKEN_Q36_") or k == "FREETOKEN_DENSE_STAGE_LAYERS":
@@ -513,7 +514,7 @@ def run_one_cell(
         cpu_threads = 40 if moe_strategy == "hybrid" else 0
     else:
         # Unmodified raw BF16 FreeToken baseline
-        env["FREETOKEN_Q36_LAYER_FIRST"] = "0"
+        env["ZIPINFER_MODE"] = "off"
         if not spec["is_moe"]:
             env["FREETOKEN_DENSE_STAGE_LAYERS"] = spec["raw_stage_by_vram"][vram_tier]
 

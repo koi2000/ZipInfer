@@ -99,7 +99,7 @@ def predict_slot_capacity(
     ov_gib = b * spec.vram_ov_1m_gib * frac
     if kv_tier == "vram_zip":
         # Dense-GQA vram_zip allocates 40 MiB fixed scratch alongside 1,488 B/tok/L main stride + 272 B/tok/L overflow
-        # (matching ZipGQAKVCache.kv_cost byte-for-byte); sparse-QSA fixed scratch is already folded into fixed_rt_gib.
+        # (matching ZipMHAKVCache.kv_cost byte-for-byte); sparse-QSA fixed scratch is already folded into fixed_rt_gib.
         vram_fixed = (40.0 / 1024.0) if not spec.is_sparse_qsa else 0.0
         kv_gib = b * spec.kv_1m_comp_gib * frac + ov_gib + vram_fixed
     else:
