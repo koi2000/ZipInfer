@@ -2,9 +2,9 @@
 title: ZipInfer 中文文档主页
 ---
 
-# ZipInfer 中文文档
+# ZipInfer
 
-**面向单张 RTX 4090 与低显存 / 受限内存环境的无损权重压缩前沿大模型高性能推理引擎（27B–335.3 GiB · 4K–1M 上下文 · 0 比特误差权重与 KV 存储）**
+**面向单张 RTX 4090 的无损权重存储大模型推理引擎（基于 FreeToken，支持 4K 到 1M 上下文、多模态与 Agent 场景）**
 
 <div class="zi-cta">
   <a class="md-button md-button--primary" href="../quickstart/">快速开始</a>
@@ -13,71 +13,53 @@ title: ZipInfer 中文文档主页
   <a class="md-button" href="../AGENT_INTEGRATION/">Agent 与多模态接入</a>
 </div>
 
-<div class="zi-kpi-row">
-  <div class="zi-kpi">
-    <div class="zi-kpi-val">4.62× / 2.41×</div>
-    <div class="zi-kpi-lbl">128K 长上下文预填充加速（7,983 / 11,770 tok/s，0 MiB 激活 PCIe）</div>
-  </div>
-  <div class="zi-kpi">
-    <div class="zi-kpi-val">12.78×</div>
-    <div class="zi-kpi-lbl">12K Agent Radix 增量 TTFT 加速（FP8：4,396 → 344 ms）</div>
-  </div>
-  <div class="zi-kpi">
-    <div class="zi-kpi-val">109.9 / 238.3 tok/s</div>
-    <div class="zi-kpi-lbl">Qwen4-35B MTP Verify CUDA Graph（B=1 / B=4 聚合，0 跳过）</div>
-  </div>
-  <div class="zi-kpi">
-    <div class="zi-kpi-val">100% PASS</div>
-    <div class="zi-kpi-lbl">BFCL + SWE pytest + 多模态 + 实机 Claude Code &amp; Codex CLI</div>
-  </div>
-</div>
+**ZipInfer** 基于开源引擎 [FreeToken](https://github.com/FlashML-org/FreeToken) 改造，目的是让单张 RTX 4090（24 GiB）在不做 4-bit 有损权重量化的情况下，顺畅运行 52 到 335 GiB 的前沿 BF16 / FP8 大模型，并直接支持本地 Claude Code、Codex CLI 等编码 Agent，同时向下兼容 12 到 16 GiB 显存卡与 64 GiB 内存主机。
 
-![ZipInfer 单卡无损推理架构图](../figures/fig1_architecture.png)
+默认只有一个总开关 `ZIPINFER_MODE=auto`（`off` 为原生 FreeToken 基线，`deterministic` 为批不变确定性模式），开箱即用。
 
----
+![ZipInfer 架构图](../figures/fig1_architecture.png)
 
-## 核心架构升级（零环境变量默认体验：`ZIPINFER_MODE=auto`）
+## 和原生 FreeToken 的主要场景对比（1× RTX 4090 24 GiB）
 
-**ZipInfer** 基于开源引擎 [FreeToken](https://github.com/FlashML-org/FreeToken) 深度重构，默认仅需单一顶层开关 **`ZIPINFER_MODE=auto | deterministic | off`** 即可自动开启全栈单卡优化，无需手动拼接数十个碎片化环境变量：
+!!! note "关于 hybrid 模式的 CPU 说明"
+    下面的 **hybrid 模式** 会同时使用 GPU 和主机多核 CPU：热专家留在显存里由 GPU 计算，显存装不下的冷专家交给 CPU 原地算，省去走 PCIe 搬运。测试主机为 RTX 4090 + 64 核 Threadripper CPU，因此 hybrid 模式的绝对速度与主机 CPU 核数及内存带宽相关。普通桌面 CPU 也可以选择纯 GPU Offload（`0T`），下面同时列出了两种模式的结果。
 
-1. **0 比特无损权重编码与零缓冲 Host AVX2 MoE**：`OS-ZipFloat` 3-bit Top-7 指数查找表（`~11.47 bits/param`，显存/内存/PCIe 直降 `28%–30%`，GPU 比 `DFloat11` 快 `4.19×`）+ 寄存器融合 AVX2 `vpshufb`（比原生 BF16 AVX2 快 `1.39×`）+ 5995WX 256 MiB L3 非临时预取 `_MM_HINT_NTA`（仅对 `m >= 3` 冷专家扫描保护热集）。
-2. **闲置硅片多精度 Tensor Core 预填充**：`ZipScale-FP16`（`323.6 TFLOPS` `HMMA.F16`，`150,000×` 异常值下 `0% NaN`）、`ZipScale-FP8`（`448/2^k` 精确网格 `mma.f16.e4m3.e4m3.f16`，L0 实测 **`391.6 TFLOPS`**）、`ZipMP-4Pipe`（最高 `219.5 TFLOPS`）与零 `atomicAdd` 的 `K128` BF16 MoE。
-3. **统一 CUDA VMM 动态显存池（`UnifiedVMMPool`）**：以 2 MiB CUDA Driver VMM 物理 Slab 与固定虚拟地址统一调度 KV Cache、MoE Expert Cache 与 Prefill 瞬态残差流，`4K → 128K → 1M` 全程 **`0` 次 CUDA Graph 重录**，触底时自动按页无缝溢流至 Pinned Host RAM。
-4. **Layer-First + `HybridRadixCache` + 零激活 PCIe**：解除 Radix 缓存下 Layer-First 禁用，支持 `start_offset >= 0` 与 `×64` GDN+PLE 快照写回，并通过 `UnifiedVMM` LIFO 临时借用显存驻留残差流（`act_pcie = 0.0 MiB`），将 128K 预填充从 PCIe 瓶颈彻底转移为 GPU 算力受限（`Qwen3.8-FP8` `67.96s → 14.70s` **`4.62×`**、`Qwen4-35B` `24.06s → 9.97s` **`2.41×`**）。
-5. **零同步失效 + 三路重尾稀疏预填充（`T <= 4096`）**：Triton 0-sync `invalidate_prefill_slots` 消除 48×/40× `cudaStreamSynchronize` 停顿；同时打通 `fp8_block` 与 `zip_bf16_blob` 的 CPU/PCIe/Hit-D2D 三路并发稀疏预填充，`Qwen3.8-FP8` 12K 缓存增量提速 **`12.78×`**（`4,396 → 344 ms`）、512/2K 冷预填充提速 **`5.03×` / `3.00×`**。
-6. **全链路投机解码 Verify CUDA Graph（`MTP` &amp; `DFlash2`）**：为 `ZipGQAAttnBackend` 与 `ZipQSASparseAttnBackend` 打通原生 `phase="verify"` CUDA Graph（含 `DFlash2` `is_causal` 与 `OS-ZipFloat` 草稿压缩），**`0` 次回退 eager**；`Qwen4-35B + mtp_k1` 达 **`109.94 tok/s`**（`B=1`）/ **`238.3 tok/s`**（`B=4` 聚合），`Qwen3.8-FP8 + dflash2` 在 54.5K 上下文达 **`51.74 tok/s`**。
-7. **单卡弹性 Green Context P/D 与多模态 ViT 加速**：`1.41 μs` 零重建三流切换破解 32-SM ALU 悬崖（P99 TPOT 降 `10.3×–19.1×`）；Vision Encoder 集成 `OS-ZipFloat` 异步双缓冲 PCIe 流式搬运（`1.33×` 减量）、Varlen FlashAttention 与 `256 MiB` Pinned-Host LRU `EncoderCache`。
-8. **生产级 Agent 生态与 `MiniMax-H3` 音视频扩散插件**：完整兼容 OpenAI（`/v1/chat/completions`, `/v1/responses`）与 Anthropic（`/v1/messages`）协议，双主力模型在实机 **Claude Code `2.1.197`** 与 **Codex CLI `0.171.0`** 带图+`pytest` 评测中实现 **100% PASS**；同时内置零侵入 `MiniMax-H3`（37.8B FL2VA DiT）多精度加速插件（单卡 `3.08×` / 去噪破百秒，双卡 `ZipPipe-SHM` 破 60 秒）。
+### 1. hybrid 混合模式（4090 + 多核 CPU，开启视觉）
 
----
+| 使用场景 | `Qwen4-35B-A3B` (106G BF16)<br>FreeToken (`off`) vs **ZipInfer (`auto`)** | `Qwen3.8-Flash-Next-FP8` (129G FP8)<br>FreeToken (`off`) vs **ZipInfer (`auto`)** |
+| :--- | :--- | :--- |
+| 单路生成 (`B=1` 纯 Decode) | 56.6 vs **87.2 tok/s**（开 MTP **109.9 tok/s**） | 37.9 vs **46.4 tok/s**（开 MTP **49.6 tok/s**） |
+| 4 路并发 (`B=4` 聚合吞吐) | 仅并发 3 路（103.7 tok/s） vs **4 路 220.2 tok/s**（开 MTP **238.3 tok/s**） | 仅并发 3 路（77.9 tok/s） vs **4 路 112 到 134 tok/s** |
+| 12K 多轮 Agent 缓存命中增量 TTFT | 2.59 秒 vs **0.25 秒** | 4.40 秒（优化前） vs **0.34 秒** |
+| 512 / 2K 冷启动 TTFT | 0.40 秒 / 1.42 秒 vs **0.39 秒 / 0.67 秒** | 4.42 秒 / 4.42 秒 vs **0.88 秒 / 1.47 秒** |
+| 128K 长上下文预填充 | 24.06 秒（优化前） vs **9.97 秒** | 67.96 秒（优化前） vs **14.70 秒** |
+| 实机 Agent（BFCL + SWE `pytest` + 视觉 + Claude Code & Codex CLI） | 全过，总耗时 241.1 秒 vs **117.5 秒**（Claude Code 34.8 秒降到 **11.1 秒**） | **100% 全过**（BFCL 12/12、SWE 3/3、视觉 8/8、两个 CLI 全过） |
 
-## 双主力模型最新端到端验收（1× RTX 4090 24 GiB，独占串行）
+### 2. 纯 GPU Offload（不用 CPU 算 MoE）与小配置兼容
 
-| 指标（`ZIPINFER_MODE=auto`，开启 Vision） | `Qwen3.8-Flash-Next-FP8` (48L 512E) | `Qwen4-35B-A3B` (40L 256E BF16) |
-| :--- | :---: | :---: |
-| **冷启动就绪 (`boot_s`) / 峰值显存** | `92.9 s` / `23,413 MiB` | `41.3 s` / `23,293 MiB` |
-| **S4 128K 预填充 (`TTFT` / 吞吐 / 加速)** | **`14.70 s`** (`7,983 tok/s`, **`4.62×`**) | **`9.97 s`** (`11,770 tok/s`, **`2.41×`**) |
-| **S5 12K Radix 增量 (`99.5%–99.6%` 命中)** | **`344.1 ms`** (**`12.78×`** vs 优化前) | **`198.4 ms`** (冷启动 `1,634.6 ms`) |
-| **`B=1` 纯解码 (`auto` / `mtp_k1` / `54.5K`)** | `46.4` / **`49.6 tok/s`** (`54.5K DFlash2`: **`51.7`**) | `87.2` / **`109.9 tok/s`** (`54.5K mtp_k1`: **`83.7`**) |
-| **`B=4` 并发聚合解码 (`auto` / `mtp_k1`)** | `112.2` / **`114.2 tok/s`** (`S2`: **`134.2`**) | `220.2` / **`238.3 tok/s`** (`S2`: **`225.8`**) |
-| **Suite 1 BFCL 工具调用 (12 项 + 12.8K 前缀)** | **`12/12 (100%)`** (`cold 5.26s → cached 569ms`, `9.25×`) | **`12/12 (100%)`** (`cold 2.51s → cached 250ms`, `10.02×`) |
-| **Suite 2 沙箱 SWE 编程 (`pytest`, 防篡改)** | **`3/3 (100%)`** (`msg_start 20/20`, 缓存保留 `97.4%`) | **`3/3 (100%)`** (`msg_start 14/14`, 缓存保留 `96.6%`) |
-| **Suite 3 多模态 Vision + 缓存 + 3 图批处理** | **`8/8 (100%)`** (`T2 892ms`, `3图 1,291ms`) | **`8/8 (100%)`** (`T2 262ms`, `3图 550ms`) |
-| **Suite 4 实机 `Claude Code` &amp; `Codex CLI`** | **`PASS (30.8s)` · `PASS (38.8s)`** | **`PASS (11.1s)` · `PASS (15.8s)`** |
+- **`Qwen4-35B-A3B` 纯 GPU Offload (`0T`)**：4 路并发生成从 FreeToken 的 46.4 tok/s 提到 **71.0 tok/s**，8 路并发从 47.3 tok/s 提到 **118.6 tok/s**，64K 预填充从 42.1 秒降到 **11.8 秒**。
+- **`Qwen3.8-27B`（52G 稠密 BF16）**：4K 首字延迟从 2.74 秒降到 **1.35 秒**，主机峰值内存从 90.0 GiB 降到 **41.8 GiB**。
+- **低显存与受限内存**：27B / 35B / 106B 三款 BF16 模型主机峰值内存均压进 **64 GiB 以内**；模拟 12G / 16G 显存上限下 36/36 项测试零 OOM（原生 FreeToken 启动 `Qwen4-35B` 直接 OOM）。
 
----
+## 我们做的核心改动
+
+1. **0 比特无损存储 (`OS-ZipFloat` / `ZipKV`)**：权重和 KV 体积减少约 28% 到 30% 且逐比特精确还原；CPU 混合侧通过寄存器融合 AVX2 直接解压乘加，配合多 token 冷扫描的非临时预取保护 L3 缓存。
+2. **闲置 Tensor Core 预填充 (`ZipScale-FP16` / `ZipScale-FP8` / `ZipMP-4Pipe`)**：按块 2 的幂次指数平移进入 4090 满速 FP16 累加单元再排空至 FP32，兼顾预填充算力与数值保真度。
+3. **动态统一显存池 (`UnifiedVMMPool`) 与 Radix 按层扫描**：用 2 MiB CUDA VMM 物理页在固定虚拟地址上动态分配 KV、MoE 槽位与 Prefill 残差，全程 0 次 CUDA Graph 重录，128K 预填充无需反复搬运权重与激活。
+4. **Agent 多轮稀疏预填充与视觉加速**：消除每层清理缓存时的主机同步，冷专家交给 CPU 原地算、热专家走 GPU；支持多轮 Decode 边界状态快照与 ViT 压缩流式搬运。
+5. **全链路投机解码 Verify CUDA Graph**：GQA 与 QSA 后端均原生支持 Verify 阶段录图（MTP 与 DFlash2 零跳过）。
 
 ## 文档导航
 
 | 主题 | 文档链接 | 内容摘要 |
 | :--- | :--- | :--- |
-| **安装与快速开始** | [Installation](../install.md) · [Quickstart](../quickstart.md) | CUDA 12.4/13.2 安装、一键启动器与首次请求 |
-| **低显存 / 受限内存兼容** | [Hardware Compatibility](../hardware_compatibility.md) | 12/16/24 GiB 显存与 32/64 GiB 内存自动规划 (`SolvePlanner`) |
-| **系统架构与算子全景** | [Architecture](../ARCHITECTURE.md) | 9 大核心支柱、VMM 内存池、多精度 TC、ViT 与源码索引 |
-| **无损权重转换手册** | [Model Conversion](../MODEL_CONVERSION.md) | `OS-ZipFloat` 字节规范与 GPU/CPU 离线转换及 0-bit 校验 |
-| **投机解码指南** | [Speculative Decoding](../SPECULATIVE_DECODING.md) | MTP 与 DFlash2 全链路 Verify CUDA Graph 部署与调优 |
-| **Agent 与多模态接入** | [Agent Integration](../AGENT_INTEGRATION.md) | Claude Code、Codex CLI、OpenCode、Cline、Cursor、Aider 实战 |
-| **MiniMax-H3 音视频加速** | [MiniMax-H3 DiT](../DIFFUSION_H3.md) | 37.8B FL2VA 多精度与双卡 `ZipPipe-SHM` 加速全谱 |
-| **Profiling 与免重启热更新** | [Profiling &amp; Hot-Reload](../PROFILING_AND_HOTRELOAD.md) | 6 场景瓶颈画像与 `ZIPINFER_DEV_HOTRELOAD=1` 秒级迭代 |
-| **性能与精度总表** | [Benchmarks Hub](../BENCHMARKS.md) · [E1–E4 Report](../EXPERIMENT_PLAN.md) | 全部对比图表、瓶颈转移证据、248K $D_{\text{KL}}$ 与复现命令 |
-| **CLI 与环境变量参考** | [CLI](../cli.md) · [Env &amp; Python API](../ENV_REFERENCE.md) | `ZIPINFER_MODE`、高级覆写与 Python 模块接口 |
+| 安装与快速开始 | [Installation](../install.md) · [Quickstart](../quickstart.md) | CUDA 12.4/13.2 安装、一键启动器与首次请求 |
+| 低显存与受限内存兼容 | [Hardware Compatibility](../hardware_compatibility.md) | 12/16/24 GiB 显存与 32 到 64 GiB 内存自动规划 |
+| 系统架构与源码索引 | [Architecture](../ARCHITECTURE.md) | 核心子系统、VMM 内存池、多精度 TC 与源码位置 |
+| 无损权重转换手册 | [Model Conversion](../MODEL_CONVERSION.md) | `OS-ZipFloat` 字节规范与 GPU/CPU 离线转换校验 |
+| 投机解码指南 | [Speculative Decoding](../SPECULATIVE_DECODING.md) | MTP 与 DFlash2 全链路 Verify CUDA Graph 部署与实测 |
+| Agent 与多模态接入 | [Agent Integration](../AGENT_INTEGRATION.md) | Claude Code、Codex CLI、OpenCode、Cline、Cursor 接入教程 |
+| MiniMax-H3 音视频加速 | [MiniMax-H3 DiT](../DIFFUSION_H3.md) | 37.8B FL2VA 多精度与双卡 `ZipPipe-SHM` 插件指南 |
+| Profiling 与免重启热更新 | [Profiling & Hot-Reload](../PROFILING_AND_HOTRELOAD.md) | 6 场景瓶颈画像与 `ZIPINFER_DEV_HOTRELOAD=1` 迭代流 |
+| 性能与精度总表 | [Benchmarks Hub](../BENCHMARKS.md) · [E1–E4 Report](../EXPERIMENT_PLAN.md) | 完整对比图表、248K $D_{\text{KL}}$ 精度表与复现命令 |
+| CLI 与环境变量参考 | [CLI](../cli.md) · [Env & Python API](../ENV_REFERENCE.md) | `ZIPINFER_MODE`、高级覆写与 Python 接口 |

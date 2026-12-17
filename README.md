@@ -2,7 +2,7 @@
 
 # ZipInfer
 
-**Squeezing Every Drop of a Single GPU for Lossless-Weight Frontier LLM Serving (27B–335 GiB, 4K–1M Context, Bit-Exact Weight & KV Storage)**
+**Single-GPU lossless-weight inference engine built on FreeToken (27B–335.3 GiB models, 4K–1M context, Multimodal & Agent serving)**
 
 [![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-0A66C2.svg)](https://koi2000.github.io/ZipInfer/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -14,11 +14,9 @@
 
 </div>
 
----
+**ZipInfer** is a single-GPU inference engine built on [FreeToken](https://github.com/FlashML-org/FreeToken). It stores model weights and KV caches strictly 0-bit lossless (`OS-ZipFloat` and `ZipKV`, cutting footprint by ~28–30% with zero bit loss) so a single RTX 4090 (24 GiB) can run 52–335.3 GiB BF16/FP8 models across 4K to 1M contexts without lossy 4-bit quantization, while also adapting down to 12–16 GiB VRAM cards and 32–64 GiB host RAM.
 
-**ZipInfer** is a unified, **single-GPU lossless-weight LLM inference engine** built on [FreeToken](https://github.com/FlashML-org/FreeToken), engineered to squeeze maximum compute, memory capacity, PCIe throughput, and tail-latency isolation out of **one RTX 4090 (24 GiB)** — while adapting gracefully down to **lower-VRAM GPUs (12–16 GiB)** and **memory-constrained hosts (32–64 GiB RAM)** across **4K to 1M contexts** and **multi-user concurrency (`B = 1..8+`)**.
-
-Unlike quantization-only stacks that compress weights via lossy 4-bit/8-bit approximations, **ZipInfer stores and transfers model weights & KV caches strictly bit-exact (0 bit mismatches)** via **`OS-ZipFloat`** and pairs that single compressed weight copy with verified near-lossless idle-silicon Tensor Core prefill (`ZipScale-FP16` / `ZipMP-4Pipe` / `ZipDet`, full accuracy & 248K-vocab $D_{\text{KL}}$ audited in [§5](#5-standard-dataset-accuracy--exact-248k-vocab-numerical-fidelity)).
+> **Hardware note on `--moe-strategy hybrid` vs. pure GPU offload (`0T`)**: Hybrid mode computes hot experts on the GPU and runs cold misses on the host multi-core CPU (our hybrid numbers below were measured on 1× RTX 4090 with a 64-core Threadripper CPU, so hybrid decode speed scales with host CPU cores and DRAM bandwidth). On desktop CPUs with fewer cores, use pure GPU offload (`0T`), which is also benchmarked separately below. All optimizations default ON through a single master knob (`ZIPINFER_MODE=auto | deterministic | off`).
 
 <p align="center">
   <img src="docs/figures/fig1_architecture.png" width="96%" alt="ZipInfer Single-GPU Lossless Architecture"/>

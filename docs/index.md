@@ -9,7 +9,7 @@ hide:
 # ZipInfer
 
 <p class="zi-subtitle">
-<strong>Squeezing every drop of a single GPU for lossless-weight frontier LLM, Multimodal, Agent, and Audio-Video DiT inference</strong> — serving <strong>27B–335.3 GiB</strong> models across <strong>4K–1M contexts</strong> on 1× RTX 4090 (24 GiB) while adapting down to 12–16 GiB VRAM and 32–64 GiB host RAM.
+<strong>Single-GPU lossless-weight LLM, Multimodal, and Agent inference engine built on FreeToken.</strong> Runs <strong>27B to 335.3 GiB</strong> BF16/FP8 models across <strong>4K to 1M contexts</strong> on 1× RTX 4090 (24 GiB), with automatic scaling down to 12–16 GiB VRAM and 32–64 GiB host RAM.
 </p>
 
 <div class="zi-badges">
@@ -141,10 +141,11 @@ Built on the open-source [FreeToken](https://github.com/FlashML-org/FreeToken) r
 | **`Qwen3.8-Flash-Next-FP8`** *(48L 512E)* | **14.70 s** *(7,983 t/s, **4.62×**)* | **344 ms** *(**12.78×**)* | **46.4 / 49.6 tok/s** *(54.5K DFlash2: **51.7**)* | **112.2 / 114.2 tok/s** *(S2: **134.2**)* | **12/12 · 3/3 · 8/8** | **PASS (`30.8s`) · PASS (`38.8s`)** |
 | **`Qwen4-35B-A3B`** *(40L 256E BF16)* | **9.97 s** *(11,770 t/s, **2.41×**)* | **198 ms** *(cold `1.63s`)* | **87.2 / 109.9 tok/s** *(**1.94×** vs off)* | **220.2 / 238.3 tok/s** *(S2: **225.8**)* | **12/12 · 3/3 · 8/8** | **PASS (`11.1s`) · PASS (`15.8s`)** |
 
-!!! info "Precision Transparency"
+!!! info "Hardware Scope &amp; Precision Transparency"
+    - **Hybrid CPU+GPU Mode (`--moe-strategy hybrid`)**: Hybrid runs hot experts on the GPU and computes cold expert misses in-place on the host CPU. Our hybrid numbers were measured on 1× RTX 4090 with a 64-core Threadripper CPU; on desktop CPUs with fewer cores, pure GPU offload (`0T`) is also supported and benchmarked separately in [Benchmarks](BENCHMARKS.md).
     - **Weight &amp; KV Storage (`OS-ZipFloat` / `ZipKV`)**: Strictly **0-bit lossless** (bit-exact BF16/FP8 restoration).
-    - **Default Compute (`ZIPINFER_MODE=auto`)**: Pairs 0-bit lossless storage with near-lossless `ZipScale-FP16` / `ZipScale-FP8` Tensor Core prefill (`cos_sim >= 0.9999`, lowest full 248K-vocab $D_{\text{KL}}$ across all baselines). Switch to `ZIPINFER_MODE=deterministic` for 0-ULP batch-invariant `ZipDet` dense prefill, or `ZIPINFER_MODE=off` for unmodified upstream FreeToken.
-    - **`MiniMax-H3` Video DiT**: Accelerated diffusion modes use multi-precision / step-cached compute (`mp4_bit_exact=false`, audited with PSNR / SSIM / Audio MAD in [MiniMax-H3 Guide](DIFFUSION_H3.md)).
+    - **Default Compute (`ZIPINFER_MODE=auto`)**: Pairs 0-bit lossless storage with high-fidelity `ZipScale-FP16` / `ZipScale-FP8` Tensor Core prefill (`cos_sim >= 0.9999`, lowest full 248K-vocab $D_{\text{KL}}$ across all baselines). Switch to `ZIPINFER_MODE=deterministic` for 0-ULP batch-invariant `ZipDet` dense prefill, or `ZIPINFER_MODE=off` for unmodified upstream FreeToken.
+    - **`MiniMax-H3` Video DiT**: Accelerated diffusion modes use approximate compute (`mp4_bit_exact=false`, audited with PSNR / SSIM / Audio MAD in [MiniMax-H3 Guide](DIFFUSION_H3.md)).
 
 ---
 
