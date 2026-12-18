@@ -35,7 +35,12 @@ namespace {
 class GgufFormat final : public MoeFormat {
  public:
   GgufFormat(const MoeParams& p, const FormatArgs& a, bool scaled)
-      : MoeFormat(p), ggml_(ggml_api()), gate_up_(a.bank("gate_up")), down_(a.bank("down")), scales_(scaled ? a.bank("global") : nullptr) {
+      : MoeFormat(p),
+        isa_(pick_isa()),
+        ggml_(ggml_api()),
+        gate_up_(a.bank("gate_up")),
+        down_(a.bank("down")),
+        scales_(scaled ? a.bank("global") : nullptr) {
     static std::once_flag tables;
     std::call_once(tables, ggml_.init);
     gu_ = kernel(static_cast<int>(a.option("gate_up_type")), p.H, "gate_up");
@@ -48,7 +53,7 @@ class GgufFormat final : public MoeFormat {
   std::string isa_name() const override { return std::string(ggml_.name) + "(ggml-cpu)"; }
 
   void prep_input(int tok, const bf16_t* x) override {
-    for (int i = 0; i < p.H; ++i) xf_[i] = bf16_to_f32(x[i]);
+    widen_bf16_row_f32(x, xf_.data(), p.H, isa_);
     gu_.from_float(xf_.data(), xq_.data() + static_cast<size_t>(tok) * gu_.act_row_bytes, p.H);
   }
 
@@ -57,7 +62,7 @@ class GgufFormat final : public MoeFormat {
   void prep_inter(int64_t r, bf16_t* g) override {
     thread_local std::vector<float> gf;
     gf.resize(p.I);
-    for (int i = 0; i < p.I; ++i) gf[i] = bf16_to_f32(g[i]);
+    widen_bf16_row_f32(g, gf.data(), p.I, isa_);
     dn_.from_float(gf.data(), gq_.data() + static_cast<size_t>(r) * dn_.act_row_bytes, p.I);
   }
 
@@ -101,6 +106,7 @@ class GgufFormat final : public MoeFormat {
     return out;
   }
 
+  IsaTier isa_;
   const ft_ggml_cpu_api& ggml_;
   const uint64_t* gate_up_;
   const uint64_t* down_;

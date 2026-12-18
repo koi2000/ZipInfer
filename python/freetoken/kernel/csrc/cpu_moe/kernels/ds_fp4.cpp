@@ -17,27 +17,66 @@ namespace {
 // vpmovzxbd + two vpermps per 32 weights (1.5 shuffle ops / 16 vs 4 for a bf16,
 // dup-permute, per-element gather), so the row-major fp4 GEMV stops being port-5
 // bound and approaches the bf16 memory-bandwidth ceiling.
+
 using dsdot_fn = float (*)(const uint8_t*, const uint8_t*, const float*, const float*, int,
                            const float*, const float*);
 
 float dot_dsfp4_scalar(const uint8_t* packed, const uint8_t* scale, const float* xe,
                        const float* xo, int K, const float* e2m1, const float* e8m0) {
-  float acc = 0.0f;
+  float acc0 = 0.0f, acc1 = 0.0f;
   const int nb = K / 32;
   for (int b = 0; b < nb; ++b) {
+    if ((b & 3) == 0) __builtin_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 16) + PF_AHEAD, 0, 3);
     const float sc = e8m0[scale[b]];
     const uint8_t* pk = packed + (size_t)b * 16;  // 16 bytes = 32 codes
     const float* xeb = xe + (size_t)b * 16;
     const float* xob = xo + (size_t)b * 16;
-    float bsum = 0.0f;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int j = 0; j < 16; j += 2) {
+      const uint8_t b0 = pk[j], b1 = pk[j + 1];
+      s0 += e2m1[b0 & 0xF] * xeb[j];
+      s1 += e2m1[b0 >> 4]  * xob[j];
+      s2 += e2m1[b1 & 0xF] * xeb[j + 1];
+      s3 += e2m1[b1 >> 4]  * xob[j + 1];
+    }
+    const float prod = sc * ((s0 + s1) + (s2 + s3));
+    if (b & 1) acc1 += prod;
+    else acc0 += prod;
+  }
+  return acc0 + acc1;
+}
+
+void dot_multi_dsfp4_scalar(const uint8_t* packed, const uint8_t* scale,
+                            const float* const* xe_ptrs, const float* const* xo_ptrs,
+                            int m, int K, const float* e2m1, const float* e8m0,
+                            float* outs, int out_stride) {
+  float acc[kMaxMultiTokens] = {};
+  const int nb = K / 32;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 3) == 0) __builtin_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 16) + PF_AHEAD, 0, 0);
+    const float sc = e8m0[scale[b]];
+    const uint8_t* pk = packed + (size_t)b * 16;
+    float vlo[16], vhi[16];
     for (int j = 0; j < 16; ++j) {
       const uint8_t byte = pk[j];
-      bsum += e2m1[byte & 0xF] * xeb[j];   // low nibble  -> even-K activation
-      bsum += e2m1[byte >> 4] * xob[j];    // high nibble -> odd-K activation
+      vlo[j] = e2m1[byte & 0xF];
+      vhi[j] = e2m1[byte >> 4];
     }
-    acc += sc * bsum;
+    const size_t off = (size_t)b * 16;
+    for (int t = 0; t < m; ++t) {
+      const float* xeb = xe_ptrs[t] + off;
+      const float* xob = xo_ptrs[t] + off;
+      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+      for (int j = 0; j < 16; j += 2) {
+        s0 += vlo[j]     * xeb[j];
+        s1 += vhi[j]     * xob[j];
+        s2 += vlo[j + 1] * xeb[j + 1];
+        s3 += vhi[j + 1] * xob[j + 1];
+      }
+      acc[t] += sc * ((s0 + s1) + (s2 + s3));
+    }
   }
-  return acc;
+  for (int t = 0; t < m; ++t) outs[t * out_stride] = acc[t];
 }
 
 #if CPU_MOE_X86
@@ -167,13 +206,277 @@ void dot_multi_dsfp4_avx2(const uint8_t* packed, const uint8_t* scale,
     outs[t * out_stride] = hsum256(_mm256_add_ps(acc0[t], acc1[t]));
   }
 }
+
+// ---------------- Pure SSE2 ds_fp4 kernels (16-bit BF16 E2M1 decode, zero SSSE3/SSE4/AVX) ----------------
+CPU_MOE_TARGET("sse2")
+static inline __m128 dsfp4_half_sse2(const uint8_t* pk, const float* xeb, const float* xob,
+                                     __m128i zero, __m128i m16_f) {
+  const __m128i raw16 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(pk)), zero);
+  const __m128i blo = e2m1_decode8_bf16_sse2(_mm_and_si128(raw16, m16_f));
+  const __m128i bhi = e2m1_decode8_bf16_sse2(_mm_srli_epi16(raw16, 4));
+  const __m128 p0 = _mm_add_ps(
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, blo)), _mm_loadu_ps(xeb)),
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, bhi)), _mm_loadu_ps(xob)));
+  const __m128 p1 = _mm_add_ps(
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpackhi_epi16(zero, blo)), _mm_loadu_ps(xeb + 4)),
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpackhi_epi16(zero, bhi)), _mm_loadu_ps(xob + 4)));
+  return _mm_add_ps(p0, p1);
+}
+
+CPU_MOE_TARGET("sse2")
+float dot_dsfp4_sse2(const uint8_t* packed, const uint8_t* scale, const float* xe,
+                     const float* xo, int K, const float* /*e2m1*/, const float* e8m0) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m16_f = _mm_set1_epi16(0x000F);
+  __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
+  const int nb = K / 32;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 3) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 16) + PF_AHEAD, _MM_HINT_T0);
+    const uint8_t* pk = packed + (size_t)b * 16;
+    const float* xeb = xe + (size_t)b * 16;
+    const float* xob = xo + (size_t)b * 16;
+    const __m128 sc = _mm_set1_ps(e8m0[scale[b]]);
+    acc0 = _mm_add_ps(acc0, _mm_mul_ps(dsfp4_half_sse2(pk,     xeb,     xob,     zero, m16_f), sc));
+    acc1 = _mm_add_ps(acc1, _mm_mul_ps(dsfp4_half_sse2(pk + 8, xeb + 8, xob + 8, zero, m16_f), sc));
+  }
+  return hsum128(_mm_add_ps(acc0, acc1));
+}
+
+CPU_MOE_TARGET("sse2")
+void dot_pair_dsfp4_sse2(const uint8_t* pk_g, const uint8_t* sc_g,
+                         const uint8_t* pk_u, const uint8_t* sc_u,
+                         const float* xe, const float* xo, int K,
+                         const float* /*e2m1*/, const float* e8m0,
+                         float& out_g, float& out_u) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m16_f = _mm_set1_epi16(0x000F);
+  __m128 g0 = _mm_setzero_ps(), g1 = _mm_setzero_ps();
+  __m128 u0 = _mm_setzero_ps(), u1 = _mm_setzero_ps();
+  const int nb = K / 32;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 3) == 0) {
+      _mm_prefetch(reinterpret_cast<const char*>(pk_g + (size_t)b * 16) + PF_AHEAD, _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pk_u + (size_t)b * 16) + PF_AHEAD, _MM_HINT_T0);
+    }
+    const float* xeb = xe + (size_t)b * 16;
+    const float* xob = xo + (size_t)b * 16;
+    const __m128 sg = _mm_set1_ps(e8m0[sc_g[b]]);
+    const __m128 su = _mm_set1_ps(e8m0[sc_u[b]]);
+    g0 = _mm_add_ps(g0, _mm_mul_ps(dsfp4_half_sse2(pk_g + (size_t)b * 16,     xeb,     xob,     zero, m16_f), sg));
+    g1 = _mm_add_ps(g1, _mm_mul_ps(dsfp4_half_sse2(pk_g + (size_t)b * 16 + 8, xeb + 8, xob + 8, zero, m16_f), sg));
+    u0 = _mm_add_ps(u0, _mm_mul_ps(dsfp4_half_sse2(pk_u + (size_t)b * 16,     xeb,     xob,     zero, m16_f), su));
+    u1 = _mm_add_ps(u1, _mm_mul_ps(dsfp4_half_sse2(pk_u + (size_t)b * 16 + 8, xeb + 8, xob + 8, zero, m16_f), su));
+  }
+  out_g = hsum128(_mm_add_ps(g0, g1));
+  out_u = hsum128(_mm_add_ps(u0, u1));
+}
+
+CPU_MOE_TARGET("sse2")
+void dot_multi_dsfp4_sse2(const uint8_t* packed, const uint8_t* scale,
+                          const float* const* xe_ptrs, const float* const* xo_ptrs,
+                          int m, int K, const float* /*e2m1*/, const float* e8m0,
+                          float* outs, int out_stride) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m16_f = _mm_set1_epi16(0x000F);
+  __m128 acc0[kMaxMultiTokens], acc1[kMaxMultiTokens];
+  for (int t = 0; t < m; ++t) { acc0[t] = _mm_setzero_ps(); acc1[t] = _mm_setzero_ps(); }
+  const int nb = K / 32;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 3) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 16) + PF_AHEAD, _MM_HINT_T0);
+    const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + (size_t)b * 16));
+    const __m128i r0 = _mm_unpacklo_epi8(raw16, zero);
+    const __m128i r1 = _mm_unpackhi_epi8(raw16, zero);
+    const __m128i blo0 = e2m1_decode8_bf16_sse2(_mm_and_si128(r0, m16_f));
+    const __m128i bhi0 = e2m1_decode8_bf16_sse2(_mm_srli_epi16(r0, 4));
+    const __m128i blo1 = e2m1_decode8_bf16_sse2(_mm_and_si128(r1, m16_f));
+    const __m128i bhi1 = e2m1_decode8_bf16_sse2(_mm_srli_epi16(r1, 4));
+    const __m128 vlo0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, blo0));
+    const __m128 vlo1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, blo0));
+    const __m128 vhi0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, bhi0));
+    const __m128 vhi1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, bhi0));
+    const __m128 vlo2 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, blo1));
+    const __m128 vlo3 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, blo1));
+    const __m128 vhi2 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, bhi1));
+    const __m128 vhi3 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, bhi1));
+    const __m128 sc = _mm_set1_ps(e8m0[scale[b]]);
+    const size_t off = (size_t)b * 16;
+    for (int t = 0; t < m; ++t) {
+      const float* xeb = xe_ptrs[t] + off;
+      const float* xob = xo_ptrs[t] + off;
+      const __m128 p0 = _mm_add_ps(
+          _mm_add_ps(_mm_mul_ps(vlo0, _mm_loadu_ps(xeb +  0)), _mm_mul_ps(vhi0, _mm_loadu_ps(xob +  0))),
+          _mm_add_ps(_mm_mul_ps(vlo1, _mm_loadu_ps(xeb +  4)), _mm_mul_ps(vhi1, _mm_loadu_ps(xob +  4))));
+      const __m128 p1 = _mm_add_ps(
+          _mm_add_ps(_mm_mul_ps(vlo2, _mm_loadu_ps(xeb +  8)), _mm_mul_ps(vhi2, _mm_loadu_ps(xob +  8))),
+          _mm_add_ps(_mm_mul_ps(vlo3, _mm_loadu_ps(xeb + 12)), _mm_mul_ps(vhi3, _mm_loadu_ps(xob + 12))));
+      acc0[t] = _mm_add_ps(acc0[t], _mm_mul_ps(p0, sc));
+      acc1[t] = _mm_add_ps(acc1[t], _mm_mul_ps(p1, sc));
+    }
+  }
+  for (int t = 0; t < m; ++t) outs[t * out_stride] = hsum128(_mm_add_ps(acc0[t], acc1[t]));
+}
+
+// ---------------- SSSE3 + SSE4.1 + SSE4.2 ds_fp4 kernels (direct BF16 pshufb, zero cvtdq2ps / zero AVX) ----------------
+// Exact BF16 low/high bytes for all 16 E2M1 codes (0..15): 0, 0.5, 1, 1.5, 2, 3, 4, 6 and negatives.
+alignas(16) const uint8_t kDsE2M1BfLo[16] = {
+    0x00, 0x00, 0x80, 0xC0, 0x00, 0x40, 0x80, 0xC0,
+    0x00, 0x00, 0x80, 0xC0, 0x00, 0x40, 0x80, 0xC0,
+};
+alignas(16) const uint8_t kDsE2M1BfHi[16] = {
+    0x00, 0x3F, 0x3F, 0x3F, 0x40, 0x40, 0x40, 0x40,
+    0x80, 0xBF, 0xBF, 0xBF, 0xC0, 0xC0, 0xC0, 0xC0,
+};
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+static inline float hsum128_ds_sse42(__m128 v) {
+  v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+  v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55));
+  return _mm_cvtss_f32(v);
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+static inline void dsfp4_blk_sse42(const uint8_t* pk, const float* xeb, const float* xob,
+                                   __m128i lut_lo, __m128i lut_hi, __m128i m4, __m128i zero, __m128 sc,
+                                   __m128& acc0, __m128& acc1) {
+  const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pk));
+  const __m128i lo_nib = _mm_and_si128(raw, m4);
+  const __m128i hi_nib = _mm_and_si128(_mm_srli_epi16(raw, 4), m4);
+  const __m128i lo_bflo = _mm_shuffle_epi8(lut_lo, lo_nib);
+  const __m128i lo_bfhi = _mm_shuffle_epi8(lut_hi, lo_nib);
+  const __m128i hi_bflo = _mm_shuffle_epi8(lut_lo, hi_nib);
+  const __m128i hi_bfhi = _mm_shuffle_epi8(lut_hi, hi_nib);
+  const __m128i lo_bf0 = _mm_unpacklo_epi8(lo_bflo, lo_bfhi);
+  const __m128i lo_bf1 = _mm_unpackhi_epi8(lo_bflo, lo_bfhi);
+  const __m128i hi_bf0 = _mm_unpacklo_epi8(hi_bflo, hi_bfhi);
+  const __m128i hi_bf1 = _mm_unpackhi_epi8(hi_bflo, hi_bfhi);
+  const __m128 p0 = _mm_add_ps(
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, lo_bf0)), _mm_loadu_ps(xeb + 0)),
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, hi_bf0)), _mm_loadu_ps(xob + 0)));
+  const __m128 p1 = _mm_add_ps(
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpackhi_epi16(zero, lo_bf0)), _mm_loadu_ps(xeb + 4)),
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpackhi_epi16(zero, hi_bf0)), _mm_loadu_ps(xob + 4)));
+  const __m128 p2 = _mm_add_ps(
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, lo_bf1)), _mm_loadu_ps(xeb + 8)),
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, hi_bf1)), _mm_loadu_ps(xob + 8)));
+  const __m128 p3 = _mm_add_ps(
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpackhi_epi16(zero, lo_bf1)), _mm_loadu_ps(xeb + 12)),
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpackhi_epi16(zero, hi_bf1)), _mm_loadu_ps(xob + 12)));
+  acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_add_ps(p0, p1), sc));
+  acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_add_ps(p2, p3), sc));
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+float dot_dsfp4_sse42(const uint8_t* packed, const uint8_t* scale, const float* xe,
+                      const float* xo, int K, const float* /*e2m1*/, const float* e8m0) {
+  const __m128i lut_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kDsE2M1BfLo));
+  const __m128i lut_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kDsE2M1BfHi));
+  const __m128i m4 = _mm_set1_epi8(0x0F);
+  const __m128i zero = _mm_setzero_si128();
+  __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
+  const int nb = K / 32;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 3) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 16) + PF_AHEAD, _MM_HINT_T0);
+    dsfp4_blk_sse42(packed + (size_t)b * 16, xe + (size_t)b * 16, xo + (size_t)b * 16,
+                    lut_lo, lut_hi, m4, zero, _mm_set1_ps(e8m0[scale[b]]), acc0, acc1);
+  }
+  return hsum128_ds_sse42(_mm_add_ps(acc0, acc1));
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+void dot_pair_dsfp4_sse42(const uint8_t* pk_g, const uint8_t* sc_g,
+                          const uint8_t* pk_u, const uint8_t* sc_u,
+                          const float* xe, const float* xo, int K,
+                          const float* /*e2m1*/, const float* e8m0,
+                          float& out_g, float& out_u) {
+  const __m128i lut_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kDsE2M1BfLo));
+  const __m128i lut_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kDsE2M1BfHi));
+  const __m128i m4 = _mm_set1_epi8(0x0F);
+  const __m128i zero = _mm_setzero_si128();
+  __m128 g0 = _mm_setzero_ps(), g1 = _mm_setzero_ps();
+  __m128 u0 = _mm_setzero_ps(), u1 = _mm_setzero_ps();
+  const int nb = K / 32;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 3) == 0) {
+      _mm_prefetch(reinterpret_cast<const char*>(pk_g + (size_t)b * 16) + PF_AHEAD, _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(pk_u + (size_t)b * 16) + PF_AHEAD, _MM_HINT_T0);
+    }
+    const float* xeb = xe + (size_t)b * 16;
+    const float* xob = xo + (size_t)b * 16;
+    dsfp4_blk_sse42(pk_g + (size_t)b * 16, xeb, xob, lut_lo, lut_hi, m4, zero, _mm_set1_ps(e8m0[sc_g[b]]), g0, g1);
+    dsfp4_blk_sse42(pk_u + (size_t)b * 16, xeb, xob, lut_lo, lut_hi, m4, zero, _mm_set1_ps(e8m0[sc_u[b]]), u0, u1);
+  }
+  out_g = hsum128_ds_sse42(_mm_add_ps(g0, g1));
+  out_u = hsum128_ds_sse42(_mm_add_ps(u0, u1));
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+void dot_multi_dsfp4_sse42(const uint8_t* packed, const uint8_t* scale,
+                           const float* const* xe_ptrs, const float* const* xo_ptrs,
+                           int m, int K, const float* /*e2m1*/, const float* e8m0,
+                           float* outs, int out_stride) {
+  const __m128i lut_lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kDsE2M1BfLo));
+  const __m128i lut_hi = _mm_load_si128(reinterpret_cast<const __m128i*>(kDsE2M1BfHi));
+  const __m128i m4 = _mm_set1_epi8(0x0F);
+  const __m128i zero = _mm_setzero_si128();
+  __m128 acc0[kMaxMultiTokens], acc1[kMaxMultiTokens];
+  for (int t = 0; t < m; ++t) { acc0[t] = _mm_setzero_ps(); acc1[t] = _mm_setzero_ps(); }
+  const int nb = K / 32;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 3) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 16) + PF_AHEAD, _MM_HINT_T0);
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + (size_t)b * 16));
+    const __m128i lo_nib = _mm_and_si128(raw, m4);
+    const __m128i hi_nib = _mm_and_si128(_mm_srli_epi16(raw, 4), m4);
+    const __m128i lo_bflo = _mm_shuffle_epi8(lut_lo, lo_nib);
+    const __m128i lo_bfhi = _mm_shuffle_epi8(lut_hi, lo_nib);
+    const __m128i hi_bflo = _mm_shuffle_epi8(lut_lo, hi_nib);
+    const __m128i hi_bfhi = _mm_shuffle_epi8(lut_hi, hi_nib);
+    const __m128i lo_bf0 = _mm_unpacklo_epi8(lo_bflo, lo_bfhi);
+    const __m128i hi_bf0 = _mm_unpacklo_epi8(hi_bflo, hi_bfhi);
+    const __m128 sc = _mm_set1_ps(e8m0[scale[b]]);
+    const size_t off = (size_t)b * 16;
+    // Process first 16 weights (4 live XMM weight regs -> zero register spills!)
+    {
+      const __m128 vlo0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, lo_bf0));
+      const __m128 vlo1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, lo_bf0));
+      const __m128 vhi0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, hi_bf0));
+      const __m128 vhi1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, hi_bf0));
+      for (int t = 0; t < m; ++t) {
+        const float* xeb = xe_ptrs[t] + off;
+        const float* xob = xo_ptrs[t] + off;
+        const __m128 p0 = _mm_add_ps(
+            _mm_add_ps(_mm_mul_ps(vlo0, _mm_loadu_ps(xeb + 0)), _mm_mul_ps(vhi0, _mm_loadu_ps(xob + 0))),
+            _mm_add_ps(_mm_mul_ps(vlo1, _mm_loadu_ps(xeb + 4)), _mm_mul_ps(vhi1, _mm_loadu_ps(xob + 4))));
+        acc0[t] = _mm_add_ps(acc0[t], _mm_mul_ps(p0, sc));
+      }
+    }
+    // Process second 16 weights (4 live XMM weight regs -> zero register spills!)
+    {
+      const __m128i lo_bf1 = _mm_unpackhi_epi8(lo_bflo, lo_bfhi);
+      const __m128i hi_bf1 = _mm_unpackhi_epi8(hi_bflo, hi_bfhi);
+      const __m128 vlo2 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, lo_bf1));
+      const __m128 vlo3 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, lo_bf1));
+      const __m128 vhi2 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, hi_bf1));
+      const __m128 vhi3 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, hi_bf1));
+      for (int t = 0; t < m; ++t) {
+        const float* xeb = xe_ptrs[t] + off + 8;
+        const float* xob = xo_ptrs[t] + off + 8;
+        const __m128 p1 = _mm_add_ps(
+            _mm_add_ps(_mm_mul_ps(vlo2, _mm_loadu_ps(xeb + 0)), _mm_mul_ps(vhi2, _mm_loadu_ps(xob + 0))),
+            _mm_add_ps(_mm_mul_ps(vlo3, _mm_loadu_ps(xeb + 4)), _mm_mul_ps(vhi3, _mm_loadu_ps(xob + 4))));
+        acc1[t] = _mm_add_ps(acc1[t], _mm_mul_ps(p1, sc));
+      }
+    }
+  }
+  for (int t = 0; t < m; ++t) outs[t * out_stride] = hsum128_ds_sse42(_mm_add_ps(acc0[t], acc1[t]));
+}
 #endif
 
-dsdot_fn select_dsdot() {
-  const IsaTier t = pick_isa();
+dsdot_fn select_dsdot(IsaTier t) {
 #if CPU_MOE_X86
   if (t >= ISA_AVX512) return dot_dsfp4_avx512;
   if (t >= ISA_AVX2) return dot_dsfp4_avx2;
+  if (t >= ISA_SSE42) return dot_dsfp4_sse42;
+  if (t >= ISA_SSE2) return dot_dsfp4_sse2;
 #endif
   (void)t;
   return dot_dsfp4_scalar;
@@ -241,7 +544,8 @@ void fp8_roundtrip_bf16(const bf16_t* src, bf16_t* dst, int K, int block) {
 
 class DsFp4Format final : public MoeFormat {
  public:
-  DsFp4Format(const MoeParams& p, const FormatArgs& a) : MoeFormat(p), dot_(select_dsdot()) {
+  DsFp4Format(const MoeParams& p, const FormatArgs& a)
+      : MoeFormat(p), isa_(pick_isa()), dot_(select_dsdot(isa_)) {
     gate_up_ = a.bank("gate_up");
     gu_scale_ = a.bank("gate_up_scale");
     down_ = a.bank("down");
@@ -258,7 +562,7 @@ class DsFp4Format final : public MoeFormat {
     for (int i = 0; i < 256; ++i) e8m0_lut_[i] = std::ldexp(1.0f, std::min(i, 254) - 127);
   }
 
-  std::string isa_name() const override { return tier_name(pick_isa()); }
+  std::string isa_name() const override { return tier_name(isa_); }
 
 
   // DSV4 FP8-round-trips the input before the gate_up GEMV, unless the GPU already did.
@@ -269,14 +573,14 @@ class DsFp4Format final : public MoeFormat {
       fp8_roundtrip_bf16(x, xq, p.H, act_block_);
       src = xq;
     }
-    deinterleave_bf16_f32(src, xe_.data() + (size_t)tok * (p.H / 2), xo_.data() + (size_t)tok * (p.H / 2), p.H);
+    deinterleave_bf16_f32(src, xe_.data() + (size_t)tok * (p.H / 2), xo_.data() + (size_t)tok * (p.H / 2), p.H, isa_);
   }
 
   bool preps_inter() const override { return true; }
 
   void prep_inter(int64_t r, bf16_t* g) override {
     fp8_roundtrip_bf16(g, g, p.I, act_block_);
-    deinterleave_bf16_f32(g, ge_.data() + (size_t)r * (p.I / 2), go_.data() + (size_t)r * (p.I / 2), p.I);
+    deinterleave_bf16_f32(g, ge_.data() + (size_t)r * (p.I / 2), go_.data() + (size_t)r * (p.I / 2), p.I, isa_);
   }
 
   void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* /*x*/, float /*w_in*/,
@@ -290,24 +594,11 @@ class DsFp4Format final : public MoeFormat {
     const uint8_t* gp = gu_packed_l + (size_t)e * N2 * Hh;
     const uint8_t* gs = gu_scale_l + (size_t)e * N2 * Hs;
     const float lim = p.swiglu_limit;
-#if CPU_MOE_X86
-    const bool use_avx2 = (dot_ == dot_dsfp4_avx2);
-#else
-    const bool use_avx2 = false;
-#endif
     for (int i = i0; i < i1; ++i) {
       float g_raw, u_raw;
-#if CPU_MOE_X86
-      if (use_avx2) {
-        dot_pair_dsfp4_avx2(gp + (size_t)i * Hh, gs + (size_t)i * Hs,
-                            gp + (size_t)(I + i) * Hh, gs + (size_t)(I + i) * Hs,
-                            xe, xo, H, e2m1_lut_, e8m0_lut_, g_raw, u_raw);
-      } else
-#endif
-      {
-        g_raw = dot_(gp + (size_t)i * Hh, gs + (size_t)i * Hs, xe, xo, H, e2m1_lut_, e8m0_lut_);
-        u_raw = dot_(gp + (size_t)(I + i) * Hh, gs + (size_t)(I + i) * Hs, xe, xo, H, e2m1_lut_, e8m0_lut_);
-      }
+      eval_pair_row(gp + (size_t)i * Hh, gs + (size_t)i * Hs,
+                    gp + (size_t)(I + i) * Hh, gs + (size_t)(I + i) * Hs,
+                    xe, xo, H, g_raw, u_raw);
       // gate_up is stored bf16 by the reference GEMV before swiglu; round to match.
       float gate = bf16_to_f32(f32_to_bf16(g_raw));
       float up = bf16_to_f32(f32_to_bf16(u_raw));
@@ -336,23 +627,10 @@ class DsFp4Format final : public MoeFormat {
       xe_p[k] = xe_.data() + (size_t)items[k].tok * Hh;
       xo_p[k] = xo_.data() + (size_t)items[k].tok * Hh;
     }
-#if CPU_MOE_X86
-    const bool use_avx2 = (dot_ == dot_dsfp4_avx2);
-#endif
     for (int i = i0; i < i1; ++i) {
       float gates[kMaxMultiTokens], ups[kMaxMultiTokens];
-#if CPU_MOE_X86
-      if (use_avx2) {
-        dot_multi_dsfp4_avx2(gp + (size_t)i * Hh, gs + (size_t)i * Hs, xe_p, xo_p, m, H, e2m1_lut_, e8m0_lut_, gates, 1);
-        dot_multi_dsfp4_avx2(gp + (size_t)(I + i) * Hh, gs + (size_t)(I + i) * Hs, xe_p, xo_p, m, H, e2m1_lut_, e8m0_lut_, ups, 1);
-      } else
-#endif
-      {
-        for (int k = 0; k < m; ++k) {
-          gates[k] = dot_(gp + (size_t)i * Hh, gs + (size_t)i * Hs, xe_p[k], xo_p[k], H, e2m1_lut_, e8m0_lut_);
-          ups[k]   = dot_(gp + (size_t)(I + i) * Hh, gs + (size_t)(I + i) * Hs, xe_p[k], xo_p[k], H, e2m1_lut_, e8m0_lut_);
-        }
-      }
+      eval_multi_row(gp + (size_t)i * Hh, gs + (size_t)i * Hs, xe_p, xo_p, m, H, gates, 1);
+      eval_multi_row(gp + (size_t)(I + i) * Hh, gs + (size_t)(I + i) * Hs, xe_p, xo_p, m, H, ups, 1);
       for (int k = 0; k < m; ++k) {
         float gate = bf16_to_f32(f32_to_bf16(gates[k]));
         float up   = bf16_to_f32(f32_to_bf16(ups[k]));
@@ -391,21 +669,13 @@ class DsFp4Format final : public MoeFormat {
       ge_p[k] = ge_.data() + (size_t)items[k].r * Ih;
       go_p[k] = go_.data() + (size_t)items[k].r * Ih;
     }
-#if CPU_MOE_X86
-    const bool use_avx2 = (dot_ == dot_dsfp4_avx2);
-#endif
     for (int h = h0; h < h1; ++h) {
       const uint8_t* dp = dp_base + (size_t)h * Ih;
       const uint8_t* ds = ds_base + (size_t)h * Is;
-#if CPU_MOE_X86
-      if (use_avx2 && m >= 2) {
-        dot_multi_dsfp4_avx2(dp, ds, ge_p, go_p, m, I, e2m1_lut_, e8m0_lut_, out + (h - h0), kRowBlock);
-      } else
-#endif
-      {
-        for (int k = 0; k < m; ++k) {
-          out[k * kRowBlock + (h - h0)] = dot_(dp, ds, ge_p[k], go_p[k], I, e2m1_lut_, e8m0_lut_);
-        }
+      if (m >= 2) {
+        eval_multi_row(dp, ds, ge_p, go_p, m, I, out + (h - h0), kRowBlock);
+      } else {
+        out[h - h0] = dot_(dp, ds, ge_p[0], go_p[0], I, e2m1_lut_, e8m0_lut_);
       }
     }
   }
@@ -414,6 +684,53 @@ class DsFp4Format final : public MoeFormat {
   bool rounds_routes() const override { return true; }
 
  private:
+  void eval_pair_row(const uint8_t* pk_g, const uint8_t* sc_g,
+                     const uint8_t* pk_u, const uint8_t* sc_u,
+                     const float* xe, const float* xo, int K,
+                     float& out_g, float& out_u) const {
+#if CPU_MOE_X86
+    if (dot_ == dot_dsfp4_avx2) {
+      dot_pair_dsfp4_avx2(pk_g, sc_g, pk_u, sc_u, xe, xo, K, e2m1_lut_, e8m0_lut_, out_g, out_u);
+      return;
+    }
+    if (dot_ == dot_dsfp4_sse42) {
+      dot_pair_dsfp4_sse42(pk_g, sc_g, pk_u, sc_u, xe, xo, K, e2m1_lut_, e8m0_lut_, out_g, out_u);
+      return;
+    }
+    if (dot_ == dot_dsfp4_sse2) {
+      dot_pair_dsfp4_sse2(pk_g, sc_g, pk_u, sc_u, xe, xo, K, e2m1_lut_, e8m0_lut_, out_g, out_u);
+      return;
+    }
+#endif
+    out_g = dot_(pk_g, sc_g, xe, xo, K, e2m1_lut_, e8m0_lut_);
+    out_u = dot_(pk_u, sc_u, xe, xo, K, e2m1_lut_, e8m0_lut_);
+  }
+
+  void eval_multi_row(const uint8_t* pk, const uint8_t* sc,
+                      const float* const* xe_p, const float* const* xo_p,
+                      int m, int K, float* outs, int out_stride) const {
+#if CPU_MOE_X86
+    if (dot_ == dot_dsfp4_avx2) {
+      dot_multi_dsfp4_avx2(pk, sc, xe_p, xo_p, m, K, e2m1_lut_, e8m0_lut_, outs, out_stride);
+      return;
+    }
+    if (dot_ == dot_dsfp4_sse42) {
+      dot_multi_dsfp4_sse42(pk, sc, xe_p, xo_p, m, K, e2m1_lut_, e8m0_lut_, outs, out_stride);
+      return;
+    }
+    if (dot_ == dot_dsfp4_sse2) {
+      dot_multi_dsfp4_sse2(pk, sc, xe_p, xo_p, m, K, e2m1_lut_, e8m0_lut_, outs, out_stride);
+      return;
+    }
+#endif
+    if (dot_ == dot_dsfp4_scalar) {
+      dot_multi_dsfp4_scalar(pk, sc, xe_p, xo_p, m, K, e2m1_lut_, e8m0_lut_, outs, out_stride);
+      return;
+    }
+    for (int k = 0; k < m; ++k) outs[k * out_stride] = dot_(pk, sc, xe_p[k], xo_p[k], K, e2m1_lut_, e8m0_lut_);
+  }
+
+  IsaTier isa_;
   dsdot_fn dot_;
   // e2m1 rows [E,2I,H/2] with e8m0 scales per 32 along K [E,2I,H/32]; down likewise with K = I.
   const uint64_t* gate_up_ = nullptr;

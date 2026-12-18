@@ -102,6 +102,56 @@ inline float e4m3_decode(uint8_t v) {
 }
 
 #if CPU_MOE_X86
+CPU_MOE_TARGET("sse2")
+inline float hsum128(__m128 v) {
+  v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+  v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55));
+  return _mm_cvtss_f32(v);
+}
+
+// Pure SSE2 bit-exact E2M1 nibble decode: 8 codes (0..15) in uint16 lanes -> 8 exact BF16 values.
+// Calling _mm_unpacklo/hi_epi16(zero, bf16) then yields 2x4 exact FP32 weights at 2x the
+// throughput of 32-bit decode (zero LUT, zero pshufb, zero AVX).
+CPU_MOE_TARGET("sse2")
+inline __m128i e2m1_decode8_bf16_sse2(__m128i codes16) {
+  const __m128i c = _mm_and_si128(codes16, _mm_set1_epi16(7));
+  const __m128i sgn = _mm_slli_epi16(_mm_and_si128(codes16, _mm_set1_epi16(8)), 12);
+  const __m128i is_zero = _mm_cmpeq_epi16(c, _mm_setzero_si128());
+  const __m128i is_one = _mm_cmpeq_epi16(c, _mm_set1_epi16(1));
+  const __m128i c_adj = _mm_add_epi16(c, is_one);  // 1 -> 0, 2..7 -> 2..7
+  const __m128i mag = _mm_andnot_si128(
+      is_zero, _mm_add_epi16(_mm_slli_epi16(c_adj, 6), _mm_set1_epi16(0x3F00)));
+  return _mm_or_si128(mag, sgn);
+}
+
+// Pure SSE2 bit-exact E2M1 nibble decode: 4 codes (0..15) in int32 lanes -> fp32.
+CPU_MOE_TARGET("sse2")
+inline __m128 e2m1_decode4_sse2(__m128i codes) {
+  const __m128i c = _mm_and_si128(codes, _mm_set1_epi32(7));
+  const __m128i sgn = _mm_slli_epi32(_mm_and_si128(codes, _mm_set1_epi32(8)), 28);
+  const __m128i is_zero = _mm_cmpeq_epi32(c, _mm_setzero_si128());
+  const __m128i is_one = _mm_cmpeq_epi32(c, _mm_set1_epi32(1));
+  const __m128i c_adj = _mm_add_epi32(c, is_one);  // 1 -> 0, 2..7 -> 2..7
+  const __m128i mag = _mm_andnot_si128(
+      is_zero, _mm_add_epi32(_mm_slli_epi32(c_adj, 22), _mm_set1_epi32(0x3F000000)));
+  return _mm_castsi128_ps(_mm_or_si128(mag, sgn));
+}
+
+// Pure SSE2 bit-exact FP8-E4M3 decode: 4 bytes (0..255) in int32 lanes -> fp32.
+// Normals (abs >= 8): ((exp + 120) << 23) | (man << 20) = (abs << 20) + 0x3C000000.
+// Subnormals (abs < 8): (2^-6 * (1 + man/8)) - 2^-6 = ((abs << 20) + 0x3C800000) - 0x3C800000.
+// Matches e4m3_decode() bit-for-bit across all 256 byte values (including +-0 and 0x7F/0xFF -> +-480).
+CPU_MOE_TARGET("sse2")
+inline __m128 fp8_e4m3_decode4_sse2(__m128i v) {
+  const __m128i abs_b = _mm_and_si128(v, _mm_set1_epi32(0x7F));
+  const __m128i sgn = _mm_slli_epi32(_mm_and_si128(v, _mm_set1_epi32(0x80)), 24);
+  const __m128i is_sub = _mm_cmplt_epi32(abs_b, _mm_set1_epi32(8));
+  const __m128i exp_bias = _mm_sub_epi32(_mm_set1_epi32(0x3C000000), _mm_slli_epi32(is_sub, 23));
+  const __m128 mag = _mm_castsi128_ps(_mm_add_epi32(_mm_slli_epi32(abs_b, 20), exp_bias));
+  const __m128 sub_corr = _mm_castsi128_ps(_mm_and_si128(is_sub, _mm_set1_epi32(0x3C800000)));
+  return _mm_or_ps(_mm_sub_ps(mag, sub_corr), _mm_castsi128_ps(sgn));
+}
+
 CPU_MOE_TARGET("avx2,fma")
 inline float hsum256(__m256 v) {
   __m128 lo = _mm256_castps256_ps128(v);
@@ -124,17 +174,28 @@ inline __m256 e2m1_decode8(__m256i codes, __m256 mag8) {
 #endif  // CPU_MOE_X86
 
 // SIMD tiers, ascending. Each format picks the highest tier <= the one chosen by
-// pick_isa() that it implements (fp4 and fp8_block formats have no bf16-specific tier, so the
-// avx512bf16 tier maps to their avx512 kernel).
-enum IsaTier { ISA_SCALAR = 0, ISA_AVX2 = 1, ISA_AVX512 = 2, ISA_AVX512BF16 = 3 };
+// pick_isa() that it implements (non-AVX x86-64 CPUs pick SSE4.2 or baseline SSE2
+// instead of falling back to scalar).
+enum IsaTier {
+  ISA_SCALAR = 0,
+  ISA_SSE2 = 1,
+  ISA_SSE42 = 2,
+  ISA_AVX2 = 3,
+  ISA_AVX512 = 4,
+  ISA_AVX512BF16 = 5,
+};
 
 // Best tier the CPU+build supports, optionally capped DOWN by
-// FREETOKEN_CPU_MOE_ISA={scalar,avx2,avx512,avx512bf16} (A/B testing on a machine
+// FREETOKEN_CPU_MOE_ISA={scalar,sse2,sse42,avx2,avx512,avx512bf16} (A/B testing on a machine
 // that supports more). FREETOKEN_CPU_MOE_SCALAR=1 forces scalar (legacy alias).
 inline IsaTier pick_isa() {
 #if CPU_MOE_X86
   if (getenv("FREETOKEN_CPU_MOE_SCALAR")) return ISA_SCALAR;
   IsaTier best = ISA_SCALAR;
+  if (__builtin_cpu_supports("sse2")) best = ISA_SSE2;
+  if (best >= ISA_SSE2 && __builtin_cpu_supports("ssse3") &&
+      __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("sse4.2"))
+    best = ISA_SSE42;
   if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) best = ISA_AVX2;
   if (best >= ISA_AVX2 && __builtin_cpu_supports("avx512f")) best = ISA_AVX512;
 #ifdef CPU_MOE_HAS_AVX512BF16
@@ -143,6 +204,8 @@ inline IsaTier pick_isa() {
   if (const char* f = getenv("FREETOKEN_CPU_MOE_ISA")) {
     IsaTier want = best;
     if (!std::strcmp(f, "scalar")) want = ISA_SCALAR;
+    else if (!std::strcmp(f, "sse2")) want = ISA_SSE2;
+    else if (!std::strcmp(f, "sse42") || !std::strcmp(f, "sse4.2")) want = ISA_SSE42;
     else if (!std::strcmp(f, "avx2")) want = ISA_AVX2;
     else if (!std::strcmp(f, "avx512")) want = ISA_AVX512;
     else if (!std::strcmp(f, "avx512bf16")) want = ISA_AVX512BF16;
@@ -161,6 +224,8 @@ inline const char* tier_name(IsaTier t) {
 #endif
   if (t >= ISA_AVX512) return "avx512f";
   if (t >= ISA_AVX2) return "avx2";
+  if (t >= ISA_SSE42) return "sse42";
+  if (t >= ISA_SSE2) return "sse2";
 #endif
   (void)t;
   return "scalar";
@@ -195,10 +260,74 @@ inline bool cpu_has_avx512vnni() {
 #endif
 }
 
+#if CPU_MOE_X86
+CPU_MOE_TARGET("sse2")
+inline void widen_bf16_row_f32_sse2(const bf16_t* src, float* dst, int n) {
+  const __m128i zero = _mm_setzero_si128();
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm_storeu_ps(dst + i,     _mm_castsi128_ps(_mm_unpacklo_epi16(zero, raw)));
+    _mm_storeu_ps(dst + i + 4, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, raw)));
+  }
+  for (; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
+}
+
+CPU_MOE_TARGET("avx2")
+inline void widen_bf16_row_f32_avx2(const bf16_t* src, float* dst, int n) {
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(v), 16)));
+  }
+  for (; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
+}
+
+CPU_MOE_TARGET("sse2")
+inline void deinterleave_bf16_f32_sse2(const bf16_t* src, float* even, float* odd, int K) {
+  const __m128i zero = _mm_setzero_si128();
+  const int half = K / 2;
+  int m = 0;
+  for (; m + 4 <= half; m += 4) {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * m));
+    const __m128 f0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, raw));
+    const __m128 f1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, raw));
+    _mm_storeu_ps(even + m, _mm_shuffle_ps(f0, f1, _MM_SHUFFLE(2, 0, 2, 0)));
+    _mm_storeu_ps(odd + m,  _mm_shuffle_ps(f0, f1, _MM_SHUFFLE(3, 1, 3, 1)));
+  }
+  for (; m < half; ++m) {
+    even[m] = bf16_to_f32(src[2 * m]);
+    odd[m] = bf16_to_f32(src[2 * m + 1]);
+  }
+}
+#endif  // CPU_MOE_X86
+
+inline void widen_bf16_row_f32(const bf16_t* src, float* dst, int n, IsaTier tier = ISA_SSE2) {
+#if CPU_MOE_X86
+  if (tier >= ISA_AVX2) {
+    widen_bf16_row_f32_avx2(src, dst, n);
+    return;
+  }
+  if (tier >= ISA_SSE2) {
+    widen_bf16_row_f32_sse2(src, dst, n);
+    return;
+  }
+#endif
+  (void)tier;
+  for (int i = 0; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
+}
+
 // Split an interleaved bf16 row into fp32 even/odd halves (even[m]=src[2m]).
 // bf16->fp32 is exact, so this only reorders -- done once per token/route and
 // reused across every output row of the GEMV.
-inline void deinterleave_bf16_f32(const bf16_t* src, float* even, float* odd, int K) {
+inline void deinterleave_bf16_f32(const bf16_t* src, float* even, float* odd, int K, IsaTier tier = ISA_SSE2) {
+#if CPU_MOE_X86
+  if (tier >= ISA_SSE2) {
+    deinterleave_bf16_f32_sse2(src, even, odd, K);
+    return;
+  }
+#endif
+  (void)tier;
   for (int m = 0; m < K / 2; ++m) {
     even[m] = bf16_to_f32(src[2 * m]);
     odd[m] = bf16_to_f32(src[2 * m + 1]);

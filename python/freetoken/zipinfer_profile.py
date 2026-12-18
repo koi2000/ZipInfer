@@ -37,6 +37,7 @@ class HostHardware:
     sm_count: int = 128
     compute_capability: tuple[int, int] = (8, 9)
     cpu_cores: int = 32
+    cpu_isa: str = "avx2"
     pcie_gbs: float = 24.5
     mem_ratio: float = 0.85
 
@@ -67,6 +68,7 @@ class ModelSummary:
     has_vision: bool = False
     has_gdn: bool = False
     is_qwen_hybrid_moe: bool = False
+    max_position_embeddings: int = 131072
 
 
 @dataclass
@@ -94,6 +96,8 @@ class ZipInferPlan:
             "vram_gib": self.hardware.vram_gib,
             "usable_vram_gib": round(self.hardware.usable_vram_gib, 2),
             "host_ram_gib": self.hardware.host_ram_gib,
+            "cpu_cores": self.hardware.cpu_cores,
+            "cpu_isa": self.hardware.cpu_isa,
             "target_ctx": self.target_ctx,
             "concurrency": self.concurrency,
             "kv_tier": self.kv_tier,
@@ -118,6 +122,61 @@ def detect_host_ram_gib() -> float:
         return round((pages * psize) / (1024.0 ** 3), 1)
     except Exception:
         return 64.0
+
+
+def detect_cpu_isa() -> str:
+    """Detect best supported x86-64 CPU MoE SIMD tier from /proc/cpuinfo (pure Python, zero GPU).
+
+    Honors ``FREETOKEN_CPU_MOE_SCALAR`` and ``FREETOKEN_CPU_MOE_ISA`` downward caps to match
+    ``csrc/cpu_moe/common.h:pick_isa()``.
+    """
+    tiers = ("scalar", "sse2", "sse42", "avx2", "avx512f", "avx512bf16")
+    best = "scalar"
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    flags = set(line.split(":", 1)[1].strip().split())
+                    if "sse2" in flags:
+                        best = "sse2"
+                    if best == "sse2" and {"ssse3", "sse4_1", "sse4_2"}.issubset(flags):
+                        best = "sse42"
+                    if {"avx2", "fma"}.issubset(flags):
+                        best = "avx2"
+                    if best == "avx2" and "avx512f" in flags:
+                        best = "avx512f"
+                    if best == "avx512f" and "avx512_bf16" in flags:
+                        best = "avx512bf16"
+                    break
+    except OSError:
+        best = "sse2"
+    if os.getenv("FREETOKEN_CPU_MOE_SCALAR"):
+        return "scalar"
+    cap = (os.getenv("FREETOKEN_CPU_MOE_ISA") or "").strip().lower()
+    if cap == "sse4.2":
+        cap = "sse42"
+    elif cap == "avx512":
+        cap = "avx512f"
+    if cap in tiers and tiers.index(cap) < tiers.index(best):
+        return cap
+    return best
+
+
+def detect_physical_cpu_cores() -> int:
+    """Return physical CPU core count (excluding SMT hyperthreads) on Linux, falling back cleanly."""
+    try:
+        pairs: set[tuple[str, str]] = set()
+        base = Path("/sys/devices/system/cpu")
+        for cpu_dir in base.glob("cpu[0-9]*"):
+            pkg_p = cpu_dir / "topology" / "physical_package_id"
+            core_p = cpu_dir / "topology" / "core_id"
+            if pkg_p.is_file() and core_p.is_file():
+                pairs.add((pkg_p.read_text().strip(), core_p.read_text().strip()))
+        if pairs:
+            return len(pairs)
+    except Exception:
+        pass
+    return max(1, (os.cpu_count() or 16) // 2)
 
 
 def infer_model_summary_from_config(model_path: str | Path) -> ModelSummary:
@@ -160,23 +219,26 @@ def infer_model_summary_from_config(model_path: str | Path) -> ModelSummary:
     )
 
     # Estimate raw weight & PLE footprint cleanly from architecture dimensions
+    vocab_size = int(tcfg.get("vocab_size", 248320))
     ple_gib = 0.0
     if is_moe:
         moe_inter = int(tcfg.get("moe_intermediate_size", 512))
         expert_params = num_layers * num_experts * 3 * hidden * moe_inter
-        dense_params = num_layers * (6 * hidden * hidden) + 248320 * hidden * 2
+        dense_params = num_layers * (6 * hidden * hidden) + vocab_size * hidden * 2
         raw_gib = (expert_params + dense_params) * bpe / (1024.0 ** 3)
         if "qwen4" in arch.lower() or "qwen4" in mp.name.lower() or "flash-next" in mp.name.lower():
             ple_dim = int(tcfg.get("ple_dim", tcfg.get("per_layer_embed_dim", 0)))
             if ple_dim > 0:
-                ple_gib = (num_layers * 248320 * ple_dim * bpe) / (1024.0 ** 3)
+                ple_gib = (num_layers * vocab_size * ple_dim * bpe) / (1024.0 ** 3)
             elif num_experts >= 512:
                 ple_gib = 95.4 if dtype == "bf16" else 47.8
             elif is_sparse_qsa:
                 ple_gib = 38.2 if dtype == "bf16" else 19.1
     else:
         layer_params = 4 * hidden * hidden + 3 * hidden * inter
-        raw_gib = (num_layers * layer_params + 248320 * hidden * 2) * bpe / (1024.0 ** 3)
+        raw_gib = (num_layers * layer_params + vocab_size * hidden * 2) * bpe / (1024.0 ** 3)
+
+    max_pos = int(tcfg.get("max_position_embeddings", cfg.get("max_position_embeddings", 131072)) or 131072)
 
     return ModelSummary(
         name=mp.name,
@@ -194,6 +256,7 @@ def infer_model_summary_from_config(model_path: str | Path) -> ModelSummary:
         has_vision=has_vision,
         has_gdn=has_gdn,
         is_qwen_hybrid_moe=is_qwen_hybrid_moe,
+        max_position_embeddings=max_pos,
     )
 
 
@@ -230,7 +293,7 @@ def resolve_zipinfer_plan(
     model: ModelSummary,
     hw: HostHardware,
     *,
-    target_ctx: int = 4096,
+    target_ctx: int | None = None,
     concurrency: int = 1,
     enable_green_pd: bool = False,
     enable_spec: bool = False,
@@ -240,8 +303,14 @@ def resolve_zipinfer_plan(
     mm_encoder_weights: str = "auto",
     deterministic: bool = False,
     enable_l2_persist: bool = False,
+    kv_tier_override: str | None = None,
 ) -> ZipInferPlan:
     """Resolve optimal single-GPU ZipInfer runtime settings for ANY VRAM/RAM/context/concurrency envelope."""
+    resolved_ctx = (
+        int(target_ctx)
+        if (target_ctx is not None and int(target_ctx) > 0)
+        else int(model.max_position_embeddings)
+    )
     env: dict[str, str] = {}
     cli_flags: list[str] = [
         "--memory-ratio", f"{hw.mem_ratio:.2f}",
@@ -285,7 +354,7 @@ def resolve_zipinfer_plan(
         per_layer_comp_gib = max(0.05, (comp_total_gib - embed_head_gib) / max(1, model.num_layers))
 
         kv_gib_per_1k = 0.064 * (max(1, model.num_attn_layers) / 16.0)
-        kv_gib = max(0.6, (concurrency * target_ctx / 1024.0) * kv_gib_per_1k + 0.35)
+        kv_gib = max(0.6, (concurrency * resolved_ctx / 1024.0) * kv_gib_per_1k + 0.35)
         draft_gib = 1.4 if enable_spec else 0.0
         rt_gib = 1.75
         swap_scratch_gib = 1.05 if comp_total_gib > hw.usable_vram_gib * 0.75 else 0.0
@@ -309,7 +378,7 @@ def resolve_zipinfer_plan(
         return ZipInferPlan(
             model=model,
             hardware=hw,
-            target_ctx=target_ctx,
+            target_ctx=resolved_ctx,
             concurrency=concurrency,
             env=env,
             cli_flags=cli_flags,
@@ -325,18 +394,37 @@ def resolve_zipinfer_plan(
             warnings=warnings,
         )
 
-    # 2B. MoE Model Plan (SolvePlanner + Low-VRAM / Constrained-RAM Adaptation)
+    # 2B. MoE Model Plan (Unified CUDA VMM Pool by default; static tiering only when explicitly requested or non-VMM)
     spec = _build_moe_planner_spec(model)
     comp_ratio = 1.39 if model.dtype == "bf16" else 1.14
     vit_host_gib = 0.85 if (multimodal and model.has_vision and hw.vram_gib <= 24.5) else 0.0
     vit_vram_gib = 0.14 if (multimodal and model.has_vision and hw.vram_gib <= 24.5) else (0.95 if (multimodal and model.has_vision) else 0.0)
     comp_host_gib = model.raw_weights_gib / comp_ratio + vit_host_gib
 
-    # Host RAM gating: Hybrid CPU MoE needs RAM headroom; constrained RAM uses 0T compressed-only Offload.
-    # Deterministic mode also uses pure-GPU offload so dynamic LRU CPU-vs-GPU splits never introduce rounding drift.
-    hybrid_ram_ok = (hw.host_ram_gib >= comp_host_gib + 24.0) and (hw.cpu_cores >= 16)
+    # Host RAM + CPU ISA/core gating:
+    # - Hybrid CPU MoE needs RAM headroom (+24 GiB) and enough SIMD throughput to help PCIe.
+    # - With SSE2/SSE4.2 SIMD + device-side small-miss PCIe gating, >=8 physical cores safely
+    #   matches or beats pure-GPU offload (>=1.0x everywhere, 1.4x-6.5x on high-miss workloads).
+    # - Pure scalar (no SIMD) needs >=24 cores; fewer cores or tight RAM fall back to 0T offload.
+    # - Deterministic mode stays on pure-GPU offload to avoid dynamic LRU CPU/GPU rounding drift.
+    isa_norm = (hw.cpu_isa or "avx2").strip().lower()
+    is_scalar_only = ("scalar" in isa_norm) and ("sse" not in isa_norm) and ("avx" not in isa_norm)
+    min_hybrid_cores = 24 if is_scalar_only else 8
+    hybrid_ram_ok = (hw.host_ram_gib >= comp_host_gib + 24.0) and (hw.cpu_cores >= min_hybrid_cores)
     moe_strategy = "offload" if deterministic else ("hybrid" if hybrid_ram_ok else "offload")
-    cpu_threads = max(8, hw.cpu_cores - 4) if moe_strategy == "hybrid" else 0
+    if moe_strategy == "hybrid":
+        # ISA-aware auto worker count matching cpu_executor.resolve_threads_and_affinity(0):
+        # - No-AVX (SSE2/SSE4.2, ALU-bound): use up to N_phys - reserve for max 128-bit SIMD ALU throughput.
+        # - AVX2/AVX-512 on many-core (>=48C): CCD-spread 40T on 64C saturates DRAM BW while freeing
+        #   headroom cores for CUDA driver, flag coordinator, and PLE disk pread pool.
+        is_noavx_plan = ("avx" not in isa_norm) and any(t in isa_norm for t in ("scalar", "sse2", "sse42"))
+        reserve = 2 if hw.cpu_cores <= 10 else (3 if hw.cpu_cores <= 16 else 4)
+        if (not is_noavx_plan) and hw.cpu_cores >= 48:
+            cpu_threads = min(hw.cpu_cores - reserve, max(32, (hw.cpu_cores * 5) // 8))
+        else:
+            cpu_threads = max(6, hw.cpu_cores - reserve)
+    else:
+        cpu_threads = 0
     if deterministic:
         warnings.append(
             "Deterministic dense-TC mode enabled (--deterministic): sets ZIPINFER_MODE=deterministic "
@@ -346,7 +434,7 @@ def resolve_zipinfer_plan(
         )
     elif not hybrid_ram_ok:
         warnings.append(
-            f"Constrained host RAM/CPU ({hw.host_ram_gib:.0f} GiB RAM, {hw.cpu_cores} cores vs "
+            f"Constrained host RAM/CPU ({hw.host_ram_gib:.0f} GiB RAM, {hw.cpu_cores} cores, isa={isa_norm} vs "
             f"~{comp_host_gib:.1f} GiB compressed MoE): selecting compressed-only 0T offload + Disk PLE."
         )
 
@@ -356,37 +444,91 @@ def resolve_zipinfer_plan(
         cpu_threads=cpu_threads,
     )
     draft_gib = 1.2 if enable_spec else 0.0
-    kv_tier = solve_kv_tier(
-        tier_hw,
-        spec,
-        ctx_len=target_ctx,
-        moe_strategy=moe_strategy,
-        batch_size=concurrency,
-        verify_width=(4 if enable_spec else 1),
-        draft_gib=draft_gib,
+    explicit_kv = (kv_tier_override or "").strip().lower()
+    use_unified_vmm = (
+        explicit_kv in ("", "auto", "vmm_hybrid")
+        and hw.compute_capability >= (8, 0)
+        and (model.is_sparse_qsa or model.is_qwen_hybrid_moe)
     )
-    pred_slots = predict_slot_capacity(
-        tier_hw, spec, ctx_len=target_ctx, kv_tier=kv_tier, batch_size=concurrency, draft_gib=draft_gib
-    )
-    if pred_slots < 512:
-        warnings.append(
-            f"Very tight VRAM ({hw.vram_gib:.0f} GiB -> ~{pred_slots} MoE slots at ctx={target_ctx}, B={concurrency}); "
-            "forcing host_zip KV tier to preserve GPU expert cache slots."
-        )
-        kv_tier = "host_zip"
-        pred_slots = predict_slot_capacity(
-            tier_hw, spec, ctx_len=target_ctx, kv_tier=kv_tier, batch_size=concurrency, draft_gib=draft_gib
-        )
 
-    prefetch_k, _, _ = resolve_prefetch_k_from_spec(
-        tier_hw,
-        spec,
-        ctx_len=target_ctx,
-        moe_strategy=moe_strategy,
-        kv_tier=kv_tier,
-        verify_width=(4 if enable_spec else 1),
-        batch_size=concurrency,
-    )
+    if use_unified_vmm:
+        # Unified CUDA VMM pools ALL free GPU VRAM as dynamic 2 MiB slabs across MoE experts & KV pages
+        # (zero static KV-vs-MoE carving, zero ZIPINFER_KV_TIER override, full native context backing in Pinned Host RAM!).
+        ov_host_fixed_gib = 1.6 if model.is_sparse_qsa else 0.0
+        kv_host_need_gib = spec.kv_1m_comp_gib * (resolved_ctx / 1_048_576.0) + ov_host_fixed_gib
+        ram_for_kv_gib = max(0.5, (hw.host_ram_gib - comp_host_gib - 8.0) * 0.55)
+        eff_ctx = resolved_ctx
+        if kv_host_need_gib > ram_for_kv_gib and resolved_ctx > 16384:
+            usable_host_kv = max(0.25, ram_for_kv_gib - ov_host_fixed_gib)
+            est_ctx = int((usable_host_kv / max(spec.kv_1m_comp_gib, 1e-6)) * 1_048_576.0)
+            eff_ctx = max(8192, min(resolved_ctx, (est_ctx // 4096) * 4096))
+            warnings.append(
+                f"Host RAM ({hw.host_ram_gib:.0f} GiB vs ~{comp_host_gib:.1f} GiB compressed MoE) caps "
+                f"UnifiedVMM pinned host KV backing to ~{eff_ctx:,} tokens (model native {resolved_ctx:,})."
+            )
+        kv_tier = "vmm_hybrid"
+        init_kv_vram_gib = (2 * 2 * model.num_attn_layers * 2.0) / 1024.0 + (0.03 if model.is_sparse_qsa else 0.064)
+        idx_vram_gib = spec.idx_1m_comp_gib * (eff_ctx / 1_048_576.0)
+        rem_vram_gib = (
+            tier_hw.vram_usable_gib
+            - spec.fixed_rt_gib
+            - draft_gib
+            - concurrency * spec.state_per_req_gib
+            - spec.dense_comp_gib
+            - idx_vram_gib
+            - init_kv_vram_gib
+        )
+        pred_slots = max(0, int(rem_vram_gib / (spec.expert_slot_mib / 1024.0)))
+        if pred_slots < 512:
+            warnings.append(
+                f"Tight VRAM ({hw.vram_gib:.0f} GiB -> ~{pred_slots} initial MoE slots at B={concurrency}); "
+                "UnifiedVMM will protect min_moe_slots and spill cold KV pages to Pinned Host RAM."
+            )
+        prefetch_k, _, _ = resolve_prefetch_k_from_spec(
+            tier_hw,
+            spec,
+            ctx_len=min(eff_ctx, 32768),
+            moe_strategy=moe_strategy,
+            kv_tier="vram_zip",
+            verify_width=(4 if enable_spec else 1),
+            batch_size=concurrency,
+        )
+        plan_ctx = eff_ctx
+    else:
+        plan_ctx = resolved_ctx
+        if explicit_kv in ("vram_zip", "host_zip", "raw_host", "off"):
+            kv_tier = explicit_kv
+        else:
+            kv_tier = solve_kv_tier(
+                tier_hw,
+                spec,
+                ctx_len=plan_ctx,
+                moe_strategy=moe_strategy,
+                batch_size=concurrency,
+                verify_width=(4 if enable_spec else 1),
+                draft_gib=draft_gib,
+            )
+        pred_slots = predict_slot_capacity(
+            tier_hw, spec, ctx_len=plan_ctx, kv_tier=kv_tier, batch_size=concurrency, draft_gib=draft_gib
+        )
+        if explicit_kv == "" and pred_slots < 512:
+            warnings.append(
+                f"Very tight VRAM ({hw.vram_gib:.0f} GiB -> ~{pred_slots} MoE slots at ctx={plan_ctx}, B={concurrency}); "
+                "forcing host_zip KV tier to preserve GPU expert cache slots."
+            )
+            kv_tier = "host_zip"
+            pred_slots = predict_slot_capacity(
+                tier_hw, spec, ctx_len=plan_ctx, kv_tier=kv_tier, batch_size=concurrency, draft_gib=draft_gib
+            )
+        prefetch_k, _, _ = resolve_prefetch_k_from_spec(
+            tier_hw,
+            spec,
+            ctx_len=plan_ctx,
+            moe_strategy=moe_strategy,
+            kv_tier=kv_tier,
+            verify_width=(4 if enable_spec else 1),
+            batch_size=concurrency,
+        )
 
     if model.dtype == "bf16":
         if model.is_sparse_qsa or model.is_qwen_hybrid_moe or model.hidden_size in (2048, 2560):
@@ -395,16 +537,17 @@ def resolve_zipinfer_plan(
                 env["ZIPINFER_CACHE_DIR"] = cache_val
         else:
             env["FREETOKEN_ZIPFLOAT_H2D"] = "1"
-    if kv_tier and kv_tier != "auto":
+    if not use_unified_vmm and kv_tier and kv_tier != "auto":
         env["ZIPINFER_KV_TIER"] = kv_tier
 
-    kv_reserve = max(4096, min(1_048_576, concurrency * target_ctx + concurrency * 512))
     cli_flags.extend([
         "--moe-strategy", moe_strategy,
         "--moe-cache-auto",
-        "--kv-reserve-tokens", str(kv_reserve),
         "--embed-weights", "host",
     ])
+    if not use_unified_vmm:
+        kv_reserve = max(4096, min(1_048_576, concurrency * plan_ctx + concurrency * 512))
+        cli_flags.extend(["--kv-reserve-tokens", str(kv_reserve)])
     if model.ple_gib > 0:
         cli_flags.extend(["--ple-backend", "disk"])
     if moe_strategy == "hybrid":
@@ -421,7 +564,7 @@ def resolve_zipinfer_plan(
     return ZipInferPlan(
         model=model,
         hardware=hw,
-        target_ctx=target_ctx,
+        target_ctx=plan_ctx,
         concurrency=concurrency,
         env=env,
         cli_flags=cli_flags,

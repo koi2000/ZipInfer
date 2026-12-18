@@ -112,7 +112,7 @@ def _make_nvfp4_cache(L, E, H, I, seed=0):
 
 
 # FREETOKEN_CPU_MOE_ISA tier -> the tier the executor reports. A tier the CPU or the build lacks is capped to a lower one, which turns into a skip.
-_NVFP4_TIERS = {"scalar": "scalar", "avx2": "avx2", "avx512": "avx512f"}
+_NVFP4_TIERS = {"scalar": "scalar", "sse2": "sse2", "sse42": "sse42", "avx2": "avx2", "avx512": "avx512f"}
 
 
 @pytest.mark.parametrize("isa", list(_NVFP4_TIERS))

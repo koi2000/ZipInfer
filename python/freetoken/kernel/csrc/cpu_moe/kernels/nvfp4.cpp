@@ -26,22 +26,60 @@ using nvdot_fn = float (*)(const uint8_t*, const uint8_t*, float, const float*, 
 float dot_nvfp4_scalar(const uint8_t* packed, const uint8_t* scale, float global,
                        const float* xe, const float* xo, int K, const float* e2m1,
                        const float* e4m3) {
-  float acc = 0.0f;
+  float acc0 = 0.0f, acc1 = 0.0f;
   const int nb = K / 16;
   for (int b = 0; b < nb; ++b) {
+    if ((b & 7) == 0) __builtin_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 8) + PF_AHEAD, 0, 3);
     const float bs = e4m3[scale[b]];
     const uint8_t* pk = packed + (size_t)b * 8;
     const float* xeb = xe + (size_t)b * 8;  // 16 K -> 8 even + 8 odd
     const float* xob = xo + (size_t)b * 8;
-    float bsum = 0.0f;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int j = 0; j < 8; j += 2) {
+      const uint8_t b0 = pk[j], b1 = pk[j + 1];
+      s0 += e2m1[b0 & 0xF] * xeb[j];
+      s1 += e2m1[b0 >> 4]  * xob[j];
+      s2 += e2m1[b1 & 0xF] * xeb[j + 1];
+      s3 += e2m1[b1 >> 4]  * xob[j + 1];
+    }
+    const float prod = bs * ((s0 + s1) + (s2 + s3));
+    if (b & 1) acc1 += prod;
+    else acc0 += prod;
+  }
+  return (acc0 + acc1) * global;
+}
+
+void dot_multi_nvfp4_scalar(const uint8_t* packed, const uint8_t* scale, float global,
+                            const float* const* xe_ptrs, const float* const* xo_ptrs,
+                            int m, int K, const float* e2m1, const float* e4m3,
+                            float* outs, int out_stride) {
+  float acc[kMaxMultiTokens] = {};
+  const int nb = K / 16;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 7) == 0) __builtin_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 8) + PF_AHEAD, 0, 0);
+    const float bs = e4m3[scale[b]];
+    const uint8_t* pk = packed + (size_t)b * 8;
+    float vlo[8], vhi[8];
     for (int j = 0; j < 8; ++j) {
       const uint8_t byte = pk[j];
-      bsum += e2m1[byte & 0xF] * xeb[j];
-      bsum += e2m1[byte >> 4] * xob[j];
+      vlo[j] = e2m1[byte & 0xF];
+      vhi[j] = e2m1[byte >> 4];
     }
-    acc += bs * bsum;
+    const size_t off = (size_t)b * 8;
+    for (int t = 0; t < m; ++t) {
+      const float* xeb = xe_ptrs[t] + off;
+      const float* xob = xo_ptrs[t] + off;
+      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+      for (int j = 0; j < 8; j += 2) {
+        s0 += vlo[j]     * xeb[j];
+        s1 += vhi[j]     * xob[j];
+        s2 += vlo[j + 1] * xeb[j + 1];
+        s3 += vhi[j + 1] * xob[j + 1];
+      }
+      acc[t] += bs * ((s0 + s1) + (s2 + s3));
+    }
   }
-  return acc * global;
+  for (int t = 0; t < m; ++t) outs[t * out_stride] = acc[t] * global;
 }
 
 // ---- NVFP4 W4A8 (int8 activations) dot: nibble->int8 via LUT, per-16 act scale ----
@@ -133,6 +171,179 @@ float dot_nvfp4_avx2(const uint8_t* packed, const uint8_t* scale, float global,
     acc0 = _mm256_add_ps(acc0, nvfp4_blk_avx2(packed + (size_t)b * 8, xe + (size_t)b * 8,
                                               xo + (size_t)b * 8, mag8, e4m3[scale[b]]));
   return hsum256(_mm256_add_ps(acc0, acc1)) * global;
+}
+
+CPU_MOE_TARGET("avx2,fma")
+void dot_multi_nvfp4_avx2(const uint8_t* packed, const uint8_t* scale, float global,
+                          const float* const* xe_ptrs, const float* const* xo_ptrs,
+                          int m, int K, const float* e2m1, const float* e4m3,
+                          float* outs, int out_stride) {
+  const __m256 mag8 = _mm256_loadu_ps(e2m1);
+  __m256 acc[kMaxMultiTokens];
+  for (int t = 0; t < m; ++t) acc[t] = _mm256_setzero_ps();
+  const int nb = K / 16;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 7) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 8) + PF_AHEAD, _MM_HINT_T0);
+    const __m256i wi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(packed + (size_t)b * 8)));
+    const __m256 vlo = e2m1_decode8(_mm256_and_si256(wi, _mm256_set1_epi32(0xF)), mag8);
+    const __m256 vhi = e2m1_decode8(_mm256_srli_epi32(wi, 4), mag8);
+    const __m256 sc = _mm256_set1_ps(e4m3[scale[b]]);
+    const size_t off = (size_t)b * 8;
+    for (int t = 0; t < m; ++t) {
+      const __m256 prod = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xe_ptrs[t] + off),
+                                          _mm256_mul_ps(vhi, _mm256_loadu_ps(xo_ptrs[t] + off)));
+      acc[t] = _mm256_fmadd_ps(prod, sc, acc[t]);
+    }
+  }
+  for (int t = 0; t < m; ++t) outs[t * out_stride] = hsum256(acc[t]) * global;
+}
+
+// ---------------- Pure SSE2 NVFP4 kernels (16-bit BF16 E2M1 decode, zero SSSE3/SSE4/AVX) ----------------
+CPU_MOE_TARGET("sse2")
+static inline __m128 nvfp4_blk_sse2(const uint8_t* pk, const float* xeb, const float* xob,
+                                    __m128i zero, __m128i m16_f, float sc) {
+  const __m128i raw16 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(pk)), zero);
+  const __m128i blo = e2m1_decode8_bf16_sse2(_mm_and_si128(raw16, m16_f));
+  const __m128i bhi = e2m1_decode8_bf16_sse2(_mm_srli_epi16(raw16, 4));
+  const __m128 p0 = _mm_add_ps(
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, blo)), _mm_loadu_ps(xeb)),
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpacklo_epi16(zero, bhi)), _mm_loadu_ps(xob)));
+  const __m128 p1 = _mm_add_ps(
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpackhi_epi16(zero, blo)), _mm_loadu_ps(xeb + 4)),
+      _mm_mul_ps(_mm_castsi128_ps(_mm_unpackhi_epi16(zero, bhi)), _mm_loadu_ps(xob + 4)));
+  return _mm_mul_ps(_mm_add_ps(p0, p1), _mm_set1_ps(sc));
+}
+
+CPU_MOE_TARGET("sse2")
+float dot_nvfp4_sse2(const uint8_t* packed, const uint8_t* scale, float global,
+                     const float* xe, const float* xo, int K, const float* /*e2m1*/,
+                     const float* e4m3) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m16_f = _mm_set1_epi16(0x000F);
+  __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
+  const int nb = K / 16;
+  int b = 0;
+  for (; b + 2 <= nb; b += 2) {
+    if ((b & 7) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 8) + PF_AHEAD, _MM_HINT_T0);
+    acc0 = _mm_add_ps(acc0, nvfp4_blk_sse2(packed + (size_t)b * 8, xe + (size_t)b * 8,
+                                           xo + (size_t)b * 8, zero, m16_f, e4m3[scale[b]]));
+    acc1 = _mm_add_ps(acc1, nvfp4_blk_sse2(packed + (size_t)(b + 1) * 8, xe + (size_t)(b + 1) * 8,
+                                           xo + (size_t)(b + 1) * 8, zero, m16_f, e4m3[scale[b + 1]]));
+  }
+  for (; b < nb; ++b)
+    acc0 = _mm_add_ps(acc0, nvfp4_blk_sse2(packed + (size_t)b * 8, xe + (size_t)b * 8,
+                                           xo + (size_t)b * 8, zero, m16_f, e4m3[scale[b]]));
+  return hsum128(_mm_add_ps(acc0, acc1)) * global;
+}
+
+CPU_MOE_TARGET("sse2")
+void dot_multi_nvfp4_sse2(const uint8_t* packed, const uint8_t* scale, float global,
+                          const float* const* xe_ptrs, const float* const* xo_ptrs,
+                          int m, int K, const float* /*e2m1*/, const float* e4m3,
+                          float* outs, int out_stride) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m16_f = _mm_set1_epi16(0x000F);
+  __m128 acc[kMaxMultiTokens];
+  for (int t = 0; t < m; ++t) acc[t] = _mm_setzero_ps();
+  const int nb = K / 16;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 7) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 8) + PF_AHEAD, _MM_HINT_T0);
+    const __m128i raw16 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(packed + (size_t)b * 8)), zero);
+    const __m128i blo = e2m1_decode8_bf16_sse2(_mm_and_si128(raw16, m16_f));
+    const __m128i bhi = e2m1_decode8_bf16_sse2(_mm_srli_epi16(raw16, 4));
+    const __m128 vlo0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, blo));
+    const __m128 vlo1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, blo));
+    const __m128 vhi0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, bhi));
+    const __m128 vhi1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, bhi));
+    const __m128 sc = _mm_set1_ps(e4m3[scale[b]]);
+    const size_t off = (size_t)b * 8;
+    for (int t = 0; t < m; ++t) {
+      const float* xeb = xe_ptrs[t] + off;
+      const float* xob = xo_ptrs[t] + off;
+      const __m128 p0 = _mm_add_ps(_mm_mul_ps(vlo0, _mm_loadu_ps(xeb)),     _mm_mul_ps(vhi0, _mm_loadu_ps(xob)));
+      const __m128 p1 = _mm_add_ps(_mm_mul_ps(vlo1, _mm_loadu_ps(xeb + 4)), _mm_mul_ps(vhi1, _mm_loadu_ps(xob + 4)));
+      acc[t] = _mm_add_ps(acc[t], _mm_mul_ps(_mm_add_ps(p0, p1), sc));
+    }
+  }
+  for (int t = 0; t < m; ++t) outs[t * out_stride] = hsum128(acc[t]) * global;
+}
+
+// ---------------- SSSE3 + SSE4.1 + SSE4.2 NVFP4 kernels (zero AVX) ----------------
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+static inline float hsum128_nv_sse42(__m128 v) {
+  v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+  v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55));
+  return _mm_cvtss_f32(v);
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+static inline __m128 nvfp4_blk_sse42(const uint8_t* pk, const float* xeb, const float* xob,
+                                     __m128i lut, __m128i m4, float sc) {
+  const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(pk));
+  const __m128i lo8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m4));
+  const __m128i hi8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m4));
+  const __m128 p0 = _mm_add_ps(
+      _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(lo8)), _mm_loadu_ps(xeb)),
+      _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(hi8)), _mm_loadu_ps(xob)));
+  const __m128 p1 = _mm_add_ps(
+      _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(lo8, 4))), _mm_loadu_ps(xeb + 4)),
+      _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(hi8, 4))), _mm_loadu_ps(xob + 4)));
+  return _mm_mul_ps(_mm_add_ps(p0, p1), _mm_set1_ps(sc));
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+float dot_nvfp4_sse42(const uint8_t* packed, const uint8_t* scale, float global,
+                      const float* xe, const float* xo, int K, const float* /*e2m1*/,
+                      const float* e4m3) {
+  const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kE2M1x2));
+  const __m128i m4 = _mm_set1_epi8(0x0F);
+  __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
+  const int nb = K / 16;
+  int b = 0;
+  for (; b + 2 <= nb; b += 2) {
+    if ((b & 7) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 8) + PF_AHEAD, _MM_HINT_T0);
+    acc0 = _mm_add_ps(acc0, nvfp4_blk_sse42(packed + (size_t)b * 8, xe + (size_t)b * 8,
+                                            xo + (size_t)b * 8, lut, m4, e4m3[scale[b]]));
+    acc1 = _mm_add_ps(acc1, nvfp4_blk_sse42(packed + (size_t)(b + 1) * 8, xe + (size_t)(b + 1) * 8,
+                                            xo + (size_t)(b + 1) * 8, lut, m4, e4m3[scale[b + 1]]));
+  }
+  for (; b < nb; ++b)
+    acc0 = _mm_add_ps(acc0, nvfp4_blk_sse42(packed + (size_t)b * 8, xe + (size_t)b * 8,
+                                            xo + (size_t)b * 8, lut, m4, e4m3[scale[b]]));
+  return hsum128_nv_sse42(_mm_add_ps(acc0, acc1)) * (0.5f * global);
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+void dot_multi_nvfp4_sse42(const uint8_t* packed, const uint8_t* scale, float global,
+                           const float* const* xe_ptrs, const float* const* xo_ptrs,
+                           int m, int K, const float* /*e2m1*/, const float* e4m3,
+                           float* outs, int out_stride) {
+  const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kE2M1x2));
+  const __m128i m4 = _mm_set1_epi8(0x0F);
+  __m128 acc[kMaxMultiTokens];
+  for (int t = 0; t < m; ++t) acc[t] = _mm_setzero_ps();
+  const int nb = K / 16;
+  for (int b = 0; b < nb; ++b) {
+    if ((b & 7) == 0) _mm_prefetch(reinterpret_cast<const char*>(packed + (size_t)b * 8) + PF_AHEAD, _MM_HINT_T0);
+    const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(packed + (size_t)b * 8));
+    const __m128i lo8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m4));
+    const __m128i hi8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m4));
+    const __m128 vlo0 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(lo8));
+    const __m128 vlo1 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(lo8, 4)));
+    const __m128 vhi0 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(hi8));
+    const __m128 vhi1 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(hi8, 4)));
+    const __m128 sc = _mm_set1_ps(e4m3[scale[b]]);
+    const size_t off = (size_t)b * 8;
+    for (int t = 0; t < m; ++t) {
+      const float* xeb = xe_ptrs[t] + off;
+      const float* xob = xo_ptrs[t] + off;
+      const __m128 p0 = _mm_add_ps(_mm_mul_ps(vlo0, _mm_loadu_ps(xeb)),     _mm_mul_ps(vhi0, _mm_loadu_ps(xob)));
+      const __m128 p1 = _mm_add_ps(_mm_mul_ps(vlo1, _mm_loadu_ps(xeb + 4)), _mm_mul_ps(vhi1, _mm_loadu_ps(xob + 4)));
+      acc[t] = _mm_add_ps(acc[t], _mm_mul_ps(_mm_add_ps(p0, p1), sc));
+    }
+  }
+  const float g_half = 0.5f * global;
+  for (int t = 0; t < m; ++t) outs[t * out_stride] = hsum128_nv_sse42(acc[t]) * g_half;
 }
 
 // Software-prefetch distance for the W4A8 weight stream, in 16-K blocks (8 packed
@@ -390,11 +601,12 @@ void quant_i8_avx512(const bf16_t* x, int K, int8_t* q, float* scale, int32_t* c
 #endif  // avx512vnni available
 #endif
 
-nvdot_fn select_nvdot() {
-  const IsaTier t = pick_isa();
+nvdot_fn select_nvdot(IsaTier t) {
 #if CPU_MOE_X86
   if (t >= ISA_AVX512) return dot_nvfp4_avx512;
   if (t >= ISA_AVX2) return dot_nvfp4_avx2;
+  if (t >= ISA_SSE42) return dot_nvfp4_sse42;
+  if (t >= ISA_SSE2) return dot_nvfp4_sse2;
 #endif
   (void)t;
   return dot_nvfp4_scalar;
@@ -407,14 +619,14 @@ struct W4a8Kernel {
 };
 
 // Best W4A8 (int8-activation) nvfp4 dot for the picked ISA tier, or a null dot if that tier has no VNNI (caller keeps the faithful fp32 nvdot path).
-W4a8Kernel select_nvi8dot() {
+W4a8Kernel select_nvi8dot(IsaTier t) {
 #if CPU_MOE_X86
-  const IsaTier t = pick_isa();
 #if defined(CPU_MOE_HAS_AVX512VNNI)
   if (t >= ISA_AVX512 && cpu_has_avx512vnni()) return {dot_nvfp4_i8_avx512vnni, quant_i8_avx512, "+avx512vnni(nvfp4-w4a8)"};
 #endif
   if (t >= ISA_AVX2 && cpu_has_avxvnni()) return {dot_nvfp4_i8_vnni, quant_i8_avx2, "+vnni(nvfp4-w4a8)"};
 #endif
+  (void)t;
   return {};
 }
 
@@ -441,7 +653,7 @@ struct W4a8Rows {
 class Nvfp4Format final : public MoeFormat {
  public:
   Nvfp4Format(const MoeParams& p, const FormatArgs& a)
-      : MoeFormat(p), nvdot_(select_nvdot()), w4a8_(select_nvi8dot()) {
+      : MoeFormat(p), isa_tier_(pick_isa()), nvdot_(select_nvdot(isa_tier_)), w4a8_(select_nvi8dot(isa_tier_)) {
     gate_up_ = a.bank("gate_up");
     gu_scale_ = a.bank("gate_up_scale");
     gu_global_ = a.bank("gate_up_global");
@@ -458,7 +670,7 @@ class Nvfp4Format final : public MoeFormat {
       ge_.resize(routes * (p.I / 2));
       go_.resize(routes * (p.I / 2));
     }
-    isa_ = tier_name(pick_isa());
+    isa_ = tier_name(isa_tier_);
     if (w4a8_.dot != nullptr) isa_ += w4a8_.isa;
     for (int i = 0; i < 16; ++i) e2m1_lut_[i] = kE2M1[i];
     for (int i = 0; i < 256; ++i) e4m3_lut_[i] = e4m3_decode((uint8_t)i);
@@ -474,7 +686,7 @@ class Nvfp4Format final : public MoeFormat {
     }
     float* xe = xe_.data() + (size_t)tok * (p.H / 2);
     float* xo = xo_.data() + (size_t)tok * (p.H / 2);
-    deinterleave_bf16_f32(x, xe, xo, p.H);
+    deinterleave_bf16_f32(x, xe, xo, p.H, isa_tier_);
   }
 
   bool preps_inter() const override { return true; }
@@ -486,7 +698,7 @@ class Nvfp4Format final : public MoeFormat {
     }
     float* ge = ge_.data() + (size_t)r * (p.I / 2);
     float* go = go_.data() + (size_t)r * (p.I / 2);
-    deinterleave_bf16_f32(g, ge, go, p.I);
+    deinterleave_bf16_f32(g, ge, go, p.I, isa_tier_);
   }
 
   void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* /*x*/, float w_in,
@@ -529,7 +741,98 @@ class Nvfp4Format final : public MoeFormat {
     }
   }
 
+  void gate_up_multi(int layer, int e, const MultiTokRoute* items, int m, int i0, int i1) const override {
+    if (m == 1 || w4a8_.dot != nullptr) {
+      for (int j = 0; j < m; ++j) {
+        gate_up(layer, e, items[j].tok, i0, i1, items[j].x, items[j].w_in, items[j].g_out);
+      }
+      return;
+    }
+    const int H = p.H, I = p.I, Hh = H / 2, Hs = H / 16;
+    const uint8_t* packed = static_cast<const uint8_t*>(tbl_at(gate_up_, layer));
+    const uint8_t* scale = static_cast<const uint8_t*>(tbl_at(gu_scale_, layer));
+    const float* global = static_cast<const float*>(tbl_at(gu_global_, layer));
+    const bool clamped = p.act == ACT_SWIGLUOAI || p.act == ACT_SWIGLU_CLAMP;
+    const float up_bias = p.act == ACT_SWIGLUOAI ? 1.0f : 0.0f;
+    const float lim = p.swiglu_limit, alpha = p.swiglu_alpha;
+    const float* xe_p[kMaxMultiTokens];
+    const float* xo_p[kMaxMultiTokens];
+    for (int k = 0; k < m; ++k) {
+      xe_p[k] = xe_.data() + (size_t)items[k].tok * Hh;
+      xo_p[k] = xo_.data() + (size_t)items[k].tok * Hh;
+    }
+    for (int i = i0; i < i1; ++i) {
+      const size_t rg = (size_t)e * (2 * I) + i;
+      const size_t ru = (size_t)e * (2 * I) + (I + i);
+      float gates[kMaxMultiTokens], ups[kMaxMultiTokens];
+      eval_multi_row(packed + rg * Hh, scale + rg * Hs, global[rg], xe_p, xo_p, m, H, gates, 1);
+      eval_multi_row(packed + ru * Hh, scale + ru * Hs, global[ru], xe_p, xo_p, m, H, ups, 1);
+      for (int k = 0; k < m; ++k) {
+        float gate = gates[k] * items[k].w_in;
+        float up   = ups[k]   * items[k].w_in;
+        if (clamped) {
+          if (gate > lim) gate = lim;
+          if (up > lim) up = lim;
+          else if (up < -lim) up = -lim;
+          const float glu = gate / (1.0f + std::exp(-gate * alpha));
+          items[k].g_out[i] = f32_to_bf16(glu * (up + up_bias));
+        } else {
+          items[k].g_out[i] = f32_to_bf16(act_apply(p.act, gate) * up);
+        }
+      }
+    }
+  }
+
+  void down_expert_multi(int layer, int e, const MultiTokRoute* items, int m, int h0, int h1, float* out) const override {
+    if (m == 1 || w4a8_.dot != nullptr) {
+      for (int j = 0; j < m; ++j) {
+        DownRoute dr{e, items[j].r, items[j].x};
+        down(layer, h0, h1, &dr, 1, out + static_cast<size_t>(j) * kRowBlock);
+      }
+      return;
+    }
+    const int I = p.I, Ih = I / 2, Is = I / 16;
+    const uint8_t* packed = static_cast<const uint8_t*>(tbl_at(down_, layer));
+    const uint8_t* scale = static_cast<const uint8_t*>(tbl_at(dn_scale_, layer));
+    const float* global = static_cast<const float*>(tbl_at(dn_global_, layer));
+    const float* ge_p[kMaxMultiTokens];
+    const float* go_p[kMaxMultiTokens];
+    for (int k = 0; k < m; ++k) {
+      ge_p[k] = ge_.data() + (size_t)items[k].r * Ih;
+      go_p[k] = go_.data() + (size_t)items[k].r * Ih;
+    }
+    for (int h = h0; h < h1; ++h) {
+      const size_t row = (size_t)e * p.H + h;
+      eval_multi_row(packed + row * Ih, scale + row * Is, global[row], ge_p, go_p, m, I, out + (h - h0), kRowBlock);
+    }
+  }
+
  private:
+  void eval_multi_row(const uint8_t* pk, const uint8_t* sc, float global,
+                      const float* const* xe_p, const float* const* xo_p,
+                      int m, int K, float* outs, int out_stride) const {
+#if CPU_MOE_X86
+    if (nvdot_ == dot_nvfp4_avx2) {
+      dot_multi_nvfp4_avx2(pk, sc, global, xe_p, xo_p, m, K, e2m1_lut_, e4m3_lut_, outs, out_stride);
+      return;
+    }
+    if (nvdot_ == dot_nvfp4_sse42) {
+      dot_multi_nvfp4_sse42(pk, sc, global, xe_p, xo_p, m, K, e2m1_lut_, e4m3_lut_, outs, out_stride);
+      return;
+    }
+    if (nvdot_ == dot_nvfp4_sse2) {
+      dot_multi_nvfp4_sse2(pk, sc, global, xe_p, xo_p, m, K, e2m1_lut_, e4m3_lut_, outs, out_stride);
+      return;
+    }
+#endif
+    if (nvdot_ == dot_nvfp4_scalar) {
+      dot_multi_nvfp4_scalar(pk, sc, global, xe_p, xo_p, m, K, e2m1_lut_, e4m3_lut_, outs, out_stride);
+      return;
+    }
+    for (int k = 0; k < m; ++k) outs[k * out_stride] = nvdot_(pk, sc, global, xe_p[k], xo_p[k], K, e2m1_lut_, e4m3_lut_);
+  }
+
+  IsaTier isa_tier_;
   nvdot_fn nvdot_;
   const W4a8Kernel w4a8_;  // null dot -> use fp32 nvdot
   // ModelOpt rows: packed e2m1 [E,2I,H/2], e4m3 scales per 16 along K [E,2I,H/16], fp32 row globals [E,2I]; down likewise with K = I.

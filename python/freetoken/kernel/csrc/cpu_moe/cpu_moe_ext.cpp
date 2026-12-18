@@ -131,9 +131,12 @@ struct CpuMoeExecutor {
   bool coord_pinned = false;
 
   // Work split of the current task.
+  alignas(64) std::atomic<int64_t> pin_next{0};  // parallel input-row prep (prep_input when T>=32)
   alignas(64) std::atomic<int64_t> p1_next{0};
   alignas(64) std::atomic<int64_t> p2_next{0};
   alignas(64) std::atomic<int64_t> prt_next{0};  // intermediate-row prep phase (prep_inter)
+  // Separate cache line from prt_next: workers read these during pass1/pass2 while prt_next is contended.
+  alignas(64) int64_t pin_total = 0;
   int64_t p1_total = 0, p2_total = 0, prt_total = 0;
   int p1_blk = kRowBlock, p1_nblk = 0;
   int p2_blk = kRowBlock, p2_nblk = 0;
@@ -249,12 +252,13 @@ struct CpuMoeExecutor {
   }
 
   void barrier(int& local_sense) {
+    if (num_threads <= 1) return;
     local_sense ^= 1;
-    if (bar_count.fetch_add(1) + 1 == num_threads) {
-      bar_count.store(0);
-      bar_sense.store(local_sense);
+    if (bar_count.fetch_add(1, std::memory_order_acq_rel) + 1 == num_threads) {
+      bar_count.store(0, std::memory_order_relaxed);
+      bar_sense.store(local_sense, std::memory_order_release);
     } else {
-      while (bar_sense.load() != local_sense) cpu_relax();
+      while (bar_sense.load(std::memory_order_acquire) != local_sense) cpu_relax();
     }
   }
 
@@ -377,6 +381,16 @@ struct CpuMoeExecutor {
 
   void run_task_body(const MoeTask& t) {
     int local_sense = 0;
+    if (pin_total > 0) {
+      MoeFormat& f = *fmts[layer_fmt[t.layer]];
+      for (;;) {
+        const int64_t i = pin_next.fetch_add(1, std::memory_order_relaxed);
+        if (i >= pin_total) break;
+        const int tok = active_tokens[static_cast<size_t>(i)];
+        f.prep_input(tok, io_x + static_cast<size_t>(tok) * params.H);
+      }
+      barrier(local_sense);
+    }
     for (;;) {
       int64_t p = p1_next.fetch_add(1, std::memory_order_relaxed);
       if (p >= p1_total) break;
@@ -429,11 +443,11 @@ struct CpuMoeExecutor {
         if (stop.load()) return;
         gen = submitted.load(std::memory_order_acquire);
       }
-      // submit() writes cur_task before the release store to `submitted`.
+      // submit() writes cur_task before the seq_cst store to `submitted`.
       my_gen = gen;
       run_task_body(cur_task);
       last_active = wclk::now();
-      if (done_count.fetch_add(1) + 1 == num_threads) {
+      if (done_count.fetch_add(1, std::memory_order_acq_rel) + 1 == num_threads) {
         completed.store(my_gen, std::memory_order_seq_cst);
         if (sync_waiters.load(std::memory_order_seq_cst) > 0) {
           {
@@ -445,7 +459,7 @@ struct CpuMoeExecutor {
     }
   }
 
-  void submit(MoeTask t) {
+  bool submit(MoeTask t) {
     const int num_tokens = static_cast<int>(t.num_tokens);
     MoeFormat& fmt = *fmts[layer_fmt[t.layer]];
     active_routes.clear();
@@ -461,7 +475,12 @@ struct CpuMoeExecutor {
       else
         std::memset(io_y + static_cast<size_t>(tok) * params.H, 0, sizeof(bf16_t) * params.H);
     }
-    use_expert_dedup = dedup_env_enabled && (num_tokens > 1) && !active_routes.empty();
+    if (active_routes.empty()) {
+      // Zero CPU routes: output already zeroed above, skip worker fork/join completely.
+      return false;
+    }
+    use_expert_dedup = dedup_env_enabled && (num_tokens > 1);
+    int64_t n_exp_work = 0;
     if (use_expert_dedup) {
       expert_groups.clear();
       const int top_k = params.top_k, H = params.H, I = params.I;
@@ -484,25 +503,37 @@ struct CpuMoeExecutor {
         eg.dn_items[c] = MultiTokRoute{tok, r, g_ptr, nullptr, 1.0f};
       }
       for (const ExpertGroup& eg : expert_groups) group_of_expert[eg.e] = -1;
-      const int64_t ng = static_cast<int64_t>(expert_groups.size());
+      n_exp_work = static_cast<int64_t>(expert_groups.size());
       p1_blk = kRowBlock;
-      while (p1_blk > 8 && ng * ((params.I + p1_blk - 1) / p1_blk) < static_cast<int64_t>(num_threads) * 4) p1_blk >>= 1;
+      while (p1_blk > 8 && n_exp_work * ((params.I + p1_blk - 1) / p1_blk) < static_cast<int64_t>(num_threads) * 4)
+        p1_blk >>= 1;
       p1_nblk = (params.I + p1_blk - 1) / p1_blk;
       p2_blk = 8;  // Pass 2 sweeps all unique experts per row-block; 8-row blocks eliminate tail-wave stalls on 31..63 cores
       p2_nblk = (params.H + p2_blk - 1) / p2_blk;
-      p1_total = ng * p1_nblk;
+      p1_total = n_exp_work * p1_nblk;
       p2_total = p2_nblk;
     } else {
-      const int64_t nr = static_cast<int64_t>(active_routes.size());
+      n_exp_work = static_cast<int64_t>(active_routes.size());
       const int64_t nt = static_cast<int64_t>(active_tokens.size());
       p1_blk = kRowBlock;
-      while (p1_blk > 8 && nr > 0 && nr * ((params.I + p1_blk - 1) / p1_blk) < static_cast<int64_t>(num_threads) * 4) p1_blk >>= 1;
+      while (p1_blk > 8 && n_exp_work * ((params.I + p1_blk - 1) / p1_blk) < static_cast<int64_t>(num_threads) * 4)
+        p1_blk >>= 1;
       p1_nblk = (params.I + p1_blk - 1) / p1_blk;
       p2_blk = kRowBlock;
-      while (p2_blk > 8 && nt > 0 && nt * ((params.H + p2_blk - 1) / p2_blk) < static_cast<int64_t>(num_threads) * 4) p2_blk >>= 1;
+      while (p2_blk > 8 && nt * ((params.H + p2_blk - 1) / p2_blk) < static_cast<int64_t>(num_threads) * 4)
+        p2_blk >>= 1;
       p2_nblk = (params.H + p2_blk - 1) / p2_blk;
-      p1_total = nr * p1_nblk;
+      p1_total = n_exp_work * p1_nblk;
       p2_total = nt * p2_nblk;
+    }
+    // Parallelize prep_input across workers only for large sparse-prefill token counts (T>=32);
+    // for decode and speculative verify (B<=16), run inline on coordinator to avoid a global barrier.
+    if (active_tokens.size() >= 32 && num_threads >= 4) {
+      pin_total = static_cast<int64_t>(active_tokens.size());
+      pin_next.store(0, std::memory_order_relaxed);
+    } else {
+      pin_total = 0;
+      for (const int tok : active_tokens) fmt.prep_input(tok, io_x + (size_t)tok * params.H);
     }
     prt_total = fmt.preps_inter() ? static_cast<int64_t>(active_routes.size()) : 0;
     p1_next.store(0, std::memory_order_relaxed);
@@ -511,9 +542,6 @@ struct CpuMoeExecutor {
     done_count.store(0, std::memory_order_relaxed);
     bar_count.store(0, std::memory_order_relaxed);
     bar_sense.store(0, std::memory_order_relaxed);
-    // Prepare the per-token input once, up front.
-    // Single-threaded: tiny for decode, and done before the workers are woken below.
-    for (const int tok : active_tokens) fmt.prep_input(tok, io_x + (size_t)tok * params.H);
     cur_task = t;
     const uint64_t next_gen = cur_gen + 1;
     cur_gen = next_gen;
@@ -524,6 +552,7 @@ struct CpuMoeExecutor {
       }
       task_cv.notify_all();
     }
+    return true;
   }
 
   // Only a coordinator on its own core may spin: host-func callbacks and eager calls share cores with the workers.
@@ -611,12 +640,8 @@ struct CpuMoeExecutor {
       const uint64_t word = gpu_sync->cpu_poll();
       if (word != 0) {
         const MoeTask t = from_word(word);
-        if (has_routes(t)) {
-          submit(t);
+        if (submit(t)) {
           sync(coord_pinned && spin_wait.load(std::memory_order_relaxed));
-        } else {
-          // What the pool would write for a task without routes, minus its fork and join.
-          std::memset(io_y, 0, sizeof(bf16_t) * t.num_tokens * params.H);
         }
         // Release: the workers' y stores are visible before the GPU sees done.
         gpu_sync->cpu_done();
@@ -650,13 +675,12 @@ struct CpuMoeExecutor {
 
   // Eager (non-graph) path: run one task to completion on the pool.
   void run(int layer_id, int num_tokens) {
-    submit(task(layer_id, num_tokens));
-    sync();
+    if (submit(task(layer_id, num_tokens))) sync();
   }
 
   static void CUDART_CB submit_cb(void* ud) {
     HostTask* h = reinterpret_cast<HostTask*>(ud);
-    h->exec->submit(h->task);
+    (void)h->exec->submit(h->task);
   }
   static void CUDART_CB sync_cb(void* ud) { reinterpret_cast<CpuMoeExecutor*>(ud)->sync(); }
 };

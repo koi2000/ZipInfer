@@ -80,7 +80,7 @@ _SYNTH_BANK_BUDGET = 2 << 30
 
 # CPU MoE ISA tiers, forced via FREETOKEN_CPU_MOE_ISA (the kernel caps down to hw/build
 # support, so requesting a higher tier than the CPU has is safe -- it clamps).
-_ISA_TIERS = ("scalar", "avx2", "avx512", "avx512bf16")
+_ISA_TIERS = ("scalar", "sse2", "sse42", "avx2", "avx512", "avx512bf16")
 
 
 @contextlib.contextmanager
@@ -701,10 +701,10 @@ def _bench_format(fmt: str, wl: Workload, device: torch.device, threshold: float
                 if fmt == "nvfp4":  # nvfp4 is the only use_vnni format
                     _note(entry, "isa tier labels are nominal: avx512bf16 == avx512f here "
                                  "(avx512 runs W4A8 with AVX512-VNNI, avx2 with AVX-VNNI; "
-                                 "a tier without its VNNI runs fp32 W4A16)")
+                                 "non-VNNI tiers run faithful fp32 W4A16 across scalar/sse2/sse42/avx2/avx512)")
                 elif fmt in ("mxfp4_triton", "ds_fp4", "fp8_block"):
                     _note(entry, "isa tier labels are nominal: avx512bf16 == avx512f here "
-                                 "(3 real kernels: scalar/avx2/avx512, no bf16/VNNI variant)")
+                                 "(5 real kernels: scalar/sse2/sse42/avx2/avx512)")
                 elif fmt in ("gguf", "gguf_scaled"):
                     _note(entry, "isa tier labels are nominal: GGUF rows run on the ggml-cpu variant "
                                  "picked at load, regardless of the forced tier")

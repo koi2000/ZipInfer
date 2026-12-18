@@ -140,7 +140,7 @@ def _reference_fp8_block_gemv(weights, scales, x):
 
 
 @pytest.mark.parametrize("codes", ["finite", "subnormal"])
-@pytest.mark.parametrize("isa", ["scalar", "avx2", "avx512"])
+@pytest.mark.parametrize("isa", ["scalar", "sse2", "sse42", "avx2", "avx512"])
 def test_cpu_fp8_block_matches_float64_reference(monkeypatch, isa, codes):
     from freetoken.moe.cpu_executor import CpuMoeExecutor
 
@@ -156,8 +156,8 @@ def test_cpu_fp8_block_matches_float64_reference(monkeypatch, isa, codes):
         max_tokens=1,
         device=torch.device("cpu"),
     )
-    tiers = {"scalar": 0, "avx2": 1, "avx512": 2}
-    if tiers[isa] > ("scalar", "avx2", "avx512f", "avx512bf16").index(ex.isa):
+    tiers = {"scalar": 0, "sse2": 1, "sse42": 2, "avx2": 3, "avx512": 4}
+    if tiers[isa] > ("scalar", "sse2", "sse42", "avx2", "avx512f", "avx512bf16").index(ex.isa):
         pytest.skip(f"requested {isa}, host/build selected {ex.isa}")
 
     hidden = torch.randn(1, H, dtype=torch.bfloat16)
@@ -178,7 +178,7 @@ def test_cpu_fp8_block_matches_float64_reference(monkeypatch, isa, codes):
     assert rel < 5e-3, f"max relative error {rel.item()}"
 
 
-@pytest.mark.parametrize("isa", ["scalar", "avx2", "avx512", "avx512bf16"])
+@pytest.mark.parametrize("isa", ["scalar", "sse2", "sse42", "avx2", "avx512", "avx512bf16"])
 def test_cpu_fp8_block_isa_override(monkeypatch, isa):
     from freetoken.moe.cpu_executor import CpuMoeExecutor
 
@@ -188,7 +188,7 @@ def test_cpu_fp8_block_isa_override(monkeypatch, isa):
         cache, top_k=1, activation="silu", apply_router_weight_on_input=False,
         num_threads=1, max_tokens=1, device=torch.device("cpu"),
     )
-    names = ("scalar", "avx2", "avx512f", "avx512bf16")
+    names = ("scalar", "sse2", "sse42", "avx2", "avx512f", "avx512bf16")
     auto_rank = names.index(auto.isa)
     monkeypatch.setenv("FREETOKEN_CPU_MOE_ISA", isa)
     forced = CpuMoeExecutor(
@@ -196,14 +196,14 @@ def test_cpu_fp8_block_isa_override(monkeypatch, isa):
         num_threads=1, max_tokens=1, device=torch.device("cpu"),
     )
     assert names.index(forced.isa) == min(names.index({
-        "scalar": "scalar", "avx2": "avx2", "avx512": "avx512f",
+        "scalar": "scalar", "sse2": "sse2", "sse42": "sse42", "avx2": "avx2", "avx512": "avx512f",
         "avx512bf16": "avx512bf16",
     }[isa]), auto_rank)
 
 
 # FREETOKEN_CPU_MOE_ISA tier -> the fp8_block kernel it selects; the avx512bf16 tier selects the avx512f kernel, so it is not repeated here.
 # The env var caps *down* only, so a tier the CPU or the build lacks selects a lower kernel, which turns into a skip instead of testing the same kernel twice.
-_ISA_TIERS = {"scalar": "scalar", "avx2": "avx2", "avx512": "avx512f"}
+_ISA_TIERS = {"scalar": "scalar", "sse2": "sse2", "sse42": "sse42", "avx2": "avx2", "avx512": "avx512f"}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

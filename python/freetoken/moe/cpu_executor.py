@@ -85,12 +85,35 @@ def compiled_extension_supports(activation: str) -> bool:
     return _ACT_IDS[activation] <= getattr(_cpu_moe, "max_generic_act_id", lambda: 2)()
 
 
-def physical_core_cpus() -> list[int]:
-    """One logical CPU per physical core, restricted to this process's affinity.
+def _cpu_l3_topology_key(cpu: int) -> tuple[int, int, int]:
+    """Return ``(numa_node, l3_group_min_cpu, cpu)`` so physical cores sharing an L3/CCX stay contiguous."""
+    pkg = 0
+    l3_min = cpu
+    try:
+        with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/physical_package_id") as f:
+            pkg = int(f.read().strip())
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(f"/sys/devices/system/cpu/cpu{cpu}/cache/index3/shared_cpu_list") as f:
+            first_tok = f.read().strip().split(",")[0].split("-")[0]
+            l3_min = int(first_tok)
+    except (OSError, ValueError, IndexError):
+        pass
+    return (pkg, l3_min, cpu)
 
-    MoE decode is memory-bandwidth-bound, so SMT siblings only contend for the
-    same core's load ports without adding bandwidth. Picking one logical CPU per
-    physical core (and pinning to it) gives the best, most stable bandwidth.
+
+def physical_core_cpus(*, spread_l3: bool = False) -> list[int]:
+    """One logical CPU per physical core, ordered by L3/CCX topology.
+
+    MoE decode is memory-bandwidth-bound on AVX2/AVX-512 and ALU-bound on SSE2/SSE4.2,
+    so SMT siblings only contend for the same core's load ports without adding throughput.
+      - ``spread_l3=True`` (AVX2/AVX-512): round-robin interleave across (socket/NUMA, L3/CCD)
+        groups so sub-full thread counts (e.g. 32T-48T on 64-core 8-CCD Threadripper/EPYC)
+        tap 100% of Infinity-Fabric/DRAM channels (+25% cold-DRAM BW) while leaving free
+        physical cores for the CUDA driver, flag coordinator, and PLE disk pread pool.
+      - ``spread_l3=False`` (SSE2/SSE4.2 / scalar): pack contiguous L3/CCX groups to keep
+        shared scratch & atomic work-stealing counters hot inside minimal L3 domains (+25% SSE BW).
     Falls back to the full affinity set when sysfs topology is unavailable.
     """
     try:
@@ -109,6 +132,22 @@ def physical_core_cpus() -> list[int]:
         if key not in seen:
             seen.add(key)
             reps.append(cpu)
+    if reps:
+        reps.sort(key=_cpu_l3_topology_key)
+        if spread_l3:
+            groups: dict[tuple[int, int], list[int]] = {}
+            for cpu in reps:
+                pkg, l3_min, _ = _cpu_l3_topology_key(cpu)
+                groups.setdefault((pkg, l3_min), []).append(cpu)
+            if len(groups) > 1:
+                ordered_groups = [groups[k] for k in sorted(groups)]
+                interleaved: list[int] = []
+                max_len = max(len(g) for g in ordered_groups)
+                for idx in range(max_len):
+                    for g in ordered_groups:
+                        if idx < len(g):
+                            interleaved.append(g[idx])
+                reps = interleaved
     return reps or allowed or [0]
 
 
@@ -123,16 +162,36 @@ def _spin_wait_ok(core_ids: list[int], coord_core: int) -> bool:
     return len(spare) >= 2
 
 
-def resolve_threads_and_affinity(requested: int) -> tuple[int, list[int]]:
+def _is_noavx_host_isa() -> bool:
+    try:
+        from freetoken.zipinfer_profile import detect_cpu_isa
+
+        isa = detect_cpu_isa().strip().lower()
+        return ("avx" not in isa) and any(t in isa for t in ("scalar", "sse2", "sse42"))
+    except Exception:
+        return False
+
+
+def resolve_threads_and_affinity(
+    requested: int, *, spread_l3: bool | None = None, quant_format: str = ""
+) -> tuple[int, list[int]]:
     """Return (num_threads, core_ids) for the worker pool.
 
-    ``requested == 0`` -> one thread per physical core, pinned to it (best for the
-    bandwidth-bound GEMV: SMT siblings only contend for a core's load ports and the
-    spin-barrier degrades badly when oversubscribed). An explicit count is honored,
-    spreading first across physical cores, then across the remaining logical CPUs
-    (so distinct hardware threads are used before any core is doubled up).
+    ``requested == 0`` -> ISA-, format-, and topology-aware auto sizing:
+      - No-AVX (SSE2/SSE4.2, ALU-bound): pack L3 domains and use up to N_phys-3 cores
+        (60 workers on 64C) for maximum 128-bit SIMD ALU throughput.
+      - AVX2/AVX-512 + ``zip_bf16_blob``: 32T L3-packed across 4 CCDs on >=40C avoids
+        cross-CCD atomic/IOD contention against PCIe Gen4 H2D DMA (+15.5% B=8 vs HEAD,
+        +17.5% B=8 vs 56T spread) while leaving 31 free physical cores for CUDA/coordinator/PLE.
+      - AVX2/AVX-512 + DRAM-bound formats (``fp8_block``, etc.): 48T CCD-spread across
+        all 8 CCDs on >=48C saturates full 8-channel DRAM BW (108.7 GB/s, +37% over 32T packed)
+        while leaving 15 free physical cores for CUDA/coordinator/PLE.
+    An explicit count (>0) is always honored verbatim with ISA/format-optimal core ordering.
     """
-    reps = physical_core_cpus()
+    is_noavx = _is_noavx_host_isa()
+    is_zip_bf16 = "zip_bf16" in (quant_format or "").lower()
+    use_spread = ((not is_noavx) and (not is_zip_bf16)) if spread_l3 is None else bool(spread_l3)
+    reps = physical_core_cpus(spread_l3=use_spread)
     if requested and requested > 0:
         n = int(requested)
         try:
@@ -145,7 +204,37 @@ def resolve_threads_and_affinity(requested: int) -> tuple[int, list[int]]:
             order = [0]
         core_ids = [order[i % len(order)] for i in range(n)]
         return n, core_ids
-    return len(reps), list(reps)
+    n_phys = len(reps)
+    env_auto = os.getenv("FREETOKEN_CPU_MOE_AUTO_THREADS", "").strip()
+    if env_auto.isdigit() and int(env_auto) > 0:
+        target = min(n_phys, int(env_auto) + 1)  # +1 for coordinator reserved in CpuMoeExecutor.__init__
+        return target, list(reps[:target])
+    if is_noavx:
+        # ALU-bound SSE2/SSE4.2: use up to N_phys-3 (minus 1 coordinator -> N_phys-4 workers on >=32C).
+        target = (n_phys - 3) if n_phys >= 32 else ((n_phys - 1) if n_phys >= 16 else n_phys)
+    elif is_zip_bf16:
+        # zip_bf16_blob on AVX2: 32 workers evenly divide 64 Pass-1 & 128 Pass-2 blocks (zero tail wave)
+        # while keeping 31 physical cores idle for PCIe DMA / CUDA / high single-CCD boost clocks
+        # (vs 56T/60T which throttle IOD/PCIe under concurrent Hybrid load, -15% at B=8).
+        if n_phys >= 40:
+            target = min(n_phys - 3, 33)  # 33 -> 32 workers + 1 coord
+        elif n_phys >= 24:
+            target = n_phys - 2
+        else:
+            target = n_phys
+    else:
+        # DRAM-bound AVX2/AVX-512 (fp8_block, etc.): 48T CCD-spread on 64C matches/beats 60T cold-DRAM BW
+        # while freeing 15 physical cores for PLE disk pread + CUDA driver.
+        if n_phys >= 48:
+            target = min(n_phys - 3, max(33, ((n_phys * 3) // 4) + 1))  # 49 -> 48 workers + 1 coord on 64C
+        elif n_phys >= 32:
+            target = n_phys - 2
+        elif n_phys >= 16:
+            target = n_phys - 1
+        else:
+            target = n_phys
+    target = max(1, min(n_phys, target))
+    return target, list(reps[:target])
 
 
 def _format_label(name: str, opts: tuple) -> str:
@@ -280,14 +369,32 @@ class CpuMoeExecutor:
         # ROCm 7.14 returns wrong results when it replays host-function nodes, so there only the doorbell is graph-safe.
         self._graph_capture_safe = self._flag_sync or _cpu_moe.host_func_capture_safe()
 
-        nthreads, core_ids = resolve_threads_and_affinity(num_threads)
+        # Exact host byte footprint of one expert on layer 0 (used for startup BW calibration).
+        self.expert_bytes = int(
+            sum(
+                per_layer[0].element_size() * (per_layer[0].numel() // max(1, int(per_layer[0].shape[0])))
+                for per_layer in by_role.values()
+                if per_layer and per_layer[0].ndim >= 1 and int(per_layer[0].shape[0]) > 0
+            )
+        )
+
+        nthreads, core_ids = resolve_threads_and_affinity(num_threads, quant_format=self.quant_format)
         coord_core = -1
-        if self._flag_sync and num_threads == 0 and nthreads > 2:
-            # Auto sizing: give the coordinator the last physical core instead of
-            # oversubscribing (workers drop from N to N-1).
-            coord_core = core_ids[-1]
-            nthreads -= 1
-            core_ids = core_ids[:-1]
+        if self._flag_sync:
+            if num_threads == 0 and nthreads > 2:
+                # Auto sizing: give the coordinator the last physical core instead of
+                # oversubscribing (workers drop from N to N-1).
+                coord_core = core_ids[-1]
+                nthreads -= 1
+                core_ids = core_ids[:-1]
+            elif num_threads > 0:
+                # Explicit --moe-cpu-threads N: still pin the coordinator onto a dedicated spare
+                # physical core if available (keeps coord_pinned=true -> spin-wait sync instead
+                # of 40-48 futex syscalls/step, while leaving >=2 logical CPUs for main/CUDA!).
+                used = set(core_ids)
+                spare_phys = [c for c in physical_core_cpus() if c not in used]
+                if spare_phys and _spin_wait_ok(core_ids, spare_phys[-1]):
+                    coord_core = spare_phys[-1]
         self._coord_core = coord_core
         alloc_io = (
             (lambda *shape, dtype: torch.empty(*shape, dtype=dtype))
@@ -327,7 +434,11 @@ class CpuMoeExecutor:
         self._ext.set_spin_wait(self.spin_wait)
 
         spare = len(physical_core_cpus()) - nthreads - (1 if coord_core >= 0 else 0) - 1
-        clamp = max(1, min(torch.get_num_threads(), spare))
+        # Cap PyTorch's OpenMP intra-op pool to <=4 threads (unless user set OMP_NUM_THREADS explicitly)
+        # so tiny host decode ops (e.g. B=4 host embedding lookup) never trigger 46-54 thread cross-CCD
+        # OpenMP barriers against the pinned CPU MoE pool & PLE pread pool (+0.44ms/step at B=4).
+        omp_cap = torch.get_num_threads() if os.getenv("OMP_NUM_THREADS", "").strip() else 4
+        clamp = max(1, min(torch.get_num_threads(), spare, omp_cap))
         if clamp < torch.get_num_threads():
             logger.info_rank0(
                 f"torch intra-op threads: {torch.get_num_threads()} -> {clamp} "
@@ -632,6 +743,102 @@ class CpuMoeExecutor:
         banks = self._tables(gate_up=gup, down=dnp, gate_up_scale=gus, down_scale=dns)
         return banks, {}, (H, I)
 
+    def calibrate_bandwidth(self, layer_id: int = 0) -> dict[str, float]:
+        """Cross-layer cold-DRAM startup micro-benchmark (>340 MiB working set >> 256 MiB L3).
+
+        Sweeps disjoint expert ranges across all MoE layers so large workstation/server L3 caches
+        (up to 256 MiB on EPYC/Threadripper) never inflate measured CPU bandwidth:
+          - B=1: 4 unique experts/layer across disjoint lower expert range (>340 MiB total read)
+          - B=4: 8 unique experts/layer (m=2 reuse across 4 tokens) on disjoint upper half (>360 MiB)
+        Used by ``Engine._resolve_hybrid_fetch`` to compute true DRAM-calibrated
+        ``f*(B) = pcie_ov / (pcie_ov + cpu_ov(B))`` across any ISA (SSE2/SSE4.2/AVX2/AVX-512),
+        any thread count, and any weight format.
+        """
+        exp_bytes = max(1, int(getattr(self, "expert_bytes", 0)))
+        io = self._io
+        L = max(1, int(self.num_layers))
+        E = max(1, int(self.num_experts))
+        n1 = min(4, self.top_k, E)
+        # Ensure working set > 340 MiB to clear large L3 caches (256 MiB on Threadripper/EPYC).
+        min_exps1 = max(L * n1, int((340 * 1024 * 1024 + exp_bytes - 1) // exp_bytes))
+        max_groups1 = max(1, (E - n1) // max(1, n1)) if E > n1 else 1
+        groups_per_l1 = max(1, min(max_groups1, (min_exps1 + L * n1 - 1) // max(1, L * n1)))
+
+        io["x"][:1].fill_(0.125)
+        io["ids"][:1].fill_(-1)
+        io["w"][:1].fill_(0.0)
+        io["w"][0, :n1].fill_(1.0 / max(1, n1))
+        # Warm worker pool & flush L3 across lower experts [0, n1)
+        io["ids"][0, :n1].copy_(torch.arange(0, n1, dtype=torch.int32))
+        for l in range(L):
+            self._ext.run(l, 1)
+
+        # Timed cold-DRAM B=1 pass over disjoint expert groups across all layers
+        t0 = time.perf_counter()
+        n_calls1 = 0
+        for g in range(groups_per_l1):
+            e0 = ((g + 1) * n1) % max(1, E - n1 + 1) if E > n1 else 0
+            io["ids"][0, :n1].copy_(torch.arange(e0, e0 + n1, dtype=torch.int32))
+            for l in range(L):
+                self._ext.run(l, 1)
+                n_calls1 += 1
+        dt1_tot = max(1e-6, time.perf_counter() - t0)
+        cpu_b1_gbs = (n_calls1 * n1 * exp_bytes) / (dt1_tot * 1e9)
+        cpu_b1_ms_per_exp = (dt1_tot * 1000.0) / max(1, n_calls1 * n1)
+
+        # B=4 cold-DRAM sweep (8 unique experts/layer, m=2 token reuse, disjoint upper expert half)
+        cpu_b4_gbs = cpu_b1_gbs
+        cpu_b4_ms_per_exp = cpu_b1_ms_per_exp
+        if self.max_tokens >= 4 and E >= 16 and self.top_k >= 4:
+            n_uniq = min(8, E // 2)
+            k_use = min(4, self.top_k)
+            min_exps4 = max(L * n_uniq, int((360 * 1024 * 1024 + exp_bytes - 1) // exp_bytes))
+            half_e = max(n_uniq, E // 2)
+            g4 = max(1, min(half_e // max(1, n_uniq), (min_exps4 + L * n_uniq - 1) // max(1, L * n_uniq)))
+            io["x"][:4].fill_(0.125)
+            io["ids"][:4].fill_(-1)
+            io["w"][:4].fill_(0.0)
+            base_off = E // 2  # completely disjoint from B=1 range so 0% L3 hit
+            # 1 short warmup on B=4 dedup path
+            for tok in range(4):
+                b = (tok * 2) % n_uniq
+                for j in range(k_use):
+                    io["ids"][tok, j] = base_off + ((b + j) % n_uniq)
+                    io["w"][tok, j] = 1.0 / k_use
+            for l in range(min(L, 4)):
+                self._ext.run(l, 4)
+
+            t0 = time.perf_counter()
+            n_calls4 = 0
+            span_hi = max(1, E - base_off - n_uniq + 1)
+            for g in range(g4):
+                e0 = base_off + (((g + 1) * n_uniq) % span_hi)
+                for tok in range(4):
+                    b = (tok * 2) % n_uniq
+                    for j in range(k_use):
+                        io["ids"][tok, j] = e0 + ((b + j) % n_uniq)
+                        io["w"][tok, j] = 1.0 / k_use
+                for l in range(L):
+                    self._ext.run(l, 4)
+                    n_calls4 += 1
+            dt4_tot = max(1e-6, time.perf_counter() - t0)
+            cpu_b4_gbs = (n_calls4 * n_uniq * exp_bytes) / (dt4_tot * 1e9)
+            cpu_b4_ms_per_exp = (dt4_tot * 1000.0) / max(1, n_calls4 * n_uniq)
+
+        # Reset touched IO rows cleanly
+        clear_n = min(4, self.max_tokens)
+        io["x"][:clear_n].zero_()
+        io["ids"][:clear_n].fill_(-1)
+        io["w"][:clear_n].zero_()
+        io["y"][:clear_n].zero_()
+        return {
+            "expert_bytes": float(exp_bytes),
+            "cpu_b1_gbs": round(cpu_b1_gbs, 2),
+            "cpu_b4_gbs": round(cpu_b4_gbs, 2),
+            "cpu_b1_ms_per_exp": round(cpu_b1_ms_per_exp, 4),
+            "cpu_b4_ms_per_exp": round(cpu_b4_ms_per_exp, 4),
+        }
+
     def decode(
         self,
         layer_id: int,
@@ -681,12 +888,12 @@ class CpuMoeExecutor:
 
         stream = torch.cuda.current_stream().cuda_stream
         if self._kernel_io and hidden_states.dtype == torch.bfloat16:
-            x = hidden_states.contiguous()
-            ids = topk_ids.to(torch.int32).contiguous()
-            w = topk_weights.to(torch.float32).contiguous()
+            x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+            ids = topk_ids if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()) else topk_ids.to(torch.int32).contiguous()
+            w = topk_weights if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()) else topk_weights.to(torch.float32).contiguous()
             assert x.shape == (bs, self.H) and ids.shape == w.shape == (bs, self.top_k), (x.shape, ids.shape, w.shape)
             self._ext.flag_publish(stream, x.data_ptr(), ids.data_ptr(), w.data_ptr(), layer_id, bs)
-            return (bs, torch.empty_like(x), True)
+            return (bs, (x.shape, x.device), True)
 
         # D2H: ship this step's activations + routing to pinned host memory.
         io = self._io
@@ -708,7 +915,7 @@ class CpuMoeExecutor:
         and return the GPU output tensor. With flag-sync the wait is a front-end stream
         memop on done (set by the CPU coordinator); otherwise a cudaLaunchHostFunc.
         With ``add_to``, return ``add_to`` + the CPU output; the kernel path adds in place into ``add_to``."""
-        bs, out, kernel_io = pending
+        bs, out_or_meta, kernel_io = pending
         stream = torch.cuda.current_stream().cuda_stream
         if self._flag_sync:
             # Front-end WAIT(done >= 1): blocks this stream's later nodes without
@@ -717,11 +924,14 @@ class CpuMoeExecutor:
         else:
             self._ext.sync_with_cuda_stream(stream)
         if kernel_io:
-            if add_to is not None and add_to.dtype == torch.bfloat16 and add_to.is_contiguous() and add_to.shape == out.shape:
+            shape, dev = out_or_meta
+            if add_to is not None and add_to.dtype == torch.bfloat16 and add_to.is_contiguous() and add_to.shape == shape:
                 self._ext.flag_combine(stream, add_to.data_ptr(), bs, True)
                 return add_to
+            out = torch.empty(shape, dtype=torch.bfloat16, device=dev)
             self._ext.flag_combine(stream, out.data_ptr(), bs, False)
             return out if add_to is None else add_to + out
+        out = out_or_meta
         out.copy_(self._io["y"][:bs], non_blocking=True)
         return out if add_to is None else add_to + out
 

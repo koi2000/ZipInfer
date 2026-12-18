@@ -35,7 +35,9 @@ if _REPO_PY.is_dir() and str(_REPO_PY) not in sys.path:
 
 from freetoken.zipinfer_profile import (  # noqa: E402
     HostHardware,
+    detect_cpu_isa,
     detect_host_ram_gib,
+    detect_physical_cpu_cores,
     infer_model_summary_from_config,
     resolve_zipinfer_plan,
 )
@@ -147,7 +149,8 @@ def main() -> None:
     p.add_argument("--api-key", type=str, default=None, help="Optional Bearer/Anthropic API key")
     p.add_argument("--served-model-name", type=str, default=None, help="Public model ID exposed in /v1/models")
     p.add_argument("--gpu", type=int, default=None, help="Dedicated CUDA GPU index (sets CUDA_VISIBLE_DEVICES)")
-    p.add_argument("--ctx", type=int, default=32768, help="Target context length (e.g., 4096, 32768, 65536, 262144, 1048576)")
+    p.add_argument("--ctx", type=int, default=None, help="Target context length (default: auto = full model native context under Unified VMM)")
+    p.add_argument("--kv-tier", choices=["auto", "vram_zip", "host_zip", "raw_host", "off"], default="auto", help="KV placement mode: 'auto' enables Unified VMM dynamic pooling (default); static tiers for A/B only")
     p.add_argument("--concurrency", type=int, default=2, help="Target concurrent batch size (default: 2)")
     p.add_argument("--cache-type", choices=["radix", "naive"], default="radix", help="Prefix cache mode (default: radix for agents)")
     p.add_argument("--mm-encoder-weights", choices=["auto", "host", "gpu"], default="auto", help="Multimodal encoder placement (default: auto)")
@@ -175,7 +178,8 @@ def main() -> None:
         host_ram_gib=host_ram,
         sm_count=sm,
         compute_capability=cc,
-        cpu_cores=os.cpu_count() or 16,
+        cpu_cores=detect_physical_cpu_cores(),
+        cpu_isa=detect_cpu_isa(),
         mem_ratio=args.mem_ratio,
     )
     model = infer_model_summary_from_config(args.model)
@@ -193,6 +197,7 @@ def main() -> None:
         mm_encoder_weights=args.mm_encoder_weights,
         deterministic=args.deterministic,
         enable_l2_persist=enable_l2,
+        kv_tier_override=(None if args.kv_tier == "auto" else args.kv_tier),
     )
 
     server_flags = [
@@ -224,12 +229,18 @@ def main() -> None:
             out_d["cmd"] = redacted_cmd
             print(json.dumps(out_d, indent=2))
             return
+        ctx_tag = "model native" if args.ctx is None else "requested"
         print(f"=== ZipInfer Auto-Compatibility Plan ({model.name}) ===")
-        print(f"  Hardware    : {hw.vram_gib:.1f} GiB VRAM (usable {hw.usable_vram_gib:.1f} GiB, SM{cc[0]}{cc[1]}, {hw.sm_count} SMs) | {hw.host_ram_gib:.0f} GiB RAM")
+        print(f"  Hardware    : {hw.vram_gib:.1f} GiB VRAM (usable {hw.usable_vram_gib:.1f} GiB, SM{cc[0]}{cc[1]}, {hw.sm_count} SMs) | {hw.host_ram_gib:.0f} GiB RAM | {hw.cpu_cores} physical cores")
         print(f"  Server      : http://{args.host}:{args.port} (OpenAI + Anthropic /v1/messages) | PrefixCache={args.cache_type} | Vision={'ON' if (model.has_vision and not args.text_only) else 'OFF'}")
-        print(f"  Workload    : ctx={args.ctx:,} | concurrency B={args.concurrency} | GreenPD={plan.green_pd_split} | ZipL2={plan.env.get('FREETOKEN_ZIP_L2_PERSIST', '0')}")
+        print(f"  Workload    : ctx={plan.target_ctx:,} ({ctx_tag}) | concurrency B={args.concurrency} | GreenPD={plan.green_pd_split} | ZipL2={plan.env.get('FREETOKEN_ZIP_L2_PERSIST', '0')}")
         if model.is_moe:
-            print(f"  MoE Strategy: {plan.moe_strategy} | KV Tier={plan.kv_tier} | Est. GPU Slots={plan.predicted_moe_slots} | Prefetch K*={plan.prefetch_k}")
+            kv_desc = (
+                f"{plan.kv_tier} (Unified VMM: dynamic 2 MiB slabs + full-context host backing)"
+                if plan.kv_tier == "vmm_hybrid"
+                else plan.kv_tier
+            )
+            print(f"  MoE Strategy: {plan.moe_strategy} | KV Tier={kv_desc} | Est. GPU Slots={plan.predicted_moe_slots} | Prefetch K*={plan.prefetch_k}")
         else:
             print(f"  Dense Split : {plan.resident_dense_layers} resident compressed layers / {plan.staged_dense_layers} host-staged layers")
         print(f"  Speculation : {'RECOMMENDED' if plan.spec_recommended else 'GATE OFF'} ({plan.spec_reason})")

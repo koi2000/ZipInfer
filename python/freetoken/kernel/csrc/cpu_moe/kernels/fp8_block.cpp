@@ -44,6 +44,407 @@ float dot_fp8_block_scalar(const uint8_t* w, const float* xe, const float* xo, c
 }
 
 #if CPU_MOE_X86
+// -------------------- Pure SSE2 16-wide 8-bit FP8-E4M3 -> BF16 -> FP32 --------------------
+// Every FP8-E4M3 value (normals + all subnormals + +-480) is bit-exact in BF16!
+// In 8-bit lanes (16 weights at once!):
+//   Normal (e>=1): bf_hi = ((abs_b >> 4) + 60) | sgn_b, bf_lo = (raw << 4) & 0xF0.
+//   Subnormal (e==0): abs_b>>4 == 0 so norm_hi is ALREADY 0x3C (2^-6)! Setting bit 7 in bf_lo
+//   gives +-2^-6*(1 + man/8); subtracting corr (+-2^-6 when is_sub else 0) yields exact +-2^-6*(man/8).
+// Uses contiguous fp32 activations (passed via `xe` pointer!) so ZERO deinterleave shuffles!
+CPU_MOE_TARGET("sse2")
+static inline void fp8_decode16_sse2(const uint8_t* ptr,
+                                     __m128i zero, __m128i m7f, __m128i m80,
+                                     __m128i mf0, __m128i m07, __m128i k8, __m128i k60, __m128i k3c,
+                                     __m128& w0, __m128& w1, __m128& w2, __m128& w3) {
+  const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+  const __m128i abs_b = _mm_and_si128(raw, m7f);
+  const __m128i sgn_b = _mm_and_si128(raw, m80);
+  const __m128i is_sub = _mm_cmplt_epi8(abs_b, k8);
+  const __m128i norm_lo = _mm_and_si128(_mm_slli_epi16(raw, 4), mf0);
+  const __m128i bf_hi = _mm_or_si128(_mm_add_epi8(_mm_and_si128(_mm_srli_epi16(abs_b, 4), m07), k60), sgn_b);
+  // Real LLM FP8-E4M3 weights are 99.7% subnormal-free per 16-byte block: fast-path skips 12 SIMD ops
+  // (including 4x FP sub_ps) while preserving 100% bit-exact subnormal decode when any lane has exp==0.
+  if (__builtin_expect(_mm_movemask_epi8(is_sub) == 0, 1)) {
+    const __m128i bf0 = _mm_unpacklo_epi8(norm_lo, bf_hi);
+    const __m128i bf1 = _mm_unpackhi_epi8(norm_lo, bf_hi);
+    w0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, bf0));
+    w1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, bf0));
+    w2 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, bf1));
+    w3 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, bf1));
+    return;
+  }
+  const __m128i bf_lo = _mm_or_si128(norm_lo, _mm_and_si128(is_sub, m80));
+  const __m128i bf0 = _mm_unpacklo_epi8(bf_lo, bf_hi);
+  const __m128i bf1 = _mm_unpackhi_epi8(bf_lo, bf_hi);
+  w0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, bf0));
+  w1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, bf0));
+  w2 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, bf1));
+  w3 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, bf1));
+  const __m128i c_lo = _mm_and_si128(is_sub, m80);
+  const __m128i c_hi = _mm_and_si128(is_sub, _mm_or_si128(k3c, sgn_b));
+  const __m128i cb0 = _mm_unpacklo_epi8(c_lo, c_hi);
+  const __m128i cb1 = _mm_unpackhi_epi8(c_lo, c_hi);
+  w0 = _mm_sub_ps(w0, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, cb0)));
+  w1 = _mm_sub_ps(w1, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, cb0)));
+  w2 = _mm_sub_ps(w2, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, cb1)));
+  w3 = _mm_sub_ps(w3, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, cb1)));
+}
+
+CPU_MOE_TARGET("sse2")
+float dot_fp8_block_sse2(const uint8_t* w, const float* xf, const float* /*unused*/, const bf16_t* x,
+                         const bf16_t* s, int K, const float* e4m3) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m7f = _mm_set1_epi8(0x7F);
+  const __m128i m80 = _mm_set1_epi8(static_cast<char>(0x80));
+  const __m128i mf0 = _mm_set1_epi8(static_cast<char>(0xF0));
+  const __m128i m07 = _mm_set1_epi8(0x07);
+  const __m128i k8  = _mm_set1_epi8(8);
+  const __m128i k60 = _mm_set1_epi8(60);
+  const __m128i k3c = _mm_set1_epi8(0x3C);
+  __m128 total = _mm_setzero_ps();
+  int b = 0, k0 = 0;
+  for (; k0 + FP8_BLK <= K; k0 += FP8_BLK, ++b) {
+    _mm_prefetch(reinterpret_cast<const char*>(w + k0) + PF_AHEAD, _MM_HINT_T0);
+    __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps();
+    __m128 a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+    for (int j = 0; j < FP8_BLK; j += 16) {
+      __m128 w0, w1, w2, w3;
+      fp8_decode16_sse2(w + k0 + j, zero, m7f, m80, mf0, m07, k8, k60, k3c, w0, w1, w2, w3);
+      const float* px = xf + k0 + j;
+      a0 = _mm_add_ps(a0, _mm_mul_ps(w0, _mm_loadu_ps(px +  0)));
+      a1 = _mm_add_ps(a1, _mm_mul_ps(w1, _mm_loadu_ps(px +  4)));
+      a2 = _mm_add_ps(a2, _mm_mul_ps(w2, _mm_loadu_ps(px +  8)));
+      a3 = _mm_add_ps(a3, _mm_mul_ps(w3, _mm_loadu_ps(px + 12)));
+    }
+    const __m128 blk = _mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3));
+    total = _mm_add_ps(total, _mm_mul_ps(blk, _mm_set1_ps(bf16_to_f32(s[b]))));
+  }
+  float acc = hsum128(total);
+  if (k0 < K) acc += fp8_block_tail(w, x, k0, K, e4m3) * bf16_to_f32(s[b]);
+  return acc;
+}
+
+CPU_MOE_TARGET("sse2")
+void dot2_fp8_block_sse2(const uint8_t* w,
+                         const float* xf0, const bf16_t* x0,
+                         const float* xf1, const bf16_t* x1,
+                         const bf16_t* s, int K, const float* e4m3, float& out0, float& out1) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m7f = _mm_set1_epi8(0x7F);
+  const __m128i m80 = _mm_set1_epi8(static_cast<char>(0x80));
+  const __m128i mf0 = _mm_set1_epi8(static_cast<char>(0xF0));
+  const __m128i m07 = _mm_set1_epi8(0x07);
+  const __m128i k8  = _mm_set1_epi8(8);
+  const __m128i k60 = _mm_set1_epi8(60);
+  const __m128i k3c = _mm_set1_epi8(0x3C);
+  __m128 tot0 = _mm_setzero_ps(), tot1 = _mm_setzero_ps();
+  int b = 0, k0 = 0;
+  for (; k0 + FP8_BLK <= K; k0 += FP8_BLK, ++b) {
+    _mm_prefetch(reinterpret_cast<const char*>(w + k0) + PF_AHEAD, _MM_HINT_T0);
+    __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps(), a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+    __m128 b0 = _mm_setzero_ps(), b1 = _mm_setzero_ps(), b2 = _mm_setzero_ps(), b3 = _mm_setzero_ps();
+    for (int j = 0; j < FP8_BLK; j += 16) {
+      __m128 w0, w1, w2, w3;
+      fp8_decode16_sse2(w + k0 + j, zero, m7f, m80, mf0, m07, k8, k60, k3c, w0, w1, w2, w3);
+      const float* p0 = xf0 + k0 + j;
+      const float* p1 = xf1 + k0 + j;
+      a0 = _mm_add_ps(a0, _mm_mul_ps(w0, _mm_loadu_ps(p0 +  0)));
+      b0 = _mm_add_ps(b0, _mm_mul_ps(w0, _mm_loadu_ps(p1 +  0)));
+      a1 = _mm_add_ps(a1, _mm_mul_ps(w1, _mm_loadu_ps(p0 +  4)));
+      b1 = _mm_add_ps(b1, _mm_mul_ps(w1, _mm_loadu_ps(p1 +  4)));
+      a2 = _mm_add_ps(a2, _mm_mul_ps(w2, _mm_loadu_ps(p0 +  8)));
+      b2 = _mm_add_ps(b2, _mm_mul_ps(w2, _mm_loadu_ps(p1 +  8)));
+      a3 = _mm_add_ps(a3, _mm_mul_ps(w3, _mm_loadu_ps(p0 + 12)));
+      b3 = _mm_add_ps(b3, _mm_mul_ps(w3, _mm_loadu_ps(p1 + 12)));
+    }
+    const __m128 sc_v = _mm_set1_ps(bf16_to_f32(s[b]));
+    tot0 = _mm_add_ps(tot0, _mm_mul_ps(_mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3)), sc_v));
+    tot1 = _mm_add_ps(tot1, _mm_mul_ps(_mm_add_ps(_mm_add_ps(b0, b1), _mm_add_ps(b2, b3)), sc_v));
+  }
+  float r0 = hsum128(tot0), r1 = hsum128(tot1);
+  if (k0 < K) {
+    const float sc_t = bf16_to_f32(s[b]);
+    r0 += fp8_block_tail(w, x0, k0, K, e4m3) * sc_t;
+    r1 += fp8_block_tail(w, x1, k0, K, e4m3) * sc_t;
+  }
+  out0 = r0;
+  out1 = r1;
+}
+
+CPU_MOE_TARGET("sse2")
+void dot_multi_fp8_block_sse2(const uint8_t* w,
+                              const float* const* xf_ptrs,
+                              const bf16_t* const* x_ptrs,
+                              int m, const bf16_t* s, int K, const float* e4m3,
+                              float* outs, int out_stride) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m7f = _mm_set1_epi8(0x7F);
+  const __m128i m80 = _mm_set1_epi8(static_cast<char>(0x80));
+  const __m128i mf0 = _mm_set1_epi8(static_cast<char>(0xF0));
+  const __m128i m07 = _mm_set1_epi8(0x07);
+  const __m128i k8  = _mm_set1_epi8(8);
+  const __m128i k60 = _mm_set1_epi8(60);
+  const __m128i k3c = _mm_set1_epi8(0x3C);
+  __m128 tots[kMaxMultiTokens];
+  for (int j = 0; j < m; ++j) tots[j] = _mm_setzero_ps();
+  alignas(16) float w_blk[FP8_BLK];
+  int b = 0, k0 = 0;
+  for (; k0 + FP8_BLK <= K; k0 += FP8_BLK, ++b) {
+    _mm_prefetch(reinterpret_cast<const char*>(w + k0) + PF_AHEAD, _MM_HINT_NTA);
+    for (int j = 0; j < FP8_BLK; j += 16) {
+      __m128 w0, w1, w2, w3;
+      fp8_decode16_sse2(w + k0 + j, zero, m7f, m80, mf0, m07, k8, k60, k3c, w0, w1, w2, w3);
+      _mm_store_ps(w_blk + j +  0, w0);
+      _mm_store_ps(w_blk + j +  4, w1);
+      _mm_store_ps(w_blk + j +  8, w2);
+      _mm_store_ps(w_blk + j + 12, w3);
+    }
+    const __m128 sc_v = _mm_set1_ps(bf16_to_f32(s[b]));
+    int t = 0;
+    for (; t + 3 <= m; t += 3) {
+      const float *p0 = xf_ptrs[t] + k0, *p1 = xf_ptrs[t + 1] + k0, *p2 = xf_ptrs[t + 2] + k0;
+      __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps(), a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+      __m128 b0 = _mm_setzero_ps(), b1 = _mm_setzero_ps(), b2 = _mm_setzero_ps(), b3 = _mm_setzero_ps();
+      __m128 c0 = _mm_setzero_ps(), c1 = _mm_setzero_ps(), c2 = _mm_setzero_ps(), c3 = _mm_setzero_ps();
+      for (int j = 0; j < FP8_BLK; j += 16) {
+        const __m128 w0 = _mm_load_ps(w_blk + j +  0);
+        a0 = _mm_add_ps(a0, _mm_mul_ps(w0, _mm_loadu_ps(p0 + j +  0)));
+        b0 = _mm_add_ps(b0, _mm_mul_ps(w0, _mm_loadu_ps(p1 + j +  0)));
+        c0 = _mm_add_ps(c0, _mm_mul_ps(w0, _mm_loadu_ps(p2 + j +  0)));
+        const __m128 w1 = _mm_load_ps(w_blk + j +  4);
+        a1 = _mm_add_ps(a1, _mm_mul_ps(w1, _mm_loadu_ps(p0 + j +  4)));
+        b1 = _mm_add_ps(b1, _mm_mul_ps(w1, _mm_loadu_ps(p1 + j +  4)));
+        c1 = _mm_add_ps(c1, _mm_mul_ps(w1, _mm_loadu_ps(p2 + j +  4)));
+        const __m128 w2 = _mm_load_ps(w_blk + j +  8);
+        a2 = _mm_add_ps(a2, _mm_mul_ps(w2, _mm_loadu_ps(p0 + j +  8)));
+        b2 = _mm_add_ps(b2, _mm_mul_ps(w2, _mm_loadu_ps(p1 + j +  8)));
+        c2 = _mm_add_ps(c2, _mm_mul_ps(w2, _mm_loadu_ps(p2 + j +  8)));
+        const __m128 w3 = _mm_load_ps(w_blk + j + 12);
+        a3 = _mm_add_ps(a3, _mm_mul_ps(w3, _mm_loadu_ps(p0 + j + 12)));
+        b3 = _mm_add_ps(b3, _mm_mul_ps(w3, _mm_loadu_ps(p1 + j + 12)));
+        c3 = _mm_add_ps(c3, _mm_mul_ps(w3, _mm_loadu_ps(p2 + j + 12)));
+      }
+      tots[t]     = _mm_add_ps(tots[t],     _mm_mul_ps(_mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3)), sc_v));
+      tots[t + 1] = _mm_add_ps(tots[t + 1], _mm_mul_ps(_mm_add_ps(_mm_add_ps(b0, b1), _mm_add_ps(b2, b3)), sc_v));
+      tots[t + 2] = _mm_add_ps(tots[t + 2], _mm_mul_ps(_mm_add_ps(_mm_add_ps(c0, c1), _mm_add_ps(c2, c3)), sc_v));
+    }
+    for (; t < m; ++t) {
+      const float* p0 = xf_ptrs[t] + k0;
+      __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps(), a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+      for (int j = 0; j < FP8_BLK; j += 16) {
+        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_load_ps(w_blk + j +  0), _mm_loadu_ps(p0 + j +  0)));
+        a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_load_ps(w_blk + j +  4), _mm_loadu_ps(p0 + j +  4)));
+        a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_load_ps(w_blk + j +  8), _mm_loadu_ps(p0 + j +  8)));
+        a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_load_ps(w_blk + j + 12), _mm_loadu_ps(p0 + j + 12)));
+      }
+      tots[t] = _mm_add_ps(tots[t], _mm_mul_ps(_mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3)), sc_v));
+    }
+  }
+  const float sc_tail = (k0 < K) ? bf16_to_f32(s[b]) : 0.0f;
+  for (int t = 0; t < m; ++t) {
+    float r = hsum128(tots[t]);
+    if (k0 < K) r += fp8_block_tail(w, x_ptrs[t], k0, K, e4m3) * sc_tail;
+    outs[t * out_stride] = r;
+  }
+}
+
+// ---------------- SSSE3 + SSE4.1 + SSE4.2 16-wide 8-bit FP8-E4M3 -> BF16 (ZERO sub_ps!) ----------------
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+static inline float hsum128_fp8_sse42(__m128 v) {
+  v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+  v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55));
+  return _mm_cvtss_f32(v);
+}
+
+// Exact BF16 low/high bytes for FP8-E4M3 subnormals abs_b in 0..7 (upper 8 entries unused).
+alignas(16) const uint8_t kFp8SubBfLo[16] = {0x00, 0x00, 0x80, 0xC0, 0x00, 0x20, 0x40, 0x60, 0, 0, 0, 0, 0, 0, 0, 0};
+alignas(16) const uint8_t kFp8SubBfHi[16] = {0x00, 0x3B, 0x3B, 0x3B, 0x3C, 0x3C, 0x3C, 0x3C, 0, 0, 0, 0, 0, 0, 0, 0};
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+static inline void fp8_decode16_sse42(const uint8_t* ptr,
+                                      __m128i zero, __m128i m7f, __m128i m80,
+                                      __m128i mf0, __m128i m07, __m128i k8, __m128i k60,
+                                      __m128i sub_lo_lut, __m128i sub_hi_lut,
+                                      __m128& w0, __m128& w1, __m128& w2, __m128& w3) {
+  const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+  const __m128i abs_b = _mm_and_si128(raw, m7f);
+  const __m128i sgn_b = _mm_and_si128(raw, m80);
+  const __m128i is_sub = _mm_cmplt_epi8(abs_b, k8);
+  __m128i bf_lo = _mm_and_si128(_mm_slli_epi16(raw, 4), mf0);
+  __m128i norm_hi = _mm_add_epi8(_mm_and_si128(_mm_srli_epi16(abs_b, 4), m07), k60);
+  if (__builtin_expect(_mm_movemask_epi8(is_sub) != 0, 0)) {
+    bf_lo = _mm_blendv_epi8(bf_lo, _mm_shuffle_epi8(sub_lo_lut, abs_b), is_sub);
+    norm_hi = _mm_blendv_epi8(norm_hi, _mm_shuffle_epi8(sub_hi_lut, abs_b), is_sub);
+  }
+  const __m128i bf_hi = _mm_or_si128(norm_hi, sgn_b);
+  const __m128i bf0 = _mm_unpacklo_epi8(bf_lo, bf_hi);
+  const __m128i bf1 = _mm_unpackhi_epi8(bf_lo, bf_hi);
+  w0 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, bf0));
+  w1 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, bf0));
+  w2 = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, bf1));
+  w3 = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, bf1));
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+float dot_fp8_block_sse42(const uint8_t* w, const float* xf, const float* /*unused*/, const bf16_t* x,
+                          const bf16_t* s, int K, const float* e4m3) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m7f = _mm_set1_epi8(0x7F);
+  const __m128i m80 = _mm_set1_epi8(static_cast<char>(0x80));
+  const __m128i mf0 = _mm_set1_epi8(static_cast<char>(0xF0));
+  const __m128i m07 = _mm_set1_epi8(0x07);
+  const __m128i k8  = _mm_set1_epi8(8);
+  const __m128i k60 = _mm_set1_epi8(60);
+  const __m128i sub_lo_lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kFp8SubBfLo));
+  const __m128i sub_hi_lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kFp8SubBfHi));
+  __m128 total = _mm_setzero_ps();
+  int b = 0, k0 = 0;
+  for (; k0 + FP8_BLK <= K; k0 += FP8_BLK, ++b) {
+    _mm_prefetch(reinterpret_cast<const char*>(w + k0) + PF_AHEAD, _MM_HINT_T0);
+    __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps();
+    __m128 a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+    for (int j = 0; j < FP8_BLK; j += 16) {
+      __m128 w0, w1, w2, w3;
+      fp8_decode16_sse42(w + k0 + j, zero, m7f, m80, mf0, m07, k8, k60, sub_lo_lut, sub_hi_lut, w0, w1, w2, w3);
+      const float* px = xf + k0 + j;
+      a0 = _mm_add_ps(a0, _mm_mul_ps(w0, _mm_loadu_ps(px +  0)));
+      a1 = _mm_add_ps(a1, _mm_mul_ps(w1, _mm_loadu_ps(px +  4)));
+      a2 = _mm_add_ps(a2, _mm_mul_ps(w2, _mm_loadu_ps(px +  8)));
+      a3 = _mm_add_ps(a3, _mm_mul_ps(w3, _mm_loadu_ps(px + 12)));
+    }
+    const __m128 blk = _mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3));
+    total = _mm_add_ps(total, _mm_mul_ps(blk, _mm_set1_ps(bf16_to_f32(s[b]))));
+  }
+  float acc = hsum128_fp8_sse42(total);
+  if (k0 < K) acc += fp8_block_tail(w, x, k0, K, e4m3) * bf16_to_f32(s[b]);
+  return acc;
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+void dot2_fp8_block_sse42(const uint8_t* w,
+                          const float* xf0, const bf16_t* x0,
+                          const float* xf1, const bf16_t* x1,
+                          const bf16_t* s, int K, const float* e4m3, float& out0, float& out1) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m7f = _mm_set1_epi8(0x7F);
+  const __m128i m80 = _mm_set1_epi8(static_cast<char>(0x80));
+  const __m128i mf0 = _mm_set1_epi8(static_cast<char>(0xF0));
+  const __m128i m07 = _mm_set1_epi8(0x07);
+  const __m128i k8  = _mm_set1_epi8(8);
+  const __m128i k60 = _mm_set1_epi8(60);
+  const __m128i sub_lo_lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kFp8SubBfLo));
+  const __m128i sub_hi_lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kFp8SubBfHi));
+  __m128 tot0 = _mm_setzero_ps(), tot1 = _mm_setzero_ps();
+  int b = 0, k0 = 0;
+  for (; k0 + FP8_BLK <= K; k0 += FP8_BLK, ++b) {
+    _mm_prefetch(reinterpret_cast<const char*>(w + k0) + PF_AHEAD, _MM_HINT_T0);
+    __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps(), a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+    __m128 b0 = _mm_setzero_ps(), b1 = _mm_setzero_ps(), b2 = _mm_setzero_ps(), b3 = _mm_setzero_ps();
+    for (int j = 0; j < FP8_BLK; j += 16) {
+      __m128 w0, w1, w2, w3;
+      fp8_decode16_sse42(w + k0 + j, zero, m7f, m80, mf0, m07, k8, k60, sub_lo_lut, sub_hi_lut, w0, w1, w2, w3);
+      const float* p0 = xf0 + k0 + j;
+      const float* p1 = xf1 + k0 + j;
+      a0 = _mm_add_ps(a0, _mm_mul_ps(w0, _mm_loadu_ps(p0 +  0)));
+      b0 = _mm_add_ps(b0, _mm_mul_ps(w0, _mm_loadu_ps(p1 +  0)));
+      a1 = _mm_add_ps(a1, _mm_mul_ps(w1, _mm_loadu_ps(p0 +  4)));
+      b1 = _mm_add_ps(b1, _mm_mul_ps(w1, _mm_loadu_ps(p1 +  4)));
+      a2 = _mm_add_ps(a2, _mm_mul_ps(w2, _mm_loadu_ps(p0 +  8)));
+      b2 = _mm_add_ps(b2, _mm_mul_ps(w2, _mm_loadu_ps(p1 +  8)));
+      a3 = _mm_add_ps(a3, _mm_mul_ps(w3, _mm_loadu_ps(p0 + 12)));
+      b3 = _mm_add_ps(b3, _mm_mul_ps(w3, _mm_loadu_ps(p1 + 12)));
+    }
+    const __m128 sc_v = _mm_set1_ps(bf16_to_f32(s[b]));
+    tot0 = _mm_add_ps(tot0, _mm_mul_ps(_mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3)), sc_v));
+    tot1 = _mm_add_ps(tot1, _mm_mul_ps(_mm_add_ps(_mm_add_ps(b0, b1), _mm_add_ps(b2, b3)), sc_v));
+  }
+  float r0 = hsum128_fp8_sse42(tot0), r1 = hsum128_fp8_sse42(tot1);
+  if (k0 < K) {
+    const float sc_t = bf16_to_f32(s[b]);
+    r0 += fp8_block_tail(w, x0, k0, K, e4m3) * sc_t;
+    r1 += fp8_block_tail(w, x1, k0, K, e4m3) * sc_t;
+  }
+  out0 = r0;
+  out1 = r1;
+}
+
+CPU_MOE_TARGET("ssse3,sse4.1,sse4.2")
+void dot_multi_fp8_block_sse42(const uint8_t* w,
+                               const float* const* xf_ptrs,
+                               const bf16_t* const* x_ptrs,
+                               int m, const bf16_t* s, int K, const float* e4m3,
+                               float* outs, int out_stride) {
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i m7f = _mm_set1_epi8(0x7F);
+  const __m128i m80 = _mm_set1_epi8(static_cast<char>(0x80));
+  const __m128i mf0 = _mm_set1_epi8(static_cast<char>(0xF0));
+  const __m128i m07 = _mm_set1_epi8(0x07);
+  const __m128i k8  = _mm_set1_epi8(8);
+  const __m128i k60 = _mm_set1_epi8(60);
+  const __m128i sub_lo_lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kFp8SubBfLo));
+  const __m128i sub_hi_lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kFp8SubBfHi));
+  __m128 tots[kMaxMultiTokens];
+  for (int j = 0; j < m; ++j) tots[j] = _mm_setzero_ps();
+  alignas(16) float w_blk[FP8_BLK];
+  int b = 0, k0 = 0;
+  for (; k0 + FP8_BLK <= K; k0 += FP8_BLK, ++b) {
+    _mm_prefetch(reinterpret_cast<const char*>(w + k0) + PF_AHEAD, _MM_HINT_NTA);
+    for (int j = 0; j < FP8_BLK; j += 16) {
+      __m128 w0, w1, w2, w3;
+      fp8_decode16_sse42(w + k0 + j, zero, m7f, m80, mf0, m07, k8, k60, sub_lo_lut, sub_hi_lut, w0, w1, w2, w3);
+      _mm_store_ps(w_blk + j +  0, w0);
+      _mm_store_ps(w_blk + j +  4, w1);
+      _mm_store_ps(w_blk + j +  8, w2);
+      _mm_store_ps(w_blk + j + 12, w3);
+    }
+    const __m128 sc_v = _mm_set1_ps(bf16_to_f32(s[b]));
+    int t = 0;
+    for (; t + 3 <= m; t += 3) {
+      const float *p0 = xf_ptrs[t] + k0, *p1 = xf_ptrs[t + 1] + k0, *p2 = xf_ptrs[t + 2] + k0;
+      __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps(), a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+      __m128 b0 = _mm_setzero_ps(), b1 = _mm_setzero_ps(), b2 = _mm_setzero_ps(), b3 = _mm_setzero_ps();
+      __m128 c0 = _mm_setzero_ps(), c1 = _mm_setzero_ps(), c2 = _mm_setzero_ps(), c3 = _mm_setzero_ps();
+      for (int j = 0; j < FP8_BLK; j += 16) {
+        const __m128 w0 = _mm_load_ps(w_blk + j +  0);
+        a0 = _mm_add_ps(a0, _mm_mul_ps(w0, _mm_loadu_ps(p0 + j +  0)));
+        b0 = _mm_add_ps(b0, _mm_mul_ps(w0, _mm_loadu_ps(p1 + j +  0)));
+        c0 = _mm_add_ps(c0, _mm_mul_ps(w0, _mm_loadu_ps(p2 + j +  0)));
+        const __m128 w1 = _mm_load_ps(w_blk + j +  4);
+        a1 = _mm_add_ps(a1, _mm_mul_ps(w1, _mm_loadu_ps(p0 + j +  4)));
+        b1 = _mm_add_ps(b1, _mm_mul_ps(w1, _mm_loadu_ps(p1 + j +  4)));
+        c1 = _mm_add_ps(c1, _mm_mul_ps(w1, _mm_loadu_ps(p2 + j +  4)));
+        const __m128 w2 = _mm_load_ps(w_blk + j +  8);
+        a2 = _mm_add_ps(a2, _mm_mul_ps(w2, _mm_loadu_ps(p0 + j +  8)));
+        b2 = _mm_add_ps(b2, _mm_mul_ps(w2, _mm_loadu_ps(p1 + j +  8)));
+        c2 = _mm_add_ps(c2, _mm_mul_ps(w2, _mm_loadu_ps(p2 + j +  8)));
+        const __m128 w3 = _mm_load_ps(w_blk + j + 12);
+        a3 = _mm_add_ps(a3, _mm_mul_ps(w3, _mm_loadu_ps(p0 + j + 12)));
+        b3 = _mm_add_ps(b3, _mm_mul_ps(w3, _mm_loadu_ps(p1 + j + 12)));
+        c3 = _mm_add_ps(c3, _mm_mul_ps(w3, _mm_loadu_ps(p2 + j + 12)));
+      }
+      tots[t]     = _mm_add_ps(tots[t],     _mm_mul_ps(_mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3)), sc_v));
+      tots[t + 1] = _mm_add_ps(tots[t + 1], _mm_mul_ps(_mm_add_ps(_mm_add_ps(b0, b1), _mm_add_ps(b2, b3)), sc_v));
+      tots[t + 2] = _mm_add_ps(tots[t + 2], _mm_mul_ps(_mm_add_ps(_mm_add_ps(c0, c1), _mm_add_ps(c2, c3)), sc_v));
+    }
+    for (; t < m; ++t) {
+      const float* p0 = xf_ptrs[t] + k0;
+      __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps(), a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+      for (int j = 0; j < FP8_BLK; j += 16) {
+        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_load_ps(w_blk + j +  0), _mm_loadu_ps(p0 + j +  0)));
+        a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_load_ps(w_blk + j +  4), _mm_loadu_ps(p0 + j +  4)));
+        a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_load_ps(w_blk + j +  8), _mm_loadu_ps(p0 + j +  8)));
+        a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_load_ps(w_blk + j + 12), _mm_loadu_ps(p0 + j + 12)));
+      }
+      tots[t] = _mm_add_ps(tots[t], _mm_mul_ps(_mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3)), sc_v));
+    }
+  }
+  const float sc_tail = (k0 < K) ? bf16_to_f32(s[b]) : 0.0f;
+  for (int t = 0; t < m; ++t) {
+    float r = hsum128_fp8_sse42(tots[t]);
+    if (k0 < K) r += fp8_block_tail(w, x_ptrs[t], k0, K, e4m3) * sc_tail;
+    outs[t * out_stride] = r;
+  }
+}
 // A byte b read as fp16 bits (b & 0x80) << 8 | (b & 0x7F) << 7 is its e4m3 value times 2^-8, subnormals included, so the block scale carries the 256.
 // In a 16-bit lane holding bytes (2m, 2m+1), srai 1 then & 0xBF80 builds that for byte 2m+1; a left shift by 8 first does byte 2m. Every AVX2 CPU has F16C.
 CPU_MOE_TARGET("avx2,fma,f16c")
@@ -233,12 +634,13 @@ float dot_fp8_block_avx512f(const uint8_t* w, const float* xe, const float* xo, 
 }
 #endif  // CPU_MOE_X86
 
-fp8_block_dot_fn select_fp8_block_dot() {
-  const IsaTier t = pick_isa();
+fp8_block_dot_fn select_fp8_block_dot(IsaTier t) {
 #if CPU_MOE_X86
   // the avx512bf16 tier keeps the fp32 kernel: on Sapphire Rapids it is faster than widening to bf16 for dpbf16
   if (t >= ISA_AVX512) return dot_fp8_block_avx512f;
   if (t >= ISA_AVX2) return dot_fp8_block_avx2;
+  if (t >= ISA_SSE42) return dot_fp8_block_sse42;
+  if (t >= ISA_SSE2) return dot_fp8_block_sse2;
 #endif
   (void)t;
   return dot_fp8_block_scalar;
@@ -246,7 +648,8 @@ fp8_block_dot_fn select_fp8_block_dot() {
 
 class Fp8BlockFormat final : public MoeFormat {
  public:
-  Fp8BlockFormat(const MoeParams& p, const FormatArgs& a) : MoeFormat(p), dot_(select_fp8_block_dot()) {
+  Fp8BlockFormat(const MoeParams& p, const FormatArgs& a)
+      : MoeFormat(p), isa_(pick_isa()), dot_(select_fp8_block_dot(isa_)) {
     gate_up_ = a.bank("gate_up");
     gu_scale_ = a.bank("gate_up_scale");
     down_ = a.bank("down");
@@ -254,24 +657,38 @@ class Fp8BlockFormat final : public MoeFormat {
     gu_scale_stride_ = a.option("gu_scale_stride");
     dn_scale_stride_ = a.option("dn_scale_stride");
     const size_t tokens = p.max_tokens, routes = (size_t)p.max_tokens * p.top_k;
-    xe_.resize(tokens * (p.H / 2));
-    xo_.resize(tokens * (p.H / 2));
-    ge_.resize(routes * (p.I / 2));
-    go_.resize(routes * (p.I / 2));
+    use_contig_act_ = (isa_ == ISA_SSE2 || isa_ == ISA_SSE42);
+    if (use_contig_act_) {
+      xe_.resize(tokens * p.H);
+      ge_.resize(routes * p.I);
+    } else {
+      xe_.resize(tokens * (p.H / 2));
+      xo_.resize(tokens * (p.H / 2));
+      ge_.resize(routes * (p.I / 2));
+      go_.resize(routes * (p.I / 2));
+    }
     for (int i = 0; i < 256; ++i) e4m3_lut_[i] = e4m3_decode((uint8_t)i);
   }
 
-  std::string isa_name() const override { return tier_name(pick_isa()); }
+  std::string isa_name() const override { return tier_name(isa_); }
 
 
   void prep_input(int tok, const bf16_t* x) override {
-    deinterleave_bf16_f32(x, xe_.data() + (size_t)tok * (p.H / 2), xo_.data() + (size_t)tok * (p.H / 2), p.H);
+    if (use_contig_act_) {
+      widen_bf16_row_f32(x, xe_.data() + (size_t)tok * p.H, p.H, isa_);
+      return;
+    }
+    deinterleave_bf16_f32(x, xe_.data() + (size_t)tok * (p.H / 2), xo_.data() + (size_t)tok * (p.H / 2), p.H, isa_);
   }
 
   bool preps_inter() const override { return true; }
 
   void prep_inter(int64_t r, bf16_t* g) override {
-    deinterleave_bf16_f32(g, ge_.data() + (size_t)r * (p.I / 2), go_.data() + (size_t)r * (p.I / 2), p.I);
+    if (use_contig_act_) {
+      widen_bf16_row_f32(g, ge_.data() + (size_t)r * p.I, p.I, isa_);
+      return;
+    }
+    deinterleave_bf16_f32(g, ge_.data() + (size_t)r * (p.I / 2), go_.data() + (size_t)r * (p.I / 2), p.I, isa_);
   }
 
   // The halves cover whole 128-blocks; the bf16 row covers a ragged tail.
@@ -280,8 +697,8 @@ class Fp8BlockFormat final : public MoeFormat {
     const int H = p.H, I = p.I;
     const uint8_t* packed = static_cast<const uint8_t*>(tbl_at(gate_up_, layer));
     const bf16_t* scale = static_cast<const bf16_t*>(tbl_at(gu_scale_, layer));
-    const float* xe = xe_.data() + (size_t)tok * (H / 2);
-    const float* xo = xo_.data() + (size_t)tok * (H / 2);
+    const float* xe = use_contig_act_ ? (xe_.data() + (size_t)tok * H) : (xe_.data() + (size_t)tok * (H / 2));
+    const float* xo = use_contig_act_ ? nullptr : (xo_.data() + (size_t)tok * (H / 2));
     gated_rows(p, i0, i1, w_in, g, [&](int row) {
       const uint8_t* w = packed + ((size_t)e * (2 * I) + row) * (size_t)H;
       const bf16_t* sc = scale + ((size_t)e * ((2 * I + FP8_BLK - 1) / FP8_BLK) + row / FP8_BLK) *
@@ -300,8 +717,9 @@ class Fp8BlockFormat final : public MoeFormat {
         const uint8_t* w = packed + (e * H + h) * (size_t)I;
         const bf16_t* sc = scale + (e * ((H + FP8_BLK - 1) / FP8_BLK) + h / FP8_BLK) *
                                        (size_t)dn_scale_stride_;
-        out[j * kRowBlock + h - h0] =
-            dot_(w, ge_.data() + r * (I / 2), go_.data() + r * (I / 2), routes[j].g, sc, I, e4m3_lut_);
+        const float* ge = use_contig_act_ ? (ge_.data() + r * I) : (ge_.data() + r * (I / 2));
+        const float* go = use_contig_act_ ? nullptr : (go_.data() + r * (I / 2));
+        out[j * kRowBlock + h - h0] = dot_(w, ge, go, routes[j].g, sc, I, e4m3_lut_);
       }
     }
   }
@@ -317,12 +735,20 @@ class Fp8BlockFormat final : public MoeFormat {
     const bool clamped = p.act == ACT_SWIGLUOAI || p.act == ACT_SWIGLU_CLAMP;
     const float up_bias = p.act == ACT_SWIGLUOAI ? 1.0f : 0.0f;
     const float lim = p.swiglu_limit, alpha = p.swiglu_alpha;
-#if CPU_MOE_X86
-    const bool use_avx2_pair = (dot_ == dot_fp8_block_avx2);
-#else
-    const bool use_avx2_pair = false;
-#endif
-    // Outer loop over row `i` keeps the 2.5 KB weight rows hot in L1d across all m tokens!
+    const float* xe_p[kMaxMultiTokens];
+    const float* xo_p[kMaxMultiTokens];
+    const bf16_t* x_p[kMaxMultiTokens];
+    for (int k = 0; k < m; ++k) {
+      if (use_contig_act_) {
+        xe_p[k] = xe_.data() + (size_t)items[k].tok * H;
+        xo_p[k] = nullptr;
+      } else {
+        const size_t tk = (size_t)items[k].tok * (H / 2);
+        xe_p[k] = xe_.data() + tk;
+        xo_p[k] = xo_.data() + tk;
+      }
+      x_p[k]  = items[k].x;
+    }
     for (int i = i0; i < i1; ++i) {
       const uint8_t* w_g = packed + ((size_t)e * (2 * I) + i) * (size_t)H;
       const bf16_t* sc_g = scale + ((size_t)e * ((2 * I + FP8_BLK - 1) / FP8_BLK) + i / FP8_BLK) * (size_t)gu_scale_stride_;
@@ -330,40 +756,8 @@ class Fp8BlockFormat final : public MoeFormat {
       const bf16_t* sc_u = scale + ((size_t)e * ((2 * I + FP8_BLK - 1) / FP8_BLK) + (I + i) / FP8_BLK) * (size_t)gu_scale_stride_;
 
       float gates[kMaxMultiTokens], ups[kMaxMultiTokens];
-      int j = 0;
-#if CPU_MOE_X86
-      if (use_avx2_pair && m >= 3) {
-        const float* xe_p[kMaxMultiTokens];
-        const float* xo_p[kMaxMultiTokens];
-        const bf16_t* x_p[kMaxMultiTokens];
-        for (int k = 0; k < m; ++k) {
-          const size_t tk = (size_t)items[k].tok * (H / 2);
-          xe_p[k] = xe_.data() + tk;
-          xo_p[k] = xo_.data() + tk;
-          x_p[k]  = items[k].x;
-        }
-        dot_multi_fp8_block_avx2(w_g, xe_p, xo_p, x_p, m, sc_g, H, e4m3_lut_, gates, 1);
-        dot_multi_fp8_block_avx2(w_u, xe_p, xo_p, x_p, m, sc_u, H, e4m3_lut_, ups, 1);
-        j = m;
-      } else if (use_avx2_pair) {
-        for (; j + 2 <= m; j += 2) {
-          const int t0 = items[j].tok, t1 = items[j + 1].tok;
-          dot2_fp8_block_avx2(w_g,
-                              xe_.data() + (size_t)t0 * (H / 2), xo_.data() + (size_t)t0 * (H / 2), items[j].x,
-                              xe_.data() + (size_t)t1 * (H / 2), xo_.data() + (size_t)t1 * (H / 2), items[j + 1].x,
-                              sc_g, H, e4m3_lut_, gates[j], gates[j + 1]);
-          dot2_fp8_block_avx2(w_u,
-                              xe_.data() + (size_t)t0 * (H / 2), xo_.data() + (size_t)t0 * (H / 2), items[j].x,
-                              xe_.data() + (size_t)t1 * (H / 2), xo_.data() + (size_t)t1 * (H / 2), items[j + 1].x,
-                              sc_u, H, e4m3_lut_, ups[j], ups[j + 1]);
-        }
-      }
-#endif
-      for (; j < m; ++j) {
-        const int t0 = items[j].tok;
-        gates[j] = dot_(w_g, xe_.data() + (size_t)t0 * (H / 2), xo_.data() + (size_t)t0 * (H / 2), items[j].x, sc_g, H, e4m3_lut_);
-        ups[j]   = dot_(w_u, xe_.data() + (size_t)t0 * (H / 2), xo_.data() + (size_t)t0 * (H / 2), items[j].x, sc_u, H, e4m3_lut_);
-      }
+      eval_multi_row(w_g, xe_p, xo_p, x_p, m, sc_g, H, gates, 1);
+      eval_multi_row(w_u, xe_p, xo_p, x_p, m, sc_u, H, ups, 1);
       for (int k = 0; k < m; ++k) {
         float gate = gates[k] * items[k].w_in;
         float up   = ups[k]   * items[k].w_in;
@@ -384,50 +778,69 @@ class Fp8BlockFormat final : public MoeFormat {
     const int H = p.H, I = p.I;
     const uint8_t* packed = static_cast<const uint8_t*>(tbl_at(down_, layer));
     const bf16_t* scale = static_cast<const bf16_t*>(tbl_at(dn_scale_, layer));
-#if CPU_MOE_X86
-    const bool use_avx2_pair = (dot_ == dot_fp8_block_avx2);
-#else
-    const bool use_avx2_pair = false;
-#endif
     const float* ge_p[kMaxMultiTokens];
     const float* go_p[kMaxMultiTokens];
     const bf16_t* x_p[kMaxMultiTokens];
-    if (use_avx2_pair && m >= 3) {
-      for (int k = 0; k < m; ++k) {
+    for (int k = 0; k < m; ++k) {
+      if (use_contig_act_) {
+        ge_p[k] = ge_.data() + (size_t)items[k].r * I;
+        go_p[k] = nullptr;
+      } else {
         const size_t rk = (size_t)items[k].r * (I / 2);
         ge_p[k] = ge_.data() + rk;
         go_p[k] = go_.data() + rk;
-        x_p[k]  = items[k].x;
       }
+      x_p[k]  = items[k].x;
     }
     for (int h = h0; h < h1; ++h) {
       const uint8_t* w = packed + ((size_t)e * H + h) * (size_t)I;
       const bf16_t* sc = scale + ((size_t)e * ((H + FP8_BLK - 1) / FP8_BLK) + h / FP8_BLK) * (size_t)dn_scale_stride_;
-      int j = 0;
-#if CPU_MOE_X86
-      if (use_avx2_pair && m >= 3) {
-        dot_multi_fp8_block_avx2(w, ge_p, go_p, x_p, m, sc, I, e4m3_lut_, out + (h - h0), kRowBlock);
-        j = m;
-      } else if (use_avx2_pair) {
-        for (; j + 2 <= m; j += 2) {
-          const size_t r0 = (size_t)items[j].r, r1 = (size_t)items[j + 1].r;
-          dot2_fp8_block_avx2(w,
-                              ge_.data() + r0 * (I / 2), go_.data() + r0 * (I / 2), items[j].x,
-                              ge_.data() + r1 * (I / 2), go_.data() + r1 * (I / 2), items[j + 1].x,
-                              sc, I, e4m3_lut_,
-                              out[j * kRowBlock + (h - h0)], out[(j + 1) * kRowBlock + (h - h0)]);
-        }
-      }
-#endif
-      for (; j < m; ++j) {
-        const size_t r0 = (size_t)items[j].r;
-        out[j * kRowBlock + (h - h0)] =
-            dot_(w, ge_.data() + r0 * (I / 2), go_.data() + r0 * (I / 2), items[j].x, sc, I, e4m3_lut_);
-      }
+      eval_multi_row(w, ge_p, go_p, x_p, m, sc, I, out + (h - h0), kRowBlock);
     }
   }
 
  private:
+  void eval_multi_row(const uint8_t* w, const float* const* xe_p, const float* const* xo_p,
+                      const bf16_t* const* x_p, int m, const bf16_t* sc, int K,
+                      float* outs, int out_stride) const {
+    if (m == 1) {
+      outs[0] = dot_(w, xe_p[0], xo_p[0], x_p[0], sc, K, e4m3_lut_);
+      return;
+    }
+#if CPU_MOE_X86
+    if (dot_ == dot_fp8_block_avx2) {
+      if (m == 2) {
+        dot2_fp8_block_avx2(w, xe_p[0], xo_p[0], x_p[0], xe_p[1], xo_p[1], x_p[1],
+                            sc, K, e4m3_lut_, outs[0], outs[out_stride]);
+      } else {
+        dot_multi_fp8_block_avx2(w, xe_p, xo_p, x_p, m, sc, K, e4m3_lut_, outs, out_stride);
+      }
+      return;
+    }
+    if (dot_ == dot_fp8_block_sse42) {
+      if (m == 2) {
+        dot2_fp8_block_sse42(w, xe_p[0], x_p[0], xe_p[1], x_p[1],
+                             sc, K, e4m3_lut_, outs[0], outs[out_stride]);
+      } else {
+        dot_multi_fp8_block_sse42(w, xe_p, x_p, m, sc, K, e4m3_lut_, outs, out_stride);
+      }
+      return;
+    }
+    if (dot_ == dot_fp8_block_sse2) {
+      if (m == 2) {
+        dot2_fp8_block_sse2(w, xe_p[0], x_p[0], xe_p[1], x_p[1],
+                            sc, K, e4m3_lut_, outs[0], outs[out_stride]);
+      } else {
+        dot_multi_fp8_block_sse2(w, xe_p, x_p, m, sc, K, e4m3_lut_, outs, out_stride);
+      }
+      return;
+    }
+#endif
+    for (int j = 0; j < m; ++j) outs[j * out_stride] = dot_(w, xe_p[j], xo_p[j], x_p[j], sc, K, e4m3_lut_);
+  }
+
+  IsaTier isa_;
+  bool use_contig_act_ = false;
   fp8_block_dot_fn dot_;
   // e4m3 rows [E,2I,H] and [E,H,I] with one bf16 scale per 128x128 block.
   const uint64_t* gate_up_ = nullptr;

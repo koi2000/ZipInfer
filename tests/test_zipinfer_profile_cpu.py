@@ -25,6 +25,7 @@ def _q4_moe() -> ModelSummary:
         num_experts=256, topk=8, hidden_size=2048, intermediate_size=512,
         dtype="bf16", raw_weights_gib=65.2, ple_gib=38.2, is_sparse_qsa=True,
         has_vision=True, has_gdn=True, is_qwen_hybrid_moe=True,
+        max_position_embeddings=1_048_576,
     )
 
 
@@ -34,6 +35,7 @@ def _q38_flash() -> ModelSummary:
         num_experts=512, topk=10, hidden_size=2560, intermediate_size=640,
         dtype="bf16", raw_weights_gib=225.0, ple_gib=95.4, is_sparse_qsa=True,
         has_vision=True, has_gdn=True, is_qwen_hybrid_moe=True,
+        max_position_embeddings=262_144,
     )
 
 
@@ -68,27 +70,50 @@ def test_dense_vram_scaling_12_16_24():
 
 def test_moe_low_vram_and_constrained_ram_and_1m_context():
     m = _q4_moe()
-    p_4k = resolve_zipinfer_plan(m, HostHardware(vram_gib=24, host_ram_gib=256, cpu_cores=64), target_ctx=4096, concurrency=1)
-    assert p_4k.moe_strategy == "hybrid"
-    assert p_4k.kv_tier == "vram_zip"
-    assert p_4k.env["ZIPINFER_MODE"] == "auto"
-    assert p_4k.env["ZIPINFER_KV_TIER"] == "vram_zip"
-    assert len(p_4k.env) <= 3, f"Expected minimal env vars, got {p_4k.env}"
-    assert p_4k.spec_recommended is True
-    assert "FREETOKEN_ZIP_L2_PERSIST" not in p_4k.env
-    assert "--moe-cache-auto" in p_4k.cli_flags
-    assert "--ple-backend" in p_4k.cli_flags
+    # Default plan (target_ctx=None): Unified CUDA VMM active, full 1M native context, zero static KV carve!
+    p_default = resolve_zipinfer_plan(m, HostHardware(vram_gib=24, host_ram_gib=256, cpu_cores=64), concurrency=1)
+    assert p_default.moe_strategy == "hybrid"
+    assert p_default.kv_tier == "vmm_hybrid"
+    assert p_default.target_ctx == 1_048_576
+    assert p_default.env["ZIPINFER_MODE"] == "auto"
+    assert "ZIPINFER_KV_TIER" not in p_default.env, f"Must not force static ZIPINFER_KV_TIER under UnifiedVMM: {p_default.env}"
+    assert "--kv-reserve-tokens" not in p_default.cli_flags
+    assert len(p_default.env) <= 2, f"Expected minimal env vars, got {p_default.env}"
+    assert p_default.spec_recommended is True
+    assert "FREETOKEN_ZIP_L2_PERSIST" not in p_default.env
+    assert "--moe-cache-auto" in p_default.cli_flags
+    assert "--ple-backend" in p_default.cli_flags
 
-    p_1m = resolve_zipinfer_plan(m, HostHardware(vram_gib=24, host_ram_gib=256, cpu_cores=64), target_ctx=1048576, concurrency=1)
-    assert p_1m.kv_tier == "host_zip"
-    assert p_1m.env["ZIPINFER_MODE"] == "auto"
-    assert p_1m.env["ZIPINFER_KV_TIER"] == "host_zip"
+    # Qwen3.8-Flash-Next default unlocks full 262K native context under UnifiedVMM
+    p_q38 = resolve_zipinfer_plan(_q38_flash(), HostHardware(vram_gib=24, host_ram_gib=256, cpu_cores=64), concurrency=2)
+    assert p_q38.kv_tier == "vmm_hybrid"
+    assert p_q38.target_ctx == 262_144
+    assert "ZIPINFER_KV_TIER" not in p_q38.env
 
-    p_low = resolve_zipinfer_plan(m, HostHardware(vram_gib=16, host_ram_gib=64, sm_count=76, cpu_cores=16), target_ctx=65536, concurrency=8, enable_green_pd=True)
+    # Constrained 64 GiB RAM + 16 GiB VRAM: switches MoE to 0T offload and caps UnifiedVMM host KV safely below RAM OOM
+    p_low = resolve_zipinfer_plan(m, HostHardware(vram_gib=16, host_ram_gib=64, sm_count=76, cpu_cores=16), concurrency=8, enable_green_pd=True)
     assert p_low.moe_strategy == "offload"
-    assert p_low.kv_tier == "host_zip"
+    assert p_low.kv_tier == "vmm_hybrid"
+    assert p_low.target_ctx < 1_048_576
+    assert any("Host RAM" in w for w in p_low.warnings)
     assert p_low.spec_recommended is False
     assert p_low.green_pd_split is not None and p_low.green_pd_split[1] >= 48
+
+    # Explicit static A/B override still emits ZIPINFER_KV_TIER + --kv-reserve-tokens cleanly
+    p_static_vram = resolve_zipinfer_plan(
+        m, HostHardware(vram_gib=24, host_ram_gib=256, cpu_cores=64),
+        target_ctx=4096, concurrency=1, kv_tier_override="vram_zip",
+    )
+    assert p_static_vram.kv_tier == "vram_zip"
+    assert p_static_vram.env["ZIPINFER_KV_TIER"] == "vram_zip"
+    assert "--kv-reserve-tokens" in p_static_vram.cli_flags
+
+    p_static_host = resolve_zipinfer_plan(
+        m, HostHardware(vram_gib=24, host_ram_gib=256, cpu_cores=64),
+        target_ctx=1048576, concurrency=1, kv_tier_override="host_zip",
+    )
+    assert p_static_host.kv_tier == "host_zip"
+    assert p_static_host.env["ZIPINFER_KV_TIER"] == "host_zip"
 
 
 def test_datacenter_deterministic_and_byteweave_generic():
@@ -294,6 +319,34 @@ def test_zipscale_fp8_mode_gate_cpu():
             os.environ["ZIPINFER_MODE"] = prev
 
 
+def test_nonavx_cpu_isa_auto_policy():
+    """Verify automatic CPU ISA/core hybrid-vs-offload selection on non-AVX hosts."""
+    import os
+    from freetoken.zipinfer_profile import detect_cpu_isa
+
+    m = _q4_moe()
+    # 8-core SSE4.2/SSE2 with ample RAM: enables hybrid with dedicated coordinator/main core headroom
+    p_sse42_8 = resolve_zipinfer_plan(m, HostHardware(vram_gib=24, host_ram_gib=128, cpu_cores=8, cpu_isa="sse42"))
+    assert p_sse42_8.moe_strategy == "hybrid"
+    assert "--moe-cpu-threads" in p_sse42_8.cli_flags
+    assert p_sse42_8.to_dict()["cpu_isa"] == "sse42"
+
+    # 8-core pure scalar (no SIMD): falls back safely to 0T pure-GPU offload
+    p_scalar_8 = resolve_zipinfer_plan(m, HostHardware(vram_gib=24, host_ram_gib=128, cpu_cores=8, cpu_isa="scalar"))
+    assert p_scalar_8.moe_strategy == "offload"
+
+    # Downward cap via FREETOKEN_CPU_MOE_ISA is respected by detect_cpu_isa()
+    prev = os.environ.get("FREETOKEN_CPU_MOE_ISA")
+    try:
+        os.environ["FREETOKEN_CPU_MOE_ISA"] = "sse2"
+        assert detect_cpu_isa() in ("scalar", "sse2")
+    finally:
+        if prev is None:
+            os.environ.pop("FREETOKEN_CPU_MOE_ISA", None)
+        else:
+            os.environ["FREETOKEN_CPU_MOE_ISA"] = prev
+
+
 if __name__ == "__main__":
     test_dense_vram_scaling_12_16_24()
     test_moe_low_vram_and_constrained_ram_and_1m_context()
@@ -302,4 +355,5 @@ if __name__ == "__main__":
     test_launcher_build_launch_env_overrides_stale_env_and_trust_default()
     test_embed_weights_auto_resolution_cpu()
     test_zipscale_fp8_mode_gate_cpu()
+    test_nonavx_cpu_isa_auto_policy()
     print("[PASS] All ZipInfer hardware auto-compatibility, multimodal, agent, redaction, env-precedence & trust tests passed!")
