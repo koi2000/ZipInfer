@@ -22,7 +22,6 @@ import types
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
 from freetoken.layers.quantization import QuantKind
 from freetoken.utils import init_logger

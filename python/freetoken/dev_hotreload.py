@@ -34,7 +34,7 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import torch
 from freetoken.utils.logger import init_logger
@@ -66,6 +66,7 @@ class CudaTargetSpec:
     loader_module: str
     base_name: str
     fast_math: bool = False
+    extra_ldflags: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
 
 
@@ -76,6 +77,7 @@ CUDA_TARGETS: dict[str, CudaTargetSpec] = {
         loader_module="freetoken.kernel.zipscale",
         base_name="zipscale_sm89_hr",
         fast_math=False,
+        extra_ldflags=("-lcublas",),
         aliases=("zipscale_sm89.cu", "zipscale_sm89"),
     ),
     "zipcert": CudaTargetSpec(
@@ -209,6 +211,7 @@ def compile_versioned_cuda_ext(
         sources=[str(csrc)],
         build_directory=str(build_dir),
         extra_cuda_cflags=cflags,
+        extra_ldflags=list(spec.extra_ldflags) if spec.extra_ldflags else None,
         verbose=False,
     )
     dt = time.perf_counter() - t0

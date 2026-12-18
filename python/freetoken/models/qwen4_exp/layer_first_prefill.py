@@ -19,7 +19,6 @@ from __future__ import annotations
 import gc
 import os
 import time
-from typing import Any
 
 import torch
 from freetoken.core import Batch, Req

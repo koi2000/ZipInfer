@@ -366,21 +366,38 @@ def _resolve_backend(backend: str) -> str:
 
 def _compute_moe_cache_dir(model_path: Path, cache_root: Path) -> Path:
     """Match ``freetoken.moe.zip_bf16_moe_q38._cache_dir`` exactly so converted banks
-    are auto-detected by the ZipScale runtime with zero re-encoding."""
+    are auto-detected by the ZipInfer runtime with zero re-encoding."""
+    old_zip_dir = os.environ.get("ZIPINFER_CACHE_DIR")
+    old_legacy_dir = os.environ.get("FREETOKEN_Q38_ZIP_BF16_CACHE_DIR")
     try:
+        os.environ["ZIPINFER_CACHE_DIR"] = str(cache_root)
         os.environ["FREETOKEN_Q38_ZIP_BF16_CACHE_DIR"] = str(cache_root)
         from freetoken.moe.zip_bf16_moe_q38 import _cache_dir
+
         return Path(_cache_dir(str(model_path)))
     except Exception:
         h = hashlib.sha256()
+        h.update(b"zip_bf16_blob_format_v1:strides=4685824:2359296\n")
         for mf in ("config.json", "model.safetensors.index.json"):
             fp = model_path / mf
             if fp.is_file():
                 h.update(mf.encode())
                 h.update(fp.read_bytes())
+        for sf in sorted(model_path.glob("*.safetensors")):
+            st = sf.stat()
+            h.update(f"{sf.name}:{st.st_size}:{int(st.st_mtime_ns)}\n".encode())
         d = cache_root / f"q38_bf16_{h.hexdigest()[:16]}"
         d.mkdir(parents=True, exist_ok=True)
         return d
+    finally:
+        if old_zip_dir is None:
+            os.environ.pop("ZIPINFER_CACHE_DIR", None)
+        else:
+            os.environ["ZIPINFER_CACHE_DIR"] = old_zip_dir
+        if old_legacy_dir is None:
+            os.environ.pop("FREETOKEN_Q38_ZIP_BF16_CACHE_DIR", None)
+        else:
+            os.environ["FREETOKEN_Q38_ZIP_BF16_CACHE_DIR"] = old_legacy_dir
 
 
 def _detect_moe_layout(model_path: Path) -> tuple[int, int, int, int, str]:

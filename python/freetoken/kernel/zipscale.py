@@ -11,10 +11,11 @@ Highlights:
 from __future__ import annotations
 
 import os
-import tempfile
 from pathlib import Path
 
 import torch
+
+from freetoken.kernel._jit import load_cuda_ext
 
 _EXT = None
 _ZF_EXT = None
@@ -29,40 +30,19 @@ def _get_zf_ext():
     return _ZF_EXT
 
 
-def load_zipscale_ext():
+def load_zipscale_ext(device: torch.device | int | None = None):
     global _EXT
     if _EXT is not None:
         return _EXT
-    from freetoken.kernel.zipmp import ensure_torch_cuda_home
-
-    ensure_torch_cuda_home()
-    from torch.utils.cpp_extension import load
-
     csrc = Path(__file__).resolve().parent / "csrc" / "zipmp" / "zipscale_sm89.cu"
-    if torch.cuda.is_available():
-        maj, minr = torch.cuda.get_device_capability(torch.cuda.current_device())
-        sm_tag = f"sm_{maj}{minr}"
-    else:
-        sm_tag = "sm_89"
-    dir_tag = f"zipscale_{sm_tag}_v13"
-    base_ext = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(
-        os.path.expanduser("~"), ".cache", "freetoken", "torch_extensions"
-    )
-    build_dir = Path(base_ext) / dir_tag
-    try:
-        build_dir.mkdir(parents=True, exist_ok=True)
-        if not os.access(build_dir, os.W_OK):
-            raise PermissionError("read-only build_dir")
-    except OSError:
-        build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / dir_tag
-        build_dir.mkdir(parents=True, exist_ok=True)
-    _EXT = load(
-        name=f"{dir_tag}_ext",
-        sources=[str(csrc)],
-        build_directory=str(build_dir),
-        extra_cuda_cflags=["-O3", f"-arch={sm_tag}", "-lineinfo"],
+    _EXT = load_cuda_ext(
+        name="zipscale_{sm_tag}_v13_ext",
+        sources=[csrc],
+        build_subdir="zipscale_{sm_tag}_v13",
+        device=device,
+        fast_math=False,
+        lineinfo=True,
         extra_ldflags=["-lcublas"],
-        verbose=False,
     )
     return _EXT
 
@@ -70,11 +50,6 @@ def load_zipscale_ext():
 def zipscale_pack_bf16(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     outs = load_zipscale_ext().pack_bf16_w(w_bf16.contiguous())
     return outs[0], outs[1]
-
-
-def zipscale_pack_bf16_into(w_bf16: torch.Tensor, w_f16: torch.Tensor, e_w: torch.Tensor) -> None:
-    """Exact power-of-2 BF16 -> FP16 weight transcode into preallocated buffer (in-place safe, K % 8 == 0)."""
-    load_zipscale_ext().pack_bf16_w_into(w_bf16.contiguous(), w_f16, e_w)
 
 
 def zipscale_cublas16f_linear(
@@ -208,8 +183,8 @@ def zipscale_linear_from_zf(
         1-Stage Register-Fused K128 OS-ZipFloat -> BF16 TC (0 B weight scratch, 100% bit-exact BF16!).
       - Regime 2 (Long-Context Wide Compute-Bound M >= 3072, N >= 8192, K >= 2048 under ZIPINFER_MODE=auto):
         ZipMP-4Pipe (INT8 660T + 2:4 SpINT4 1320T, 1.22x-1.35x vs BF16, cos >= 0.99992!).
-      - Regime 3 (Mid/Wide Prefill K <= 8192: N >= 8192 & M >= 512, N >= 2048 & K >= 2048 & M >= 512,
-        or N >= 1024 & K >= 512 & M >= 1024):
+      - Regime 3 (Mid/Wide Prefill K <= 8192, M >= 1024 on N >= 8192, N >= 2048 & K >= 2048,
+        or N >= 1024 & K >= 512):
         Zero-Transient-Alloc ZipScale-cuBLAS16F (CUBLAS_COMPUTE_16F 330-TF, cos >= 0.99999!).
       - Regime 4 (Transition M or K > 8192 fallback):
         Shared-scratch single-pass OS-ZipFloat decode + cuBLAS BF16 (zero import overhead).

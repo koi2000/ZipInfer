@@ -11,12 +11,12 @@ graceful no-op on GPUs without persisting L2 support).
 from __future__ import annotations
 
 import ctypes
-import os
+import glob
+import sys
+from pathlib import Path
 from typing import Any
 
 import torch
-
-_TRUE = {"1", "true", "yes", "on"}
 
 # CUDA Runtime ABI constants (driver_types.h, CUDA 11.x - 13.x)
 _CUDA_DEV_ATTR_L2_CACHE_SIZE = 38
@@ -24,7 +24,6 @@ _CUDA_DEV_ATTR_MAX_PERSISTING_L2_SIZE = 108
 _CUDA_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06
 _CUDA_STREAM_ATTR_ACCESS_POLICY_WINDOW = 1
 _CUDA_ACCESS_PROPERTY_NORMAL = 0
-_CUDA_ACCESS_PROPERTY_STREAMING = 1
 _CUDA_ACCESS_PROPERTY_PERSISTING = 2
 
 _CUDART: ctypes.CDLL | None = None
@@ -59,7 +58,11 @@ def _load_cudart() -> ctypes.CDLL | None:
     if _CUDART_CHECKED:
         return _CUDART
     _CUDART_CHECKED = True
-    for name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
+    candidates: list[str] = ["libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"]
+    for sp in sys.path:
+        if sp and Path(sp).is_dir():
+            candidates.extend(sorted(glob.glob(str(Path(sp) / "nvidia" / "*" / "lib" / "libcudart.so*"))))
+    for name in candidates:
         try:
             lib = ctypes.CDLL(name)
             lib.cudaDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
@@ -225,7 +228,6 @@ def zip_gdn_compress_state(state: torch.Tensor, block_elems: int = 2048) -> dict
         }
     # Pure-CPU lossless fallback (or FP32 exact snapshot)
     if orig_dtype == torch.bfloat16 and (state.numel() % 256 == 0):
-        import numpy as np
         from freetoken.moe.zipfloat import zf_codec as zc
 
         u16 = state.detach().to("cpu", non_blocking=False).contiguous().view(torch.uint16).numpy().reshape(-1)

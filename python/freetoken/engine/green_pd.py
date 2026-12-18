@@ -132,6 +132,13 @@ class NVMLTelemetrySampler:
         if self._thread is not None:
             self._thread.join(timeout=1.0)
             self._thread = None
+        if self._nvml is not None:
+            try:
+                self._nvml.nvmlShutdown()
+            except Exception:
+                pass
+            self._nvml = None
+            self._handle = None
         if not self.samples:
             return {"count": 0}
         pws = [s["power_w"] for s in self.samples]
@@ -311,11 +318,12 @@ class SingleGPUGreenPDRunner:
         self.num_layers = len(self.layers)
         self.is_qwen4 = hasattr(self.inner_model, "hc_count")
         self.prefill_sms = prefill_sms
+        self.total_sms = int(torch.cuda.get_device_properties(self.dev).multi_processor_count)
 
         isolate_flashinfer_decode_workspace(engine)
 
         self.pd: ZipMPGreenPD | None = None
-        if 0 < prefill_sms < 128:
+        if 0 < prefill_sms < self.total_sms:
             self.pd = ZipMPGreenPD(prefill_sms=prefill_sms, device_id=self.dev.index or 0)
 
         self.stager: GreenPDMoeStager | None = None
@@ -559,8 +567,8 @@ class SingleGPUGreenPDRunner:
             torch.cuda.synchronize(self.dev)
             wall_ms = (time.perf_counter() - t_wall0) * 1000.0
             nvml_summary = nvml.stop()
-            p_sms = 128 if (not concurrent or elastic) else self.pd.prefill_sms
-            d_sms = 128 if (not concurrent or elastic) else self.pd.decode_sms
+            p_sms = self.total_sms if (not concurrent or elastic) else self.pd.prefill_sms
+            d_sms = self.total_sms if (not concurrent or elastic) else self.pd.decode_sms
             return OnlinePDMetrics(
                 mode=mode_label,
                 sm_split=f"{p_sms}:solo" if (not concurrent or elastic) else f"{p_sms}:{d_sms}",
@@ -783,10 +791,16 @@ class SingleGPUGreenPDRunner:
         wall_ms = (time.perf_counter() - t_wall0) * 1000.0
         nvml_summary = nvml.stop()
 
-        p_sms = self.pd.prefill_sms if (concurrent and self.pd is not None) else 128
-        d_sms = self.pd.decode_sms if (concurrent and self.pd is not None) else 128
+        p_sms = self.pd.prefill_sms if (concurrent and self.pd is not None) else self.total_sms
+        d_sms = self.pd.decode_sms if (concurrent and self.pd is not None) else self.total_sms
         split_tag = (
-            f"128/{p_sms}:{d_sms}" if (concurrent and elastic) else (f"{p_sms}:{d_sms}" if concurrent else (f"128:c{chunk_size}" if chunk_size > 0 else "128:seq"))
+            f"{self.total_sms}/{p_sms}:{d_sms}"
+            if (concurrent and elastic)
+            else (
+                f"{p_sms}:{d_sms}"
+                if concurrent
+                else (f"{self.total_sms}:c{chunk_size}" if chunk_size > 0 else f"{self.total_sms}:seq")
+            )
         )
         return OnlinePDMetrics(
             mode=mode_label,

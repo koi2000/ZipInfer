@@ -150,14 +150,15 @@ def _jit_fast_index_copy_multi_module(*, num_threads: int, blocks_per_bank: int)
     )
 
 def default_blocks_per_bank(device: torch.device) -> int:
-    """H2D gather grid width per bank. The link's bandwidth-delay product sets how many
-    16B loads must be in flight: PCIe (~31 GB/s) saturates at ~4K threads/bank, NVLink-C2C
-    (GH200, ~450 GB/s) needs ~32K (measured: 8x1024 -> 222, 32x1024 -> 412 GB/s)."""
+    """H2D gather grid width per bank.
+
+    On PCIe GPUs (~26-31 GB/s), ``2 x 256`` threads/bank with ILP=4 already saturates
+    the full PCIe Gen4/Gen5 link while co-scheduling cleanly alongside compute CTAs on
+    SM89/SM90 (cutting concurrent decode compute slowdown by ~10x vs ``8 x 1024``).
+    NVLink-C2C (GH200/GB200/GB300, ~450 GB/s) still needs ``32 x 1024``."""
     env = os.environ.get("FREETOKEN_H2D_BLOCKS_PER_BANK")
     if env is not None:
-        blocks_per_bank = int(
-            env
-        )
+        blocks_per_bank = int(env)
         assert blocks_per_bank > 0, (
             "FREETOKEN_H2D_BLOCKS_PER_BANK must be greater than 0, "
             f"got {blocks_per_bank}"
@@ -165,7 +166,13 @@ def default_blocks_per_bank(device: torch.device) -> int:
         return blocks_per_bank  # manual override (validate > 0)
     if any(k in torch.cuda.get_device_name(device) for k in ("GH200", "GB200", "GB300")):
         return 32
-    return 8
+    return 2
+
+
+def default_num_threads_for_blocks(blocks_per_bank: int) -> int:
+    """Use 256 threads/CTA for PCIe gathers (avoids SM co-scheduling cliffs) and 1024 for C2C/HBM D2D."""
+    return 1024 if blocks_per_bank >= 32 else 256
+
 
 def fast_index_copy_multi_jit(
     dst_ptrs: torch.Tensor,
@@ -175,21 +182,17 @@ def fast_index_copy_multi_jit(
     src_indices: torch.Tensor | None,
     num_indices: torch.Tensor | None = None,
     *,
-    num_threads: int = 1024,
-    blocks_per_bank: int = 8,
+    num_threads: int | None = None,
+    blocks_per_bank: int | None = None,
     wait_flag: int = 0,
     stream: int | None = None,
 ) -> None:
     """Fused multi-bank index copy: copy the same rows for every bank in ONE launch.
 
-    The copy is host->device PCIe-bandwidth bound (~31 GB/s measured, vs ~3 TB/s HBM), so what
-    saturates the link is the TOTAL in-flight request count, blocks_per_bank*num_threads
-    (~4096 threads/bank is the knee; blocks and threads are interchangeable -- 8x1024 ==
-    16x512 == 4x1024 all measure the same across small/medium/large-expert workloads). PCIe
-    is the bottleneck, not the GPU, so few blocks already feed it; the split only matters at
-    the extreme (~100k+ threads bumps the zero-copy launch overhead). 8x1024 = 8192/bank sits
-    ~2x past the knee. Launch count is one regardless of grid width, so the zero-copy launch-
-    overhead win (and a strict >= over the legacy per-bank kernel across all workloads) holds.
+    PCIe H2D gathers default to ``2 x 256`` with 4-way unrolled ``ld.global.L1::no_allocate``
+    loads, saturating the full PCIe link while minimizing SM occupancy/L1 contention against
+    concurrent decode compute. Wide NVLink-C2C (``blocks_per_bank=32``) and HBM D2D
+    (``blocks_per_bank=64``) gathers default to ``1024`` threads/CTA.
 
     ``dst_ptrs``/``src_ptrs``/``feat_bytes`` are int64 [num_banks] device tensors built
     once by the caller (the per-bank slot-cache base addr, host-source base addr, and
@@ -201,6 +204,10 @@ def fast_index_copy_multi_jit(
     """
     if _skip_fast_index_copy_enabled():
         return
+    if blocks_per_bank is None:
+        blocks_per_bank = default_blocks_per_bank(dst_ptrs.device)
+    if num_threads is None:
+        num_threads = default_num_threads_for_blocks(blocks_per_bank)
     module = _jit_fast_index_copy_multi_module(
         num_threads=num_threads, blocks_per_bank=blocks_per_bank
     )

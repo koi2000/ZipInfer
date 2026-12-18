@@ -216,15 +216,31 @@ class MTPProposer(Proposer):
 
     @classmethod
     def budget(cls, config) -> tuple[int, int]:
+        from freetoken.kvcache import resolve_pool_class
         from freetoken.kvcache.base import spec_kv_bytes_per_token
+        from freetoken.zip_config import unified_vmm_enabled
 
         draft_cls = cls._draft_class(config)
         relay_bytes = draft_cls.relay_width(config.model_config) * config.dtype.itemsize
         rows = config.max_running_req + 1
         # relay hidden and carry, and the verify hiddens
         fixed = rows * (config.speculative_num_steps + 3) * relay_bytes
-        groups = draft_cls.draft_config(with_resident_moe(config.model_config)).kv_cache_group_specs()
+        draft_cfg = draft_cls.draft_config(with_resident_moe(config.model_config))
+        groups = draft_cfg.kv_cache_group_specs()
         fmt = getattr(config, "kv_format", NONE)
+        # Under Unified CUDA VMM, a ZipQSA/ZipMHA draft pool runs in host_zip tier:
+        # main ZipKV4 lives in pinned host RAM, so GPU only pays ZipIdx + mRoPE (or fixed ov) + staging.
+        if unified_vmm_enabled() and fmt == NONE:
+            pool_cls = resolve_pool_class(draft_cfg)
+            if pool_cls.__name__ == "ZipQSAKVCache":
+                from freetoken.attention.qsa_zip_tiered import ZIPIDX_STRIDE, _ROPE_POS_BYTES
+
+                n_l = sum(g.num_layers for g in groups if not g.is_swa)
+                ps = max(1, int(getattr(config, "page_size", 64)))
+                per_tok = (n_l * ZIPIDX_STRIDE + ps - 1) // ps + (_ROPE_POS_BYTES if draft_cfg.model_is_mrope else 0)
+                return fixed + (32 << 20), per_tok
+            if pool_cls.__name__ == "ZipMHAKVCache":
+                return fixed + (64 << 20), 0
         return fixed, sum(spec_kv_bytes_per_token(group, config, fmt) for group in groups)
 
     def __init__(self, config, target_model) -> None:

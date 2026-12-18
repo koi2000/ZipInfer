@@ -70,6 +70,24 @@ __device__ __forceinline__ uint16_t zf_u8_exp_to_bf16u16(uint32_t p8, uint32_t e
     return static_cast<uint16_t>(((p8 & 0x80u) << 8) | (exp << 7) | (p8 & 0x7Fu));
 }
 
+// Zero-conflict SWAR bitplane spread + 2xBF16 packer (replaces ~140 scalar INT32 ALU ops/lane with ~25 ops!)
+__device__ __forceinline__ uint32_t zf_spread4(uint32_t x) {
+    x = (x | (x << 6)) & 0x0303u;
+    x = (x | (x << 3)) & 0x1111u;
+    return x;
+}
+
+__device__ __forceinline__ uint32_t zf_spread8(uint32_t x) {
+    x = (x | (x << 12)) & 0x000F000Fu;
+    x = (x | (x << 6)) & 0x03030303u;
+    x = (x | (x << 3)) & 0x11111111u;
+    return x;
+}
+
+__device__ __forceinline__ uint32_t zf_pack2_bf16(uint32_t p2, uint32_t e2) {
+    return ((p2 & 0x00800080u) << 8) | (e2 << 7) | (p2 & 0x007F007Fu);
+}
+
 __device__ __forceinline__ void unpack_bf16x8_to_f32(const uint4 v, float out[8]) {
     out[0] = __uint_as_float(v.x << 16);
     out[1] = __uint_as_float(v.x & 0xFFFF0000u);
@@ -3730,64 +3748,90 @@ __global__ void __launch_bounds__(256, 3) zf_tc_gemm_small_m_kernel(
             for (int nh = 0; nh < N_HALVES; ++nh) {
                 const int sw_row = nh * 8 + wid;
                 if (act[nh]) {
-                    uint32_t pp[ELEMS_PER_LANE];
-                    uint32_t e0, e1, e2;
                     if constexpr (ELEMS_PER_LANE == 8) {
                         const uint2 p8v = __ldcs(reinterpret_cast<const uint2*>(p_ptr[nh] + lg * 8));
-                        pp[0] =  p8v.x        & 0xFFu; pp[1] = (p8v.x >>  8) & 0xFFu;
-                        pp[2] = (p8v.x >> 16) & 0xFFu; pp[3] = (p8v.x >> 24) & 0xFFu;
-                        pp[4] =  p8v.y        & 0xFFu; pp[5] = (p8v.y >>  8) & 0xFFu;
-                        pp[6] = (p8v.y >> 16) & 0xFFu; pp[7] = (p8v.y >> 24) & 0xFFu;
-                        e0 = __ldcs(e_ptr[nh] + lg);
-                        e1 = __ldcs(e_ptr[nh] + PLANE_BYTES_BLK + lg);
-                        e2 = __ldcs(e_ptr[nh] + 2 * PLANE_BYTES_BLK + lg);
+                        const uint32_t e0 = __ldcs(e_ptr[nh] + lg);
+                        const uint32_t e1 = __ldcs(e_ptr[nh] + PLANE_BYTES_BLK + lg);
+                        const uint32_t e2 = __ldcs(e_ptr[nh] + 2 * PLANE_BYTES_BLK + lg);
+                        const uint32_t mask = e0 & e1 & e2;
+                        const uint32_t sel = zf_spread8(e0) | (zf_spread8(e1) << 1) | (zf_spread8(e2) << 2);
+                        uint32_t ex_lo = __byte_perm(lw0[nh], lw1[nh], sel);
+                        uint32_t ex_hi = __byte_perm(lw0[nh], lw1[nh], sel >> 16);
+                        int rank = esc_run[nh];
+                        if (__any_sync(0xFFFFFFFFu, mask != 0u)) {
+                            const int cnt = __popc(mask);
+                            int v = cnt;
+                            #pragma unroll
+                            for (int o = 1; o < 32; o <<= 1) {
+                                const int n_sh = __shfl_up_sync(0xFFFFFFFFu, v, o);
+                                if (lane >= o) v += n_sh;
+                            }
+                            rank = esc_run[nh] + (v - cnt);
+                            esc_run[nh] += __shfl_sync(0xFFFFFFFFu, v, 31);
+                            if (mask != 0u) {
+                                uint32_t m_lo = mask & 0xFu;
+                                while (m_lo) {
+                                    const int j = __ffs(m_lo) - 1;
+                                    m_lo &= (m_lo - 1u);
+                                    const uint32_t ex = __ldcs(w.esc + esb[nh] + rank);
+                                    ++rank;
+                                    const int sh_b = j * 8;
+                                    ex_lo = (ex_lo & ~(0xFFu << sh_b)) | (ex << sh_b);
+                                }
+                                uint32_t m_hi = mask >> 4;
+                                while (m_hi) {
+                                    const int j = __ffs(m_hi) - 1;
+                                    m_hi &= (m_hi - 1u);
+                                    const uint32_t ex = __ldcs(w.esc + esb[nh] + rank);
+                                    ++rank;
+                                    const int sh_b = j * 8;
+                                    ex_hi = (ex_hi & ~(0xFFu << sh_b)) | (ex << sh_b);
+                                }
+                            }
+                        }
+                        uint4 out_w;
+                        out_w.x = zf_pack2_bf16(__byte_perm(p8v.x, 0u, 0x4140u), __byte_perm(ex_lo, 0u, 0x4140u));
+                        out_w.y = zf_pack2_bf16(__byte_perm(p8v.x, 0u, 0x4342u), __byte_perm(ex_lo, 0u, 0x4342u));
+                        out_w.z = zf_pack2_bf16(__byte_perm(p8v.y, 0u, 0x4140u), __byte_perm(ex_hi, 0u, 0x4140u));
+                        out_w.w = zf_pack2_bf16(__byte_perm(p8v.y, 0u, 0x4342u), __byte_perm(ex_hi, 0u, 0x4342u));
+                        *reinterpret_cast<uint4*>(&s_w[sw_row][lane * 8]) = out_w;
                     } else {
                         const uint32_t p8v = __ldcs(reinterpret_cast<const uint32_t*>(p_ptr[nh] + lg * 4));
-                        pp[0] =  p8v        & 0xFFu; pp[1] = (p8v >>  8) & 0xFFu;
-                        pp[2] = (p8v >> 16) & 0xFFu; pp[3] = (p8v >> 24) & 0xFFu;
                         const int bidx = gg * 16 + (lane >> 1);
                         const int sh = (lane & 1) * 4;
-                        e0 = (__ldcs(e_ptr[nh] + bidx) >> sh) & 0xFu;
-                        e1 = (__ldcs(e_ptr[nh] + PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
-                        e2 = (__ldcs(e_ptr[nh] + 2 * PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
-                    }
-
-                    uint32_t code[ELEMS_PER_LANE];
-                    uint32_t mask = 0u;
-                    #pragma unroll
-                    for (int j = 0; j < ELEMS_PER_LANE; ++j) {
-                        const uint32_t c = ((e0 >> j) & 1u) | (((e1 >> j) & 1u) << 1) | (((e2 >> j) & 1u) << 2);
-                        code[j] = c;
-                        if (c == 7u) mask |= (1u << j);
-                    }
-
-                    int rank = esc_run[nh];
-                    if (__any_sync(0xFFFFFFFFu, mask != 0u)) {
-                        const int cnt = __popc(mask);
-                        int v = cnt;
-                        #pragma unroll
-                        for (int o = 1; o < 32; o <<= 1) {
-                            const int n_sh = __shfl_up_sync(0xFFFFFFFFu, v, o);
-                            if (lane >= o) v += n_sh;
+                        const uint32_t e0 = (__ldcs(e_ptr[nh] + bidx) >> sh) & 0xFu;
+                        const uint32_t e1 = (__ldcs(e_ptr[nh] + PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
+                        const uint32_t e2 = (__ldcs(e_ptr[nh] + 2 * PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
+                        const uint32_t mask = e0 & e1 & e2;
+                        const uint32_t sel = zf_spread4(e0) | (zf_spread4(e1) << 1) | (zf_spread4(e2) << 2);
+                        uint32_t ex4 = __byte_perm(lw0[nh], lw1[nh], sel);
+                        int rank = esc_run[nh];
+                        if (__any_sync(0xFFFFFFFFu, mask != 0u)) {
+                            const int cnt = __popc(mask);
+                            int v = cnt;
+                            #pragma unroll
+                            for (int o = 1; o < 32; o <<= 1) {
+                                const int n_sh = __shfl_up_sync(0xFFFFFFFFu, v, o);
+                                if (lane >= o) v += n_sh;
+                            }
+                            rank = esc_run[nh] + (v - cnt);
+                            esc_run[nh] += __shfl_sync(0xFFFFFFFFu, v, 31);
+                            if (mask != 0u) {
+                                uint32_t m_lo = mask;
+                                while (m_lo) {
+                                    const int j = __ffs(m_lo) - 1;
+                                    m_lo &= (m_lo - 1u);
+                                    const uint32_t ex = __ldcs(w.esc + esb[nh] + rank);
+                                    ++rank;
+                                    const int sh_b = j * 8;
+                                    ex4 = (ex4 & ~(0xFFu << sh_b)) | (ex << sh_b);
+                                }
+                            }
                         }
-                        rank = esc_run[nh] + (v - cnt);
-                        esc_run[nh] += __shfl_sync(0xFFFFFFFFu, v, 31);
-                    }
-
-                    uint16_t wb[ELEMS_PER_LANE];
-                    #pragma unroll
-                    for (int j = 0; j < ELEMS_PER_LANE; ++j) {
-                        uint32_t ex = __byte_perm(lw0[nh], lw1[nh], code[j]) & 0xFFu;
-                        if (mask & (1u << j)) {
-                            ex = __ldcs(w.esc + esb[nh] + rank);
-                            ++rank;
-                        }
-                        wb[j] = zf_u8_exp_to_bf16u16(pp[j], ex);
-                    }
-                    if constexpr (ELEMS_PER_LANE == 8) {
-                        *reinterpret_cast<uint4*>(&s_w[sw_row][lane * 8]) = *reinterpret_cast<const uint4*>(wb);
-                    } else {
-                        *reinterpret_cast<uint2*>(&s_w[sw_row][lane * 4]) = *reinterpret_cast<const uint2*>(wb);
+                        uint2 out_w;
+                        out_w.x = zf_pack2_bf16(__byte_perm(p8v, 0u, 0x4140u), __byte_perm(ex4, 0u, 0x4140u));
+                        out_w.y = zf_pack2_bf16(__byte_perm(p8v, 0u, 0x4342u), __byte_perm(ex4, 0u, 0x4342u));
+                        *reinterpret_cast<uint2*>(&s_w[sw_row][lane * 4]) = out_w;
                     }
                 } else {
                     if constexpr (ELEMS_PER_LANE == 8) {
@@ -4083,58 +4127,90 @@ __global__ void __launch_bounds__(256, 3) zf_tc_gemm_splitk4_kernel(
 
             if (act) {
                 const int lg = gg * 32 + lane;
-                uint32_t pp[ELEMS_PER_LANE];
-                uint32_t e0, e1, e2;
                 if constexpr (ELEMS_PER_LANE == 8) {
                     const uint2 p8v = __ldcs(reinterpret_cast<const uint2*>(p_ptr + lg * 8));
-                    pp[0] =  p8v.x        & 0xFFu; pp[1] = (p8v.x >>  8) & 0xFFu;
-                    pp[2] = (p8v.x >> 16) & 0xFFu; pp[3] = (p8v.x >> 24) & 0xFFu;
-                    pp[4] =  p8v.y        & 0xFFu; pp[5] = (p8v.y >>  8) & 0xFFu;
-                    pp[6] = (p8v.y >> 16) & 0xFFu; pp[7] = (p8v.y >> 24) & 0xFFu;
-                    e0 = __ldcs(e_ptr + lg);
-                    e1 = __ldcs(e_ptr + PLANE_BYTES_BLK + lg);
-                    e2 = __ldcs(e_ptr + 2 * PLANE_BYTES_BLK + lg);
+                    const uint32_t e0 = __ldcs(e_ptr + lg);
+                    const uint32_t e1 = __ldcs(e_ptr + PLANE_BYTES_BLK + lg);
+                    const uint32_t e2 = __ldcs(e_ptr + 2 * PLANE_BYTES_BLK + lg);
+                    const uint32_t mask = e0 & e1 & e2;
+                    const uint32_t sel = zf_spread8(e0) | (zf_spread8(e1) << 1) | (zf_spread8(e2) << 2);
+                    uint32_t ex_lo = __byte_perm(lw0, lw1, sel);
+                    uint32_t ex_hi = __byte_perm(lw0, lw1, sel >> 16);
+                    int rank = esc_run;
+                    if (__any_sync(0xFFFFFFFFu, mask != 0u)) {
+                        const int cnt = __popc(mask);
+                        int v = cnt;
+                        #pragma unroll
+                        for (int o = 1; o < 32; o <<= 1) {
+                            const int n_sh = __shfl_up_sync(0xFFFFFFFFu, v, o);
+                            if (lane >= o) v += n_sh;
+                        }
+                        rank = esc_run + (v - cnt);
+                        esc_run += __shfl_sync(0xFFFFFFFFu, v, 31);
+                        if (mask != 0u) {
+                            uint32_t m_lo = mask & 0xFu;
+                            while (m_lo) {
+                                const int j = __ffs(m_lo) - 1;
+                                m_lo &= (m_lo - 1u);
+                                const uint32_t ex = __ldcs(w.esc + esb + rank);
+                                ++rank;
+                                const int sh_b = j * 8;
+                                ex_lo = (ex_lo & ~(0xFFu << sh_b)) | (ex << sh_b);
+                            }
+                            uint32_t m_hi = mask >> 4;
+                            while (m_hi) {
+                                const int j = __ffs(m_hi) - 1;
+                                m_hi &= (m_hi - 1u);
+                                const uint32_t ex = __ldcs(w.esc + esb + rank);
+                                ++rank;
+                                const int sh_b = j * 8;
+                                ex_hi = (ex_hi & ~(0xFFu << sh_b)) | (ex << sh_b);
+                            }
+                        }
+                    }
+                    uint4 out_w;
+                    out_w.x = zf_pack2_bf16(__byte_perm(p8v.x, 0u, 0x4140u), __byte_perm(ex_lo, 0u, 0x4140u));
+                    out_w.y = zf_pack2_bf16(__byte_perm(p8v.x, 0u, 0x4342u), __byte_perm(ex_lo, 0u, 0x4342u));
+                    out_w.z = zf_pack2_bf16(__byte_perm(p8v.y, 0u, 0x4140u), __byte_perm(ex_hi, 0u, 0x4140u));
+                    out_w.w = zf_pack2_bf16(__byte_perm(p8v.y, 0u, 0x4342u), __byte_perm(ex_hi, 0u, 0x4342u));
+                    *reinterpret_cast<uint4*>(&s_w[wid][lane * 8]) = out_w;
                 } else {
                     const uint32_t p8v = __ldcs(reinterpret_cast<const uint32_t*>(p_ptr + lg * 4));
-                    pp[0] = p8v & 0xFFu; pp[1] = (p8v >> 8) & 0xFFu;
-                    pp[2] = (p8v >> 16) & 0xFFu; pp[3] = (p8v >> 24) & 0xFFu;
                     const int bidx = gg * 16 + (lane >> 1);
                     const int sh = (lane & 1) * 4;
-                    e0 = (__ldcs(e_ptr + bidx) >> sh) & 0xFu;
-                    e1 = (__ldcs(e_ptr + PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
-                    e2 = (__ldcs(e_ptr + 2 * PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
-                }
-                uint32_t code[ELEMS_PER_LANE];
-                uint32_t mask = 0u;
-                #pragma unroll
-                for (int j = 0; j < ELEMS_PER_LANE; ++j) {
-                    const uint32_t c = ((e0 >> j) & 1u) | (((e1 >> j) & 1u) << 1) | (((e2 >> j) & 1u) << 2);
-                    code[j] = c;
-                    if (c == 7u) mask |= (1u << j);
-                }
-                int rank = esc_run;
-                if (__any_sync(0xFFFFFFFFu, mask != 0u)) {
-                    const int cnt = __popc(mask);
-                    int v = cnt;
-                    #pragma unroll
-                    for (int o = 1; o < 32; o <<= 1) {
-                        const int n_sh = __shfl_up_sync(0xFFFFFFFFu, v, o);
-                        if (lane >= o) v += n_sh;
+                    const uint32_t e0 = (__ldcs(e_ptr + bidx) >> sh) & 0xFu;
+                    const uint32_t e1 = (__ldcs(e_ptr + PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
+                    const uint32_t e2 = (__ldcs(e_ptr + 2 * PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
+                    const uint32_t mask = e0 & e1 & e2;
+                    const uint32_t sel = zf_spread4(e0) | (zf_spread4(e1) << 1) | (zf_spread4(e2) << 2);
+                    uint32_t ex4 = __byte_perm(lw0, lw1, sel);
+                    int rank = esc_run;
+                    if (__any_sync(0xFFFFFFFFu, mask != 0u)) {
+                        const int cnt = __popc(mask);
+                        int v = cnt;
+                        #pragma unroll
+                        for (int o = 1; o < 32; o <<= 1) {
+                            const int n_sh = __shfl_up_sync(0xFFFFFFFFu, v, o);
+                            if (lane >= o) v += n_sh;
+                        }
+                        rank = esc_run + (v - cnt);
+                        esc_run += __shfl_sync(0xFFFFFFFFu, v, 31);
+                        if (mask != 0u) {
+                            uint32_t m_lo = mask;
+                            while (m_lo) {
+                                const int j = __ffs(m_lo) - 1;
+                                m_lo &= (m_lo - 1u);
+                                const uint32_t ex = __ldcs(w.esc + esb + rank);
+                                ++rank;
+                                const int sh_b = j * 8;
+                                ex4 = (ex4 & ~(0xFFu << sh_b)) | (ex << sh_b);
+                            }
+                        }
                     }
-                    rank = esc_run + (v - cnt);
-                    esc_run += __shfl_sync(0xFFFFFFFFu, v, 31);
-                }
-                uint16_t wb[ELEMS_PER_LANE];
-                #pragma unroll
-                for (int j = 0; j < ELEMS_PER_LANE; ++j) {
-                    uint32_t ex = __byte_perm(lw0, lw1, code[j]) & 0xFFu;
-                    if (mask & (1u << j)) { ex = __ldcs(w.esc + esb + rank); ++rank; }
-                    wb[j] = zf_u8_exp_to_bf16u16(pp[j], ex);
-                }
-                if constexpr (ELEMS_PER_LANE == 8) {
-                    *reinterpret_cast<uint4*>(&s_w[wid][lane * 8]) = *reinterpret_cast<const uint4*>(wb);
-                } else {
-                    *reinterpret_cast<uint2*>(&s_w[wid][lane * 4]) = *reinterpret_cast<const uint2*>(wb);
+                    uint2 out_w;
+                    out_w.x = zf_pack2_bf16(__byte_perm(p8v, 0u, 0x4140u), __byte_perm(ex4, 0u, 0x4140u));
+                    out_w.y = zf_pack2_bf16(__byte_perm(p8v, 0u, 0x4342u), __byte_perm(ex4, 0u, 0x4342u));
+                    *reinterpret_cast<uint2*>(&s_w[wid][lane * 4]) = out_w;
                 }
             } else {
                 if constexpr (ELEMS_PER_LANE == 8) {
@@ -4610,6 +4686,17 @@ __global__ void __launch_bounds__(128, 4) fp8_tc16_moe_gu_silu_kernel(
     const int64_t s_row_base = (int64_t)slot * se_stride + (int64_t)(global_r_warp >> 7) * sn_stride;
     const uint8_t* w_slot_base = w_gu + (int64_t)slot * (2LL * I) * K;
 
+    // Hoist per-thread FP8 weight addresses (2 x 16B per thread: r0 in [0..15] gate, r1 in [16..31] up)
+    const int r_loc0 = tid >> 3;          // 0..15 (gate)
+    const int c16    = (tid & 7) << 4;    // 0..112
+    const uint8_t* wp0 = w_slot_base + (int64_t)(i_base + r_loc0) * K + c16;
+    const uint8_t* wp1 = w_slot_base + (int64_t)(I + i_base + r_loc0) * K + c16;
+
+    // Prologue: prefetch kb = 0 FP8 weights
+    uint4 fp8_v0 = __ldcs(reinterpret_cast<const uint4*>(wp0));
+    uint4 fp8_v1 = __ldcs(reinterpret_cast<const uint4*>(wp1));
+    const int sw_base = wid * 8;
+
     for (int kb = 0; kb < n_kb; ++kb) {
         const int k_base = kb << 7;
         // 1. Load active token activations X[m, k_base..k_base+127]
@@ -4621,17 +4708,18 @@ __global__ void __launch_bounds__(128, 4) fp8_tc16_moe_gu_silu_kernel(
                     __ldg(reinterpret_cast<const uint4*>(X + (int64_t)m * K + k_base) + cv);
             }
         }
-        // 2. Coalesced 16B load of 32 weight rows x 128 FP8 bytes = 256 uint4s (2 per thread) -> BF16 SMEM ONCE!
-        #pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int idx = tid + it * 128;
-            const int r_loc = idx >> 3;        // 0..31
-            const int c16 = (idx & 7) << 4;    // 0..112
-            const int w_row = (r_loc < 16) ? (i_base + r_loc) : (I + i_base + (r_loc - 16));
-            const uint4 fp8_v = __ldcs(reinterpret_cast<const uint4*>(w_slot_base + (int64_t)w_row * K + k_base + c16));
-            unpack_fp8x16_to_bf16_smem(fp8_v, &s_w[r_loc][c16]);
-        }
+        // 2. Unpack prefetched FP8 -> BF16 SMEM
+        unpack_fp8x16_to_bf16_smem(fp8_v0, &s_w[r_loc0][c16]);
+        unpack_fp8x16_to_bf16_smem(fp8_v1, &s_w[16 + r_loc0][c16]);
         __syncthreads();
+
+        // Issue next kb+1 DRAM weight loads BEFORE Tensor Core MMA to hide long_scoreboard!
+        uint4 nxt_v0, nxt_v1;
+        if (kb + 1 < n_kb) {
+            const int nxt_k = (kb + 1) << 7;
+            nxt_v0 = __ldcs(reinterpret_cast<const uint4*>(wp0 + nxt_k));
+            nxt_v1 = __ldcs(reinterpret_cast<const uint4*>(wp1 + nxt_k));
+        }
 
         // 3. 8 SM89 Tensor Core m16n8k16 steps across k=0..127 reusing wb0/wb1 across M_TILES!
         float b_acc[M_TILES][4];
@@ -4639,7 +4727,6 @@ __global__ void __launch_bounds__(128, 4) fp8_tc16_moe_gu_silu_kernel(
         for (int mt = 0; mt < M_TILES; ++mt) {
             b_acc[mt][0] = 0.0f; b_acc[mt][1] = 0.0f; b_acc[mt][2] = 0.0f; b_acc[mt][3] = 0.0f;
         }
-        const int sw_base = wid * 8;
         #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const int k_off = ks << 4;
@@ -4663,6 +4750,8 @@ __global__ void __launch_bounds__(128, 4) fp8_tc16_moe_gu_silu_kernel(
             tot[mt][2] = fmaf(b_acc[mt][2], sc, tot[mt][2]);
             tot[mt][3] = fmaf(b_acc[mt][3], sc, tot[mt][3]);
         }
+        fp8_v0 = nxt_v0;
+        fp8_v1 = nxt_v1;
         __syncthreads();
     }
 
@@ -4753,6 +4842,15 @@ __global__ void __launch_bounds__(128, 4) fp8_tc16_moe_down_kernel(
     const int64_t s_row_base = (int64_t)slot * se_stride + (int64_t)(global_h_warp >> 7) * sn_stride;
     const uint8_t* w_slot_base = w_dn + (int64_t)slot * H * I;
 
+    const int r_loc0 = tid >> 3;
+    const int c16    = (tid & 7) << 4;
+    const uint8_t* wp0 = w_slot_base + (int64_t)(h_base + r_loc0) * I + c16;
+    const uint8_t* wp1 = w_slot_base + (int64_t)(h_base + 16 + r_loc0) * I + c16;
+
+    uint4 fp8_v0 = __ldcs(reinterpret_cast<const uint4*>(wp0));
+    uint4 fp8_v1 = __ldcs(reinterpret_cast<const uint4*>(wp1));
+    const int sw_base = wid * 8;
+
     for (int kb = 0; kb < n_kb; ++kb) {
         const int k_base = kb << 7;
         for (int idx = tid; idx < M * 16; idx += 128) {
@@ -4764,22 +4862,22 @@ __global__ void __launch_bounds__(128, 4) fp8_tc16_moe_down_kernel(
                     __ldg(reinterpret_cast<const uint4*>(ic2 + (int64_t)r * I + k_base) + cv);
             }
         }
-        #pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int idx = tid + it * 128;
-            const int r_loc = idx >> 3;
-            const int c16 = (idx & 7) << 4;
-            const uint4 fp8_v = __ldcs(reinterpret_cast<const uint4*>(w_slot_base + (int64_t)(h_base + r_loc) * I + k_base + c16));
-            unpack_fp8x16_to_bf16_smem(fp8_v, &s_w[r_loc][c16]);
-        }
+        unpack_fp8x16_to_bf16_smem(fp8_v0, &s_w[r_loc0][c16]);
+        unpack_fp8x16_to_bf16_smem(fp8_v1, &s_w[16 + r_loc0][c16]);
         __syncthreads();
+
+        uint4 nxt_v0, nxt_v1;
+        if (kb + 1 < n_kb) {
+            const int nxt_k = (kb + 1) << 7;
+            nxt_v0 = __ldcs(reinterpret_cast<const uint4*>(wp0 + nxt_k));
+            nxt_v1 = __ldcs(reinterpret_cast<const uint4*>(wp1 + nxt_k));
+        }
 
         float b_acc[M_TILES][4];
         #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
             b_acc[mt][0] = 0.0f; b_acc[mt][1] = 0.0f; b_acc[mt][2] = 0.0f; b_acc[mt][3] = 0.0f;
         }
-        const int sw_base = wid * 8;
         #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const int k_off = ks << 4;
@@ -4803,6 +4901,8 @@ __global__ void __launch_bounds__(128, 4) fp8_tc16_moe_down_kernel(
             tot[mt][2] = fmaf(b_acc[mt][2], sc, tot[mt][2]);
             tot[mt][3] = fmaf(b_acc[mt][3], sc, tot[mt][3]);
         }
+        fp8_v0 = nxt_v0;
+        fp8_v1 = nxt_v1;
         __syncthreads();
     }
 
@@ -4921,21 +5021,13 @@ __global__ void __launch_bounds__(256, 3) zip_bf16_tc16_moe_gu_silu_kernel(
         for (int nh = 0; nh < 2; ++nh) {
             const int sw_row = nh * 8 + wid;
             const uint2 p8v = __ldcs(reinterpret_cast<const uint2*>(p_ptr[nh] + lg * 8));
-            uint32_t pp[8];
-            pp[0] =  p8v.x        & 0xFFu; pp[1] = (p8v.x >>  8) & 0xFFu;
-            pp[2] = (p8v.x >> 16) & 0xFFu; pp[3] = (p8v.x >> 24) & 0xFFu;
-            pp[4] =  p8v.y        & 0xFFu; pp[5] = (p8v.y >>  8) & 0xFFu;
-            pp[6] = (p8v.y >> 16) & 0xFFu; pp[7] = (p8v.y >> 24) & 0xFFu;
             const uint32_t e0 = __ldcs(e_ptr[nh] + lg);
             const uint32_t e1 = __ldcs(e_ptr[nh] + PLANE_BYTES_BLK + lg);
             const uint32_t e2 = __ldcs(e_ptr[nh] + 2 * PLANE_BYTES_BLK + lg);
-            uint32_t code[8], mask = 0u;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uint32_t c = ((e0 >> j) & 1u) | (((e1 >> j) & 1u) << 1) | (((e2 >> j) & 1u) << 2);
-                code[j] = c;
-                if (c == 7u) mask |= (1u << j);
-            }
+            const uint32_t mask = e0 & e1 & e2;
+            const uint32_t sel = zf_spread8(e0) | (zf_spread8(e1) << 1) | (zf_spread8(e2) << 2);
+            uint32_t ex_lo = __byte_perm(lw0[nh], lw1[nh], sel);
+            uint32_t ex_hi = __byte_perm(lw0[nh], lw1[nh], sel >> 16);
             int rank = esc_run[nh];
             if (__any_sync(0xFFFFFFFFu, mask != 0u)) {
                 const int cnt = __popc(mask);
@@ -4947,15 +5039,33 @@ __global__ void __launch_bounds__(256, 3) zip_bf16_tc16_moe_gu_silu_kernel(
                 }
                 rank = esc_run[nh] + (v - cnt);
                 esc_run[nh] += __shfl_sync(0xFFFFFFFFu, v, 31);
+                if (mask != 0u) {
+                    uint32_t m_lo = mask & 0xFu;
+                    while (m_lo) {
+                        const int j = __ffs(m_lo) - 1;
+                        m_lo &= (m_lo - 1u);
+                        const uint32_t ex = __ldcs(w.esc + esb[nh] + rank);
+                        ++rank;
+                        const int sh_b = j * 8;
+                        ex_lo = (ex_lo & ~(0xFFu << sh_b)) | (ex << sh_b);
+                    }
+                    uint32_t m_hi = mask >> 4;
+                    while (m_hi) {
+                        const int j = __ffs(m_hi) - 1;
+                        m_hi &= (m_hi - 1u);
+                        const uint32_t ex = __ldcs(w.esc + esb[nh] + rank);
+                        ++rank;
+                        const int sh_b = j * 8;
+                        ex_hi = (ex_hi & ~(0xFFu << sh_b)) | (ex << sh_b);
+                    }
+                }
             }
-            uint16_t wb[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                uint32_t ex = __byte_perm(lw0[nh], lw1[nh], code[j]) & 0xFFu;
-                if (mask & (1u << j)) { ex = __ldcs(w.esc + esb[nh] + rank); ++rank; }
-                wb[j] = zf_u8_exp_to_bf16u16(pp[j], ex);
-            }
-            *reinterpret_cast<uint4*>(&s_w[sw_row][lane * ELEMS_PER_LANE]) = *reinterpret_cast<const uint4*>(wb);
+            uint4 out_w;
+            out_w.x = zf_pack2_bf16(__byte_perm(p8v.x, 0u, 0x4140u), __byte_perm(ex_lo, 0u, 0x4140u));
+            out_w.y = zf_pack2_bf16(__byte_perm(p8v.x, 0u, 0x4342u), __byte_perm(ex_lo, 0u, 0x4342u));
+            out_w.z = zf_pack2_bf16(__byte_perm(p8v.y, 0u, 0x4140u), __byte_perm(ex_hi, 0u, 0x4140u));
+            out_w.w = zf_pack2_bf16(__byte_perm(p8v.y, 0u, 0x4342u), __byte_perm(ex_hi, 0u, 0x4342u));
+            *reinterpret_cast<uint4*>(&s_w[sw_row][lane * ELEMS_PER_LANE]) = out_w;
         }
         __syncthreads();
 
@@ -5106,23 +5216,22 @@ __global__ void __launch_bounds__(256, 3) zip_bf16_tc16_moe_down_kernel(
             }
         }
         const int lg = gg * 32 + lane;
-        const int bidx = gg * 16 + (lane >> 1);
+        const int bbase = gg * 16;
         const int sh = (lane & 1) * 4;
         #pragma unroll
         for (int nh = 0; nh < 2; ++nh) {
             const int sw_row = nh * 8 + wid;
             const uint32_t p8v = __ldcs(reinterpret_cast<const uint32_t*>(p_ptr[nh] + lg * 4));
-            uint32_t pp[4] = {p8v & 0xFFu, (p8v >> 8) & 0xFFu, (p8v >> 16) & 0xFFu, (p8v >> 24) & 0xFFu};
-            const uint32_t e0 = (__ldcs(e_ptr[nh] + bidx) >> sh) & 0xFu;
-            const uint32_t e1 = (__ldcs(e_ptr[nh] + PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
-            const uint32_t e2 = (__ldcs(e_ptr[nh] + 2 * PLANE_BYTES_BLK + bidx) >> sh) & 0xFu;
-            uint32_t code[4], mask = 0u;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t c = ((e0 >> j) & 1u) | (((e1 >> j) & 1u) << 1) | (((e2 >> j) & 1u) << 2);
-                code[j] = c;
-                if (c == 7u) mask |= (1u << j);
-            }
+            // Coalesced 16-lane byte loads + warp shuffle cut bitplane LSU instructions in half!
+            const uint32_t eb0 = (lane < 16) ? __ldcs(e_ptr[nh] + bbase + lane) : 0u;
+            const uint32_t eb1 = (lane < 16) ? __ldcs(e_ptr[nh] + PLANE_BYTES_BLK + bbase + lane) : 0u;
+            const uint32_t eb2 = (lane < 16) ? __ldcs(e_ptr[nh] + 2 * PLANE_BYTES_BLK + bbase + lane) : 0u;
+            const uint32_t e0 = (__shfl_sync(0xFFFFFFFFu, eb0, lane >> 1) >> sh) & 0xFu;
+            const uint32_t e1 = (__shfl_sync(0xFFFFFFFFu, eb1, lane >> 1) >> sh) & 0xFu;
+            const uint32_t e2 = (__shfl_sync(0xFFFFFFFFu, eb2, lane >> 1) >> sh) & 0xFu;
+            const uint32_t mask = e0 & e1 & e2;
+            const uint32_t sel = zf_spread4(e0) | (zf_spread4(e1) << 1) | (zf_spread4(e2) << 2);
+            uint32_t ex4 = __byte_perm(lw0[nh], lw1[nh], sel);
             int rank = esc_run[nh];
             if (__any_sync(0xFFFFFFFFu, mask != 0u)) {
                 const int cnt = __popc(mask);
@@ -5134,15 +5243,22 @@ __global__ void __launch_bounds__(256, 3) zip_bf16_tc16_moe_down_kernel(
                 }
                 rank = esc_run[nh] + (v - cnt);
                 esc_run[nh] += __shfl_sync(0xFFFFFFFFu, v, 31);
+                if (mask != 0u) {
+                    uint32_t m_lo = mask;
+                    while (m_lo) {
+                        const int j = __ffs(m_lo) - 1;
+                        m_lo &= (m_lo - 1u);
+                        const uint32_t ex = __ldcs(w.esc + esb[nh] + rank);
+                        ++rank;
+                        const int sh_b = j * 8;
+                        ex4 = (ex4 & ~(0xFFu << sh_b)) | (ex << sh_b);
+                    }
+                }
             }
-            uint16_t wb[4];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint32_t ex = __byte_perm(lw0[nh], lw1[nh], code[j]) & 0xFFu;
-                if (mask & (1u << j)) { ex = __ldcs(w.esc + esb[nh] + rank); ++rank; }
-                wb[j] = zf_u8_exp_to_bf16u16(pp[j], ex);
-            }
-            *reinterpret_cast<uint2*>(&s_w[sw_row][lane * 4]) = *reinterpret_cast<const uint2*>(wb);
+            uint2 out_w;
+            out_w.x = zf_pack2_bf16(__byte_perm(p8v, 0u, 0x4140u), __byte_perm(ex4, 0u, 0x4140u));
+            out_w.y = zf_pack2_bf16(__byte_perm(p8v, 0u, 0x4342u), __byte_perm(ex4, 0u, 0x4342u));
+            *reinterpret_cast<uint2*>(&s_w[sw_row][lane * 4]) = out_w;
         }
         __syncthreads();
 

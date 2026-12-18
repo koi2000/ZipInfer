@@ -11,11 +11,11 @@ radix snapshot (`fla.track_dst is None`) is required:
 """
 from __future__ import annotations
 
-import os
-import tempfile
 from pathlib import Path
 
 import torch
+
+from freetoken.kernel._jit import load_cuda_ext
 
 _EXT = None
 
@@ -24,35 +24,14 @@ def load_gdn_horizon_ext(device: torch.device | int | None = None):
     global _EXT
     if _EXT is not None:
         return _EXT
-    from freetoken.kernel.zipmp import ensure_torch_cuda_home
-
-    ensure_torch_cuda_home()
-    from torch.utils.cpp_extension import load
-
     csrc = Path(__file__).resolve().parent / "csrc" / "zipgdn" / "gdn_horizon_sm89.cu"
-    base_ext = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(
-        os.path.expanduser("~"), ".cache", "freetoken", "torch_extensions"
-    )
-    dev_idx = (
-        device.index
-        if isinstance(device, torch.device)
-        else (device if isinstance(device, int) else torch.cuda.current_device())
-    )
-    major, minor = torch.cuda.get_device_capability(dev_idx if dev_idx is not None else 0)
-    build_dir = Path(base_ext) / f"zipgdn_horizon_sm{major}{minor}_v2"
-    try:
-        build_dir.mkdir(parents=True, exist_ok=True)
-        if not os.access(build_dir, os.W_OK):
-            raise PermissionError("read-only build_dir")
-    except OSError:
-        build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / f"zipgdn_horizon_sm{major}{minor}_v2"
-        build_dir.mkdir(parents=True, exist_ok=True)
-    _EXT = load(
+    _EXT = load_cuda_ext(
         name="zipgdn_horizon_sm89_v2_ext",
-        sources=[str(csrc)],
-        build_directory=str(build_dir),
-        extra_cuda_cflags=["-O3", f"-arch=sm_{major}{minor}", "-lineinfo"],
-        verbose=False,
+        sources=[csrc],
+        build_subdir="zipgdn_horizon_sm{sm}_v2",
+        device=device,
+        fast_math=False,
+        lineinfo=True,
     )
     return _EXT
 

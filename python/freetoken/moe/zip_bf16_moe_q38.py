@@ -34,7 +34,6 @@ from pathlib import Path
 import numpy as np
 import safetensors
 import torch
-import torch.nn.functional as F
 
 from freetoken.models.qwen4_exp.zip_mega_q38 import load_zip_mega_ext
 from freetoken.moe.expert_banks import ExpertBanks
@@ -43,7 +42,6 @@ from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
 
-_DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "freetoken", "zf_bf16_cache")
 # Generous lossless fixed strides (~4.4% escape cap on top of 2.8% Qwen3.8 BF16 mean -> 1.40x lossless!)
 _DEFAULT_GU_STRIDE = 4_685_824   # 4.469 MiB (vs 6.250 MiB raw = 1.399x)
 _DEFAULT_DN_STRIDE = 2_359_296   # 2.250 MiB (vs 3.125 MiB raw = 1.389x)
@@ -155,7 +153,8 @@ def _open_safetensors_raw_cpu_mmap(
 ) -> dict[str, list[torch.Tensor]]:
     """Zero-copy read-only mmap directly into BF16 safetensors shards for Hybrid CPU misses (0 extra disk, 0 pinned RAM!)."""
     idx_path = os.path.join(model_path, "model.safetensors.index.json")
-    wmap = json.load(open(idx_path, encoding="utf-8"))["weight_map"]
+    with open(idx_path, encoding="utf-8") as f:
+        wmap = json.load(f)["weight_map"]
     gu_mm: list[torch.Tensor] = []
     dn_mm: list[torch.Tensor] = []
     for lid in range(num_layers):
@@ -271,7 +270,8 @@ def build_or_load_zip_bf16_banks_direct(
     if in_memory_only:
         ext = load_zip_mega_ext()
         idx_path = os.path.join(model_path, "model.safetensors.index.json")
-        wmap = json.load(open(idx_path, encoding="utf-8"))["weight_map"]
+        with open(idx_path, encoding="utf-8") as f:
+            wmap = json.load(f)["weight_map"]
         comp_gib = num_layers * num_experts * (gu_stride + dn_stride) / (2**30)
         logger.info_rank0(
             f"ZipFloat-Primary BF16 In-Memory Stream: encoding {num_layers}x{num_experts} experts directly "
@@ -468,217 +468,6 @@ def build_or_load_zip_bf16_banks_direct(
         kernel=None,
         layout=None,
         layer_tags=None,
-    )
-    return zip_banks, raw_for_cpu
-
-
-def _open_raw_cpu_mmap(raw_dir: Path, num_layers: int, num_experts: int) -> dict[str, list[torch.Tensor]]:
-    """Open read-only copy-on-write mmap BF16 views for CPU hybrid misses (0 pinned RAM overhead!)."""
-    gu_mm: list[torch.Tensor] = []
-    dn_mm: list[torch.Tensor] = []
-    for lid in range(num_layers):
-        g_arr = np.memmap(raw_dir / f"layer_{lid:02d}_gu.bin", dtype=np.uint16, mode="c", shape=(num_experts, 1280, 2560))
-        d_arr = np.memmap(raw_dir / f"layer_{lid:02d}_dn.bin", dtype=np.uint16, mode="c", shape=(num_experts, 2560, 640))
-        gu_mm.append(torch.from_numpy(g_arr).view(torch.bfloat16))
-        dn_mm.append(torch.from_numpy(d_arr).view(torch.bfloat16))
-    return {"gate_up": gu_mm, "down": dn_mm}
-
-
-def _materialize_raw_cpu_mmap(
-    cdir: Path,
-    raw_gu_list: list[torch.Tensor],
-    raw_dn_list: list[torch.Tensor],
-    num_layers: int,
-    num_experts: int,
-) -> dict[str, list[torch.Tensor]]:
-    """Persist raw BF16 experts to NVMe mmap files and free pinned host copies so peak RAM stays <=242 GiB."""
-    raw_dir = cdir / "raw_cpu"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    raw_ok = all(
-        (raw_dir / f"layer_{lid:02d}_gu.bin").exists() and (raw_dir / f"layer_{lid:02d}_dn.bin").exists()
-        for lid in range(num_layers)
-    )
-    if not raw_ok:
-        logger.info_rank0(f"ZipFloat-Primary BF16 Hybrid: writing mmap CPU expert cache -> {raw_dir}...")
-        def _dump(lid: int) -> None:
-            g = raw_gu_list[lid]
-            d = raw_dn_list[lid]
-            with open(raw_dir / f"layer_{lid:02d}_gu.bin", "wb") as f:
-                f.write(memoryview(g.contiguous().view(torch.uint16).numpy()))
-            with open(raw_dir / f"layer_{lid:02d}_dn.bin", "wb") as f:
-                f.write(memoryview(d.contiguous().view(torch.uint16).numpy()))
-            raw_gu_list[lid] = None  # type: ignore[call-overload]
-            raw_dn_list[lid] = None  # type: ignore[call-overload]
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            list(ex.map(_dump, range(num_layers)))
-    else:
-        raw_gu_list.clear()
-        raw_dn_list.clear()
-    gc.collect()
-    return _open_raw_cpu_mmap(raw_dir, num_layers, num_experts)
-
-
-def build_or_load_zip_bf16_banks(
-    raw_banks: ExpertBanks,
-    model_path: str,
-    device: torch.device,
-    keep_raw_for_cpu: bool = False,
-) -> tuple[ExpertBanks, dict[str, list[torch.Tensor]] | None]:
-    """Convert raw BF16 ``ExpertBanks`` (``gate_up``, ``down``) to 2-Blob ZipFloat-Primary pinned banks.
-
-    Caches encoded layer files under ``FREETOKEN_Q38_ZIP_BF16_CACHE_DIR`` so repeated runs load in ~20s.
-    In Hybrid mode (``keep_raw_for_cpu=True``), backs CPU raw experts via NVMe mmap so pinned RAM stays
-    only ~162 GiB (instead of 242+162 = 404 GiB), while Linux page cache keeps hot CPU experts in RAM.
-    Returns ``(zip_banks, raw_sources_for_cpu_or_None)``.
-    """
-    assert raw_banks.quant_format == "bf16", f"Expected bf16 banks, got {raw_banks.quant_format}"
-    raw_gu_list = raw_banks.sources["gate_up"]
-    raw_dn_list = raw_banks.sources["down"]
-    num_layers = len(raw_gu_list)
-    num_experts = int(raw_gu_list[0].shape[0])
-    assert tuple(raw_gu_list[0].shape[1:]) == (1280, 2560), f"Unexpected GU shape {raw_gu_list[0].shape}"
-    assert tuple(raw_dn_list[0].shape[1:]) == (2560, 640), f"Unexpected DN shape {raw_dn_list[0].shape}"
-
-    cdir = _cache_dir(model_path)
-    meta_path = cdir / "meta.json"
-    t0 = time.perf_counter()
-
-    gu_stride = _DEFAULT_GU_STRIDE
-    dn_stride = _DEFAULT_DN_STRIDE
-    cache_valid = False
-    if meta_path.exists():
-        try:
-            meta = json.loads(meta_path.read_text())
-            if (
-                meta.get("num_layers") == num_layers
-                and meta.get("num_experts") == num_experts
-                and all((cdir / f"layer_{l:02d}_gu.bin").exists() and (cdir / f"layer_{l:02d}_dn.bin").exists()
-                        for l in range(num_layers))
-            ):
-                gu_stride = int(meta["gu_stride"])
-                dn_stride = int(meta["dn_stride"])
-                cache_valid = True
-        except Exception:
-            cache_valid = False
-
-    zf_gu_layers: list[torch.Tensor] = [None] * num_layers  # type: ignore[list-item]
-    zf_dn_layers: list[torch.Tensor] = [None] * num_layers  # type: ignore[list-item]
-    raw_for_cpu: dict[str, list[torch.Tensor]] | None = None
-
-    if cache_valid:
-        logger.info_rank0(
-            f"ZipFloat-Primary BF16 MoE: loading cached 2-blob banks from {cdir} "
-            f"(gu={gu_stride/2**20:.3f} MiB, dn={dn_stride/2**20:.3f} MiB)..."
-        )
-        if keep_raw_for_cpu:
-            raw_for_cpu = _materialize_raw_cpu_mmap(cdir, raw_gu_list, raw_dn_list, num_layers, num_experts)
-        else:
-            raw_gu_list.clear()
-            raw_dn_list.clear()
-            gc.collect()
-
-        def _read_layer(lid: int) -> None:
-            g_t = _alloc_pinned_layer(num_experts, gu_stride)
-            d_t = _alloc_pinned_layer(num_experts, dn_stride)
-            with open(cdir / f"layer_{lid:02d}_gu.bin", "rb") as f:
-                f.readinto(memoryview(g_t.numpy()))
-            with open(cdir / f"layer_{lid:02d}_dn.bin", "rb") as f:
-                f.readinto(memoryview(d_t.numpy()))
-            zf_gu_layers[lid] = g_t
-            zf_dn_layers[lid] = d_t
-
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            list(ex.map(_read_layer, range(num_layers)))
-    else:
-        ext = load_zip_mega_ext()
-        logger.info_rank0(
-            f"ZipFloat-Primary BF16 MoE: encoding {num_layers}x{num_experts} experts on GPU -> {cdir}..."
-        )
-        raw_dir = cdir / "raw_cpu"
-        if keep_raw_for_cpu:
-            raw_dir.mkdir(parents=True, exist_ok=True)
-        # GPU staging for 1 expert at a time (only 15 MiB!)
-        gpu_gu_in = torch.empty((1280, 2560), dtype=torch.bfloat16, device=device)
-        gpu_dn_in = torch.empty((2560, 640), dtype=torch.bfloat16, device=device)
-        gpu_gu_blob = torch.empty((gu_stride,), dtype=torch.uint8, device=device)
-        gpu_dn_blob = torch.empty((dn_stride,), dtype=torch.uint8, device=device)
-        max_gu_used = 0
-        max_dn_used = 0
-
-        for lid in range(num_layers):
-            g_raw = raw_gu_list[lid]
-            d_raw = raw_dn_list[lid]
-            g_host = _alloc_pinned_layer(num_experts, gu_stride)
-            d_host = _alloc_pinned_layer(num_experts, dn_stride)
-            for e in range(num_experts):
-                gpu_gu_in.copy_(g_raw[e], non_blocking=False)
-                gpu_gu_blob.zero_()
-                u_g = _pack_expert_to_blob(ext, gpu_gu_in, True, gpu_gu_blob)
-                if u_g > max_gu_used:
-                    max_gu_used = u_g
-                g_host[e].copy_(gpu_gu_blob, non_blocking=False)
-
-                gpu_dn_in.copy_(d_raw[e], non_blocking=False)
-                gpu_dn_blob.zero_()
-                u_d = _pack_expert_to_blob(ext, gpu_dn_in, False, gpu_dn_blob)
-                if u_d > max_dn_used:
-                    max_dn_used = u_d
-                d_host[e].copy_(gpu_dn_blob, non_blocking=False)
-
-            # Persist compressed layer (and raw layer if hybrid) to local cache dir
-            with open(cdir / f"layer_{lid:02d}_gu.bin", "wb") as f:
-                f.write(memoryview(g_host.numpy()))
-            with open(cdir / f"layer_{lid:02d}_dn.bin", "wb") as f:
-                f.write(memoryview(d_host.numpy()))
-            if keep_raw_for_cpu:
-                with open(raw_dir / f"layer_{lid:02d}_gu.bin", "wb") as f:
-                    f.write(memoryview(g_raw.contiguous().view(torch.uint16).numpy()))
-                with open(raw_dir / f"layer_{lid:02d}_dn.bin", "wb") as f:
-                    f.write(memoryview(d_raw.contiguous().view(torch.uint16).numpy()))
-
-            zf_gu_layers[lid] = g_host
-            zf_dn_layers[lid] = d_host
-            raw_gu_list[lid] = None  # type: ignore[call-overload]
-            raw_dn_list[lid] = None  # type: ignore[call-overload]
-            if (lid + 1) % 8 == 0 or lid == num_layers - 1:
-                logger.info_rank0(
-                    f"  ZipFloat BF16 encoded {lid + 1}/{num_layers} layers in {time.perf_counter() - t0:.1f}s "
-                    f"(max_gu={max_gu_used/2**20:.3f}/{gu_stride/2**20:.3f} MiB, "
-                    f"max_dn={max_dn_used/2**20:.3f}/{dn_stride/2**20:.3f} MiB)"
-                )
-
-        meta_path.write_text(json.dumps({
-            "num_layers": num_layers,
-            "num_experts": num_experts,
-            "gu_stride": gu_stride,
-            "dn_stride": dn_stride,
-            "max_gu_used": max_gu_used,
-            "max_dn_used": max_dn_used,
-        }, indent=2))
-        del gpu_gu_in, gpu_dn_in, gpu_gu_blob, gpu_dn_blob
-        gc.collect()
-        torch.cuda.empty_cache()
-        if keep_raw_for_cpu:
-            raw_for_cpu = _open_raw_cpu_mmap(raw_dir, num_layers, num_experts)
-
-    raw_bytes_tot = num_layers * num_experts * (1280 * 2560 + 2560 * 640) * 2
-    comp_bytes_tot = num_layers * num_experts * (gu_stride + dn_stride)
-    logger.info_rank0(
-        f"ZipFloat-Primary BF16 MoE ready in {time.perf_counter() - t0:.1f}s: "
-        f"{raw_bytes_tot/2**30:.1f} -> {comp_bytes_tot/2**30:.1f} GiB "
-        f"({raw_bytes_tot/comp_bytes_tot:.3f}x lossless, +{(raw_bytes_tot/comp_bytes_tot - 1)*100:.1f}% GPU slots!)"
-    )
-
-    zip_banks = ExpertBanks(
-        quant_format="bf16",
-        sources={"gate_up": zf_gu_layers, "down": zf_dn_layers},
-        gate_up_alpha=None,
-        down_alpha=None,
-        layer_residency=raw_banks.layer_residency,
-        kind=raw_banks.kind,
-        kernel=raw_banks.kernel,
-        layout=raw_banks.layout,
-        layer_tags=raw_banks.layer_tags,
     )
     return zip_banks, raw_for_cpu
 
@@ -1005,10 +794,10 @@ def run_zipscale_bf16_blob_prefill(
     batch_experts: int = 32,
 ) -> torch.Tensor:
     """Two-Regime Adaptive ZipFloat-2-Blob Grouped MoE Prefill (SM86/SM89/SM120):
-      - Regime 1 (m_avg <= 144, T = 16..4608 on Qwen4/Q3.6 & T = 16..7372 on Flash-Next):
+      - Regime 1 (m_avg <= 288, covering M=16..9K on Qwen4 and M=16..14K on Flash-Next):
           Single-Stage Zero-Pass0 Register-Fused ZipFloat-2-Blob -> BF16 TC (0 B weight scratch,
           0-bit lossless weight decode into BF16 MMA).
-      - Regime 2 (m_avg > 144, T >= 8K / SuperBatch 16K):
+      - Regime 2 (m_avg > 288, e.g. SuperBatch 16K+ tokens/layer):
           Two-Stage Pipelined ZipScale-FP16 330-TF Grouped MoE (0-bit lossless weight storage +
           near-lossless exponent-anchored FP16 TC compute with K_chunk=512 FP32 accumulation).
     """
@@ -1268,17 +1057,17 @@ def run_zip_bf16_blob_prefill(
                 cache, hidden_states, topk_weights, topk_ids, gu_blobs, dn_blobs,
                 num_experts=num_experts, batch_experts=be,
             )
-        if cmode in ("dualspw_g256", "zipmp", "zipmp4", "4pipe") and T >= 2048:
+        if cmode in ("dualspw", "dualspw_g256", "zipmp", "zipmp4", "4pipe") and T >= 2048:
             free_b, _ = torch.cuda.mem_get_info(hidden_states.device)
             mp_be = 32 if free_b >= (1800 << 20) else 16
             return run_zipmp_bf16_blob_prefill(
                 cache, hidden_states, topk_weights, topk_ids, gu_blobs, dn_blobs,
                 num_experts=num_experts, batch_experts=mp_be,
             )
-        if cmode not in ("bf16", "exact", "zipdet", "dualspw_g256", "zipmp", "zipmp4", "4pipe"):
+        if cmode not in ("bf16", "exact", "zipdet", "dualspw", "dualspw_g256", "zipmp", "zipmp4", "4pipe"):
             raise ValueError(
                 f"Unsupported MoE prefill compute mode {cmode!r} "
-                "(expected 'zipscale', 'dualspw_g256', 'bf16', 'exact', or 'zipdet')"
+                "(expected 'zipscale', 'dualspw', 'dualspw_g256', 'bf16', 'exact', or 'zipdet')"
             )
     from freetoken.moe.fused import fused_experts_impl
 

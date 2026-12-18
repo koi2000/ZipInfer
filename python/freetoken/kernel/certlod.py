@@ -10,43 +10,27 @@ standalone verified library module (`CertLODLMHead`), not auto-wired into the de
 """
 from __future__ import annotations
 
-import os
-import shutil
 from pathlib import Path
-from typing import Any
 
 import torch
 
+from freetoken.kernel._jit import load_cuda_ext
+
 _EXT = None
-
-
-def _ensure_nvcc_on_path() -> None:
-    from freetoken.kernel.zipmp import ensure_torch_cuda_home
-
-    ensure_torch_cuda_home()
 
 
 def load_certlod_ext(device: torch.device | int | None = None):
     global _EXT
     if _EXT is not None:
         return _EXT
-    from torch.utils.cpp_extension import load
-
     csrc = Path(__file__).resolve().parent / "csrc" / "zipcert" / "zipcert_kernels.cu"
-    base_ext = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(
-        os.path.expanduser("~"), ".cache", "freetoken", "torch_extensions"
-    )
-    dev_idx = device.index if isinstance(device, torch.device) else (device if isinstance(device, int) else torch.cuda.current_device())
-    major, minor = torch.cuda.get_device_capability(dev_idx if dev_idx is not None else 0)
-    build_dir = Path(base_ext) / f"zipcert_sm{major}{minor}_v4"
-    build_dir.mkdir(parents=True, exist_ok=True)
-    _ensure_nvcc_on_path()
-    _EXT = load(
+    _EXT = load_cuda_ext(
         name="zipcert_kernels_v4_ext",
-        sources=[str(csrc)],
-        build_directory=str(build_dir),
-        extra_cuda_cflags=["-O3", f"-arch=sm_{major}{minor}"],
-        verbose=False,
+        sources=[csrc],
+        build_subdir="zipcert_sm{sm}_v4",
+        device=device,
+        fast_math=False,
+        lineinfo=False,
     )
     return _EXT
 

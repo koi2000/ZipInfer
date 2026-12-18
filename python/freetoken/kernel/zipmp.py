@@ -1,7 +1,7 @@
 """ZipMP: Unified Lossless ZipFloat + Multi-Precision (INT8 + INT4) + Dual-Weight 2:4 Sparse TC
-Prefill Engine & CUDA 13.2 Green Context Single-GPU PD Partitioner for FreeToken-Zip.
+Prefill Engine & CUDA 13.2 Green Context Single-GPU PD Partitioner for ZipInfer.
 
-Opt-in via environment variables (default OFF; zero overhead on baseline):
+Controlled via ``ZIPINFER_MODE=auto`` or explicit environment overrides:
   - ``FREETOKEN_ZIPMP=1``             : Enable ZipMP multi-precision sparse TC prefill for BF16 & ZipFloat linears
   - ``FREETOKEN_ZIPMP_MODE=dualspw``  : ``dualspw`` (2:4 SpINT4 Per-Row, fastest ~1.5-1.9x)
                                         ``dualspw_g256`` (2:4 SpINT4 G=256 + 1% peel, near-identical BF16)
@@ -12,9 +12,7 @@ Opt-in via environment variables (default OFF; zero overhead on baseline):
 """
 from __future__ import annotations
 
-import glob
 import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,44 +20,14 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from freetoken.kernel._jit import ensure_torch_cuda_home, load_cuda_ext
 from freetoken.utils.logger import init_logger
 
 logger = init_logger(__name__)
 
-_TRUE = {"1", "true", "yes", "on"}
+_TRUE = frozenset({"1", "true", "yes", "on"})
 _VALID_MODES = frozenset({"zipscale", "dualspw", "dualspw_g256", "exact", "zipdet", "msd_w8a16", "bf16"})
 _EXT = None
-
-
-def _resolve_cuda_home() -> str | None:
-    env_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
-    if env_home and os.path.isdir(os.path.join(env_home, "bin")):
-        return env_home
-    t_cuda = getattr(torch.version, "cuda", None) or ""
-    major = t_cuda.split(".")[0] if t_cuda else ""
-    if major:
-        for cand in sorted(glob.glob(f"/usr/local/cuda-{major}.*"), reverse=True):
-            if os.path.isdir(os.path.join(cand, "bin")):
-                return cand
-    if os.path.isdir("/usr/local/cuda/bin"):
-        return "/usr/local/cuda"
-    return None
-
-
-def ensure_torch_cuda_home() -> str | None:
-    """Ensure both process env AND torch.utils.cpp_extension.CUDA_HOME match torch.version.cuda."""
-    import sys as _sys
-
-    cuda_home = _resolve_cuda_home()
-    if cuda_home:
-        os.environ.setdefault("CUDA_HOME", cuda_home)
-        cuda_bin = os.path.join(cuda_home, "bin")
-        if cuda_bin not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = cuda_bin + ":" + os.environ.get("PATH", "")
-        cpp_ext = _sys.modules.get("torch.utils.cpp_extension")
-        if cpp_ext is not None:
-            cpp_ext.CUDA_HOME = cuda_home
-    return cuda_home
 
 
 def zipmp_enabled() -> bool:
@@ -102,38 +70,20 @@ def zf_tc_small_m_supported(k: int, blk: int) -> bool:
     return (int(k), int(blk)) in _ZF_TC_SMALL_M_KB
 
 
-def load_zipmp_ext():
+def load_zipmp_ext(device: torch.device | int | None = None):
     global _EXT
     if _EXT is not None:
         return _EXT
-    cuda_home = ensure_torch_cuda_home()
-    from torch.utils.cpp_extension import load
-
     csrc = Path(__file__).resolve().parent / "csrc" / "zipmp" / "zipmp_sm89.cu"
-    base_ext = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(
-        os.path.expanduser("~"), ".cache", "freetoken", "torch_extensions"
-    )
-    build_dir = Path(base_ext) / "zipmp_sm89_v11"
-    try:
-        build_dir.mkdir(parents=True, exist_ok=True)
-        if not os.access(build_dir, os.W_OK):
-            raise PermissionError("read-only build_dir")
-    except OSError:
-        build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / "zipmp_sm89_v11"
-        build_dir.mkdir(parents=True, exist_ok=True)
-    inc_paths = []
-    if cuda_home:
-        cuda_inc = os.path.join(cuda_home, "include")
-        if os.path.isdir(cuda_inc):
-            inc_paths.append(cuda_inc)
-    _EXT = load(
-        name="zipmp_sm89_v11_ext",
-        sources=[str(csrc)],
-        build_directory=str(build_dir),
-        extra_include_paths=inc_paths,
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_89", "-lineinfo"],
+    _EXT = load_cuda_ext(
+        name="zipmp_sm{sm}_v11_ext",
+        sources=[csrc],
+        build_subdir="zipmp_sm{sm}_v11",
+        device=device,
+        fast_math=True,
+        lineinfo=True,
+        include_cuda_home=True,
         extra_ldflags=["-lcuda"],
-        verbose=False,
     )
     return _EXT
 
@@ -204,20 +154,6 @@ def transcode_zf_to_zipmp(zf: list[torch.Tensor], N: int, K: int, blk: int) -> Z
         shape=(N, K),
         raw_bf16=None,
     )
-
-
-def _gather_w_cols_from_packed(pw: ZipMPPackedWeight, idx: torch.Tensor) -> torch.Tensor:
-    """Gather K_out columns of W (N x K_out BF16) for exact 1-2% outlier peel!
-    Uses raw_bf16 when resident, or reconstructs from W_hi8 * sW (ZERO duplicate BF16 VRAM!)."""
-    if pw.raw_bf16 is not None:
-        return pw.raw_bf16.index_select(1, idx)
-    # Reconstruct exact columns directly from W_hi8 * sW (0.004 ms for 1-2% cols, ZERO BF16 copy!)
-    w8_sub = pw.W_hi8.index_select(1, idx).float()
-    if pw.group_size == 0:
-        return (w8_sub * pw.sW).to(torch.bfloat16)
-    g_idx = idx // pw.group_size
-    s_sub = pw.sW.index_select(1, g_idx)
-    return (w8_sub * s_sub).to(torch.bfloat16)
 
 
 def zipmp_linear_packed(

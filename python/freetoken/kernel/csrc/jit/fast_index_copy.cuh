@@ -490,6 +490,27 @@ struct MultiIndexCopyParams {
     int num_banks;
 };
 
+__device__ __forceinline__ uint4 _fast_copy_ld_v4_noalloc(const uint4* ptr) {
+    uint4 v;
+#if !FREETOKEN_USE_ROCM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L1::no_allocate.v4.b32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+#else
+    v = *ptr;
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void _fast_copy_st_v4_wb(uint4* ptr, uint4 v) {
+#if !FREETOKEN_USE_ROCM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.wb.v4.b32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *ptr = v;
+#endif
+}
+
 template <typename IdType, std::size_t kNumThreads, std::size_t kBlocksPerBank>
 __global__ __launch_bounds__(kNumThreads) void fast_index_copy_multi(
     const __grid_constant__ MultiIndexCopyParams p
@@ -510,23 +531,103 @@ __global__ __launch_bounds__(kNumThreads) void fast_index_copy_multi(
     if (b >= p.num_banks) {
         return;
     }
-    const int blk = static_cast<int>(blockIdx.x % kBlocksPerBank);
-    const auto* src = reinterpret_cast<const uint8_t*>(p.src_ptrs[b]);
-    auto* dst = reinterpret_cast<uint8_t*>(p.dst_ptrs[b]);
-    const int64_t feat = p.feat_bytes[b];
     const int64_t n = p.valid_length ? p.valid_length[0] : p.length;
+    if (n <= 0) {
+        return;
+    }
+    const int blk = static_cast<int>(blockIdx.x % kBlocksPerBank);
+    const int64_t feat = p.feat_bytes[b];
     const int64_t units = feat >> 4;  // 16-byte (uint4) units per row; feat % 16 == 0
-    const int64_t total = n * units;
-    const auto* di = static_cast<const IdType*>(p.dst_indices);
-    const auto* si = static_cast<const IdType*>(p.src_indices);
-    const int64_t stride = static_cast<int64_t>(kBlocksPerBank) * kNumThreads;
-    for (int64_t u = static_cast<int64_t>(blk) * kNumThreads + threadIdx.x; u < total; u += stride) {
-        const int64_t row = u / units;
-        const int64_t col = (u - row * units) << 4;  // byte offset within the row
+    if (units <= 0) {
+        return;
+    }
+
+    const auto* __restrict__ src = reinterpret_cast<const uint8_t*>(p.src_ptrs[b]);
+    auto* __restrict__ dst = reinterpret_cast<uint8_t*>(p.dst_ptrs[b]);
+    const auto* __restrict__ di = static_cast<const IdType*>(p.dst_indices);
+    const auto* __restrict__ si = static_cast<const IdType*>(p.src_indices);
+
+    // Narrow banks (e.g., FP8/NVFP4 scale banks, <= kNumThreads * 16B/row): distribute rows
+    // across blocks and immediately retire idle blocks when blk >= n (zero SM contention).
+    constexpr bool kIsPcieGather = (kBlocksPerBank < 32);
+    if (units <= static_cast<int64_t>(kNumThreads)) {
+        if (blk >= n || static_cast<int64_t>(threadIdx.x) >= units) {
+            return;
+        }
+        for (int64_t row = blk; row < n; row += static_cast<int64_t>(kBlocksPerBank)) {
+            const int64_t pd = static_cast<int64_t>(di[row]);
+            const int64_t ps = si ? static_cast<int64_t>(si[row]) : row;
+            const uint4* sptr = reinterpret_cast<const uint4*>(src + ps * feat) + threadIdx.x;
+            uint4* dptr = reinterpret_cast<uint4*>(dst + pd * feat) + threadIdx.x;
+            if constexpr (kIsPcieGather) {
+                _fast_copy_st_v4_wb(dptr, _fast_copy_ld_v4_noalloc(sptr));
+            } else {
+                *dptr = *sptr;
+            }
+        }
+        return;
+    }
+
+    // Wide banks: zero 64-bit divisions via outer row loop + contiguous per-block slice
+    // + 4x unrolled ILP. PCIe gathers use L1::no_allocate loads + st.wb to avoid L1
+    // thrashing during concurrent decode compute; wide HBM D2D / C2C gathers use plain uint4.
+    const int64_t begin = (units * static_cast<int64_t>(blk)) / static_cast<int64_t>(kBlocksPerBank);
+    const int64_t end = (units * static_cast<int64_t>(blk + 1)) / static_cast<int64_t>(kBlocksPerBank);
+    if (begin >= end) {
+        return;
+    }
+    constexpr int64_t kS = static_cast<int64_t>(kNumThreads);
+    for (int64_t row = 0; row < n; ++row) {
         const int64_t pd = static_cast<int64_t>(di[row]);
         const int64_t ps = si ? static_cast<int64_t>(si[row]) : row;
-        const uint4 v = *reinterpret_cast<const uint4*>(src + ps * feat + col);
-        *reinterpret_cast<uint4*>(dst + pd * feat + col) = v;
+        const uint4* __restrict__ srow = reinterpret_cast<const uint4*>(src + ps * feat);
+        uint4* __restrict__ drow = reinterpret_cast<uint4*>(dst + pd * feat);
+        int64_t u = begin + static_cast<int64_t>(threadIdx.x);
+        if constexpr (kNumThreads <= 512) {
+            for (; u + 3 * kS < end; u += 4 * kS) {
+                if constexpr (kIsPcieGather) {
+                    const uint4 v0 = _fast_copy_ld_v4_noalloc(srow + u);
+                    const uint4 v1 = _fast_copy_ld_v4_noalloc(srow + u + kS);
+                    const uint4 v2 = _fast_copy_ld_v4_noalloc(srow + u + 2 * kS);
+                    const uint4 v3 = _fast_copy_ld_v4_noalloc(srow + u + 3 * kS);
+                    _fast_copy_st_v4_wb(drow + u, v0);
+                    _fast_copy_st_v4_wb(drow + u + kS, v1);
+                    _fast_copy_st_v4_wb(drow + u + 2 * kS, v2);
+                    _fast_copy_st_v4_wb(drow + u + 3 * kS, v3);
+                } else {
+                    const uint4 v0 = srow[u];
+                    const uint4 v1 = srow[u + kS];
+                    const uint4 v2 = srow[u + 2 * kS];
+                    const uint4 v3 = srow[u + 3 * kS];
+                    drow[u] = v0;
+                    drow[u + kS] = v1;
+                    drow[u + 2 * kS] = v2;
+                    drow[u + 3 * kS] = v3;
+                }
+            }
+        } else {
+            // kNumThreads == 1024 is capped at 64 regs/thread on SM80-SM90; ILP=2 avoids local spills.
+            for (; u + kS < end; u += 2 * kS) {
+                if constexpr (kIsPcieGather) {
+                    const uint4 v0 = _fast_copy_ld_v4_noalloc(srow + u);
+                    const uint4 v1 = _fast_copy_ld_v4_noalloc(srow + u + kS);
+                    _fast_copy_st_v4_wb(drow + u, v0);
+                    _fast_copy_st_v4_wb(drow + u + kS, v1);
+                } else {
+                    const uint4 v0 = srow[u];
+                    const uint4 v1 = srow[u + kS];
+                    drow[u] = v0;
+                    drow[u + kS] = v1;
+                }
+            }
+        }
+        for (; u < end; u += kS) {
+            if constexpr (kIsPcieGather) {
+                _fast_copy_st_v4_wb(drow + u, _fast_copy_ld_v4_noalloc(srow + u));
+            } else {
+                drow[u] = srow[u];
+            }
+        }
     }
 }
 

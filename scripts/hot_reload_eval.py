@@ -791,7 +791,7 @@ def main() -> None:
     ps.add_argument("--max-running-req", type=int, default=4)
     ps.add_argument("--cache-dir", default=None, help="Optional ZIPINFER_CACHE_DIR (or 'memory')")
     ps.add_argument("--memory-ratio", type=float, default=0.90)
-    ps.add_argument("--text-only", action="store_true", default=True)
+    ps.add_argument("--text-only", action=argparse.BooleanOptionalAction, default=True)
     ps.add_argument("--smoke-tokens", type=int, default=32)
     ps.add_argument("--smoke-prefill-len", type=int, default=512)
     ps.add_argument("--no-b4", action="store_true")
