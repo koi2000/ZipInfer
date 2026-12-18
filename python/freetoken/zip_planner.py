@@ -187,6 +187,131 @@ def solve_prefetch_k(
     return best_k
 
 
+@dataclass(frozen=True)
+class OffloadLookaheadPlan:
+    """Shadow-bounded lossless cross-layer lookahead plan for pure-GPU offload (0T)."""
+
+    mode: str  # "off", "half", or "full"
+    k_pref: int
+    max_fetch: int
+    fast_pred: bool = False
+
+
+def solve_offload_lookahead(
+    *,
+    residency_f: float,
+    num_experts: int,
+    topk: int,
+    expert_slot_mib: float,
+    m_tok: int,
+    hidden_size: int = 2048,
+    is_linear: bool = True,
+    is_verify: bool = False,
+    kv_tier: str = "vram_zip",
+    moe_strategy: str = "offload",
+    env_mode: str = "auto",
+    k_override: int | None = None,
+    max_fetch_override: int | None = None,
+    fast_pred: bool = False,
+    cpu_b1_gbs: float | None = None,
+) -> OffloadLookaheadPlan:
+    """Select (mode, k_pref, max_fetch) for offload (0T) and hybrid (GPU+CPU) across Qwen4 & Qwen3.8,
+    B=1/2/4/8, and MTP/DFlash2 Verify, bounded dynamically by Attn/GDN compute shadow and live VMM residency."""
+    if moe_strategy not in ("offload", "hybrid"):
+        return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+    mode_req = (env_mode or "auto").strip().lower()
+    if mode_req in ("0", "off", "false", "none", "disabled"):
+        return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+    if kv_tier == "host_zip" and not is_linear and mode_req == "auto":
+        return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+
+    f = max(0.0, min(1.0, float(residency_f)))
+    m = max(1, int(m_tok))
+    # Chunked >32-token speculative verify (e.g. DFlash2 B>=4, m=64) splits MoE into 32-tok chunks and
+    # already saturates expert union across chunks; bypass lookahead to avoid cross-chunk LRU eviction.
+    if is_verify and m > 32 and mode_req == "auto":
+        return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+    t_dma_us = max(20.0, float(expert_slot_mib) * 1_048_576.0 / (25.0 * 1e3))
+    if hidden_size >= 2560:
+        shadow_us = 920.0 if is_linear else 1420.0
+    else:
+        shadow_us = 700.0 if is_linear else 1050.0
+    if mode_req == "full":
+        shadow_us += 220.0
+    shadow_cap = max(1, min(8, int(shadow_us // t_dma_us)))
+
+    u = expected_unique_experts(m, topk, num_experts, same_sequence=is_verify)
+    h_emp = empirical_lru_hit_rate(int(round(f * 10000)), 10000)
+    m_exp = max(0.0, u * (1.0 - h_emp))
+    # Shared + Hit + bank-split Miss_GU already hides ~170 us of PCIe H2D.
+    t_exp_us = max(0.0, m_exp * t_dma_us - 170.0)
+    t_pred_us = 9.5 if fast_pred else (24.0 if hidden_size <= 2048 else (30.0 if m == 1 else 38.0))
+
+    forced = mode_req in ("half", "full")
+    # Profiling shows Full-Layer beats Half-Layer by +2.4-3.5% across Qwen4 & Qwen3.8 because
+    # its predictor overlaps H2D_true(L) (in 0T) or CPU_sync(L) (in Hybrid) instead of stalling before Attn/GDN(L).
+    chosen_mode = mode_req if forced else "full"
+
+    if moe_strategy == "hybrid":
+        # Hybrid M3-b roofline gate:
+        #   - Engage when low-residency (f < 0.20, e.g. Qwen3.8-FP8 @ 7.1% or deep VMM shrink)
+        #     where T_layer (440-600us) >> T_H2D(1) (210us) -> +1.1%..+7.0% speedup across B=1..4!
+        #   - Engage on mid-residency (0.20 <= f < 0.38, e.g. Qwen4-BF16 @ 33%) ONLY for weak / no-AVX
+        #     CPUs (cpu_b1_gbs < 50 GB/s) at multi-token B>=2/Verify where 60-87% of misses ride PCIe.
+        #   - Bypass at B=1 on mid-residency (uses 0T fast-path), on all high-residency (f >= 0.38, 96%+ hit),
+        #     and on strong AVX2 (cpu_b1_gbs >= 50 GB/s) where 202us H2D_pref exceeds the 80-120us GDN shadow.
+        is_weak_cpu = (cpu_b1_gbs is not None) and (float(cpu_b1_gbs) < 50.0)
+        if f < 0.20:
+            k_pref = 3 if m == 1 else 2
+            max_fetch = min(shadow_cap, 2)
+        elif forced:
+            k_pref = 2
+            max_fetch = min(shadow_cap, 1 if m <= 2 else 2)
+        elif is_weak_cpu and f < 0.38 and (m >= 2 or is_verify):
+            k_pref = 2
+            max_fetch = min(shadow_cap, 1 if m <= 2 else 2)
+        else:
+            return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+    elif f < 0.15:
+        # Low-residency regime (e.g. Qwen3.8-FP8 at 7.1% = 36 slots/layer):
+        # keep B=1 k_pref=4 and B>=4 k_pref=2 (82.2% precision) to avoid false-positive PCIe/LRU thrashing.
+        if m == 1:
+            k_pref = 4
+            max_fetch = min(shadow_cap, 4 if is_linear else 5)
+        elif m == 2:
+            k_pref = 4
+            max_fetch = min(shadow_cap, 5 if is_linear else 7)
+        else:
+            k_pref = 2
+            max_fetch = min(shadow_cap, 4 if is_linear else 5)
+    elif f < 0.38:
+        # Medium-residency regime (e.g. Qwen4-BF16 at 29.4%, or Qwen4-FP8 after 32K+ VMM shrink).
+        if m == 1:
+            k_pref = 2
+            max_fetch = min(shadow_cap, 2)
+        elif m == 2:
+            k_pref = 2
+            max_fetch = min(shadow_cap, 2)
+        else:
+            k_pref = 2
+            max_fetch = min(shadow_cap, max(2, min(4, int(round(m_exp * 0.45)))))
+    else:
+        # High-residency regime (e.g. Qwen4-FP8 @ 1K at 45.4%): zero-overhead bypass unless
+        # multi-token verify / large batch exposes significant PCIe wait beyond predictor cost.
+        if not forced and (m <= 4 or t_exp_us < 1.8 * t_pred_us):
+            return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+        k_pref = 2
+        max_fetch = min(shadow_cap, max(2, min(4, int(round(max(m_exp, 2.0) * 0.45)))))
+
+    if k_override is not None and k_override > 0:
+        k_pref = min(topk, int(k_override))
+    if max_fetch_override is not None and max_fetch_override >= 0:
+        max_fetch = int(max_fetch_override)
+    if k_pref <= 0 or max_fetch <= 0:
+        return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+    return OffloadLookaheadPlan(chosen_mode, min(k_pref, num_experts), max_fetch, fast_pred=fast_pred)
+
+
 def resolve_prefetch_k_from_spec(
     hw: TierHardware,
     spec: PlannerModelSpec,

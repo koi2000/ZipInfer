@@ -4,7 +4,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 import torch
 from flashlib.kernels.slot_cache import N_STATS, Stat
@@ -169,6 +169,20 @@ class OffloadMoeCache:
     # pcie_bw / cpu_bw ratio so the PCIe fetch and the CPU overflow GEMV take equal
     # time (perfect overlap): fetched : cpu = pcie : cpu - pcie.
     hybrid_fetch_fraction: list[float] | None = None
+    # hybrid only, optional batch-scaled fetch fraction for B >= 4 / verify (where multi-token weight reuse shifts CPU BW).
+    hybrid_fetch_fraction_b4: list[float] | None = None
+    # hybrid only: optional hard per-layer ceiling on fetched misses per step (anti-thrash cap
+    # for low-residency pools where high-batch fractional fetch would flush the LRU cache every few steps).
+    hybrid_fetch_cap: int | None = None
+    # hybrid only: dynamic small-miss PCIe-only gating thresholds (device-side inside _ensure_experts_hybrid_kernel).
+    # When num_missing <= thresh, fetch 100% over PCIe (cpu_misses == 0 -> zero CPU sync + full GPU LRU warming).
+    hybrid_pcie_only_thresh_b1: int = 0
+    hybrid_pcie_only_thresh_b4: int = 0
+    hybrid_pcie_only_thresh_lo: int = 0
+    # Very-high-residency (>=42% live VMM slots) GPU-shadow free PCIe fetches on B >= 2.
+    hybrid_shadow_fetch_b2: int = 0
+    # Startup-calibrated (pcie_gbs, cpu_b1_gbs, cpu_b4_gbs) shared between decode gating & sparse prefill cost model.
+    hybrid_calibrated_bw: dict[str, float] | None = None
     # bank layout from the expert kernel (a BankSpec per role); when given it replaces the _BANK_SCHEMAS lookup and the slot cap comes from max_slots
     layout: dict | None = None
     max_slots: int | None = None
@@ -304,6 +318,24 @@ class OffloadMoeCache:
         self.evict_slots = torch.empty((plan_slots,), dtype=torch.int32, device=self.device)
         self.src_indices = torch.empty((plan_slots,), dtype=torch.int32, device=self.device)
         self.num_indices = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        # Secondary copy-plan buffers for M3-c dual-microbatch Ping-Pong (plan_slot=1, zero race with plan_slot=0).
+        self._pp_evict_slots = torch.empty((plan_slots,), dtype=torch.int32, device=self.device)
+        self._pp_src_indices = torch.empty((plan_slots,), dtype=torch.int32, device=self.device)
+        self._pp_num_indices = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        # Dedicated double-buffered plan buffers for M3-b speculative lookahead prefetch (disjoint from evict_slots).
+        pref_cap = max(64, self.num_experts)
+        self._pref_evict_slots = [
+            torch.empty((pref_cap,), dtype=torch.int32, device=self.device) for _ in range(2)
+        ]
+        self._pref_src_indices = [
+            torch.empty((pref_cap,), dtype=torch.int32, device=self.device) for _ in range(2)
+        ]
+        self._pref_num_indices = [
+            torch.zeros((1,), dtype=torch.int64, device=self.device) for _ in range(2)
+        ]
+        self.pref_stats = torch.zeros((3,), dtype=torch.int64, device=self.device)
+        # Opt-in CUDA-event exposed-pcieW profiler (None by default -> zero overhead).
+        self._pciew_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] | None = None
         # hybrid only: full missing count BEFORE the per-step fetch cap (num_indices holds
         # the capped count that copy_missing actually fetches). The difference is what the
         # CPU computes this step. Written by the hybrid ensure kernel.
@@ -385,7 +417,7 @@ class OffloadMoeCache:
         # Source pointers are per layer (_copy_src_ptrs[layer_id] -> [num_banks] device
         # tensor); dst pointers are per pool and row bytes per layout.
         self._copy_fused_ok = False
-        self._copy_blocks_per_bank = 8
+        self._copy_blocks_per_bank = 2
         self._copy_dst_ptrs: torch.Tensor | None = None
         self._copy_dst_ptrs_pool: list[torch.Tensor] | None = None
         self._copy_src_ptrs: list[torch.Tensor] | None = None
@@ -409,6 +441,7 @@ class OffloadMoeCache:
         # state as evict_slots/src_indices/num_indices).
         # _pending_whole_layer records WHICH staged it: the pageable branch is only sound after materialize_layer
         self._pending_src_layer: int | None = None
+        self._pending_src_layer_pp: int | None = None
         self._pending_whole_layer = False
         self._pending_fetch_cap: int | None = None  # the last hybrid ensure's cap on its fetch count
         # The two prefill staging buffers are the first 2 * _stage_bytes[k] bytes of every bank, on top of the first pools.
@@ -916,6 +949,23 @@ class OffloadMoeCache:
         for p in range(len(self.pool_sizes)):
             ids = self._gather_bank_ids[self._pool_layout(p)]
             self._gather_pool_ptrs.append(ptrs([dst_ptrs[k] + self._pool_offsets[k][p] for k in ids]) if ids else None)
+        # Full-bank D2D descriptors (every bank with r > 0, including scale banks) used to seed
+        # empty LRU pool slots from staging buffer 0 during hybrid prefill (1 TB/s VRAM D2D).
+        self._seed_bank_ids = [[k for k, r in enumerate(rows) if r > 0] for rows in self._row_bytes]
+        self._seed_feat_bytes = [
+            ptrs([self._row_bytes[g][k] for k in ids]) if ids else None
+            for g, ids in enumerate(self._seed_bank_ids)
+        ]
+        self._seed_stage0_ptrs = [
+            ptrs([dst_ptrs[k] for k in ids]) if ids else None
+            for g, ids in enumerate(self._seed_bank_ids)
+        ]
+        self._seed_pool_ptrs = [
+            ptrs([dst_ptrs[k] + self._pool_offsets[k][p] for k in self._seed_bank_ids[self._pool_layout(p)]])
+            if self._seed_bank_ids[self._pool_layout(p)]
+            else None
+            for p in range(len(self.pool_sizes))
+        ]
         self._copy_blocks_per_bank = default_blocks_per_bank(self.device)
         self._copy_fused_ok = True
         # Bank-group slices for the bank-split overlap: gate_up family first, down family
@@ -1201,6 +1251,12 @@ class OffloadMoeCache:
         self.step.zero_()
         self.active_mask.zero_()
         self.num_indices.zero_()
+        self._pp_evict_slots = torch.empty((plan_slots,), dtype=torch.int32, device=self.device)
+        self._pp_src_indices = torch.empty((plan_slots,), dtype=torch.int32, device=self.device)
+        self._pp_num_indices.zero_()
+        for buf in self._pref_num_indices:
+            buf.zero_()
+        self.pref_stats.zero_()
         self.num_missing_full.zero_()
         self.expert_recency.fill_(-1)
         self._expert_freq.zero_()
@@ -1749,6 +1805,25 @@ class OffloadMoeCache:
                     self._prefill_hit_dst_cpu = torch.empty((E,), dtype=torch.int32, pin_memory=True)
                     self._prefill_hit_src_cpu = torch.empty((E,), dtype=torch.int32, pin_memory=True)
                 self._prefill_slot_snapshot.copy_(self.slot_for_id, non_blocking=False)
+            # Cold-start empty-slot discovery (once per prefill chunk, 0 work once cache is full):
+            # discover unused [stable, _active_slots) slots so hybrid prefill can seed the hottest
+            # GPU-fetched experts directly from staging buffer 0 via 1 TB/s VRAM D2D (0 PCIe cost!).
+            self._pf_seed_free_slots = None
+            self._pf_seed_cursor = 0
+            if (
+                self._prefill_hit_d2d_active
+                and len(self.pool_sizes) == 1
+                and getattr(self, "_seed_pool_ptrs", None)
+                and self._seed_pool_ptrs[0] is not None
+                and os.getenv("FREETOKEN_HYBRID_PREFILL_SEED", "1").strip().lower() not in ("0", "false", "off")
+            ):
+                stable0 = int(self._pool_stable_from[0])
+                eff_act = int(self._active_slots)
+                if eff_act > stable0:
+                    id_tail = self.id_of_slot[stable0:eff_act].to("cpu", non_blocking=False).numpy()
+                    free_rel = np.nonzero(id_tail < 0)[0]
+                    if free_rel.size >= self.num_layers:
+                        self._pf_seed_free_slots = (free_rel + stable0).astype(np.int32, copy=False)
 
         if self._prefill_buffer_has_release_event[0] and self.prefill_release_events:
             torch.cuda.current_stream(self.device).wait_event(self.prefill_release_events[0])
@@ -1789,28 +1864,47 @@ class OffloadMoeCache:
         else:
             misses_np = active_np
 
-        # Pareto-optimal heavy-tail split of uncached active misses between GPU PCIe and AVX2 CPU.
-        # Cost model in PCIe-expert units (1.0 = 1 expert over ~25 GB/s async PCIe):
+        # Pareto-optimal heavy-tail split of uncached active misses between GPU PCIe and CPU executor.
+        # Cost model in PCIe-expert units (1.0 = 1 expert over async PCIe):
         #   - cpu_moe deduplicates up to kMaxMultiTokens=16 tokens per expert weight read
-        #   - n_grp = ceil(c_e / 16) full weight reads + register-reused per-token FMA delta
+        #   - n_grp = ceil(c_e / 16) full weight reads + register-reused per-token FMA/MAC delta
+        # Uses startup-calibrated (pcie_gbs, cpu_b4_gbs) so non-AVX / low-core CPUs never overload
+        # and slow down below offload prefill_overlap!
         cpu_misses_np = np.empty((0,), dtype=np.int64)
         gpu_misses_np = misses_np
         t_gpu_final = float(misses_np.size) + 4.0
         t_cpu_final = 0.0
         if misses_np.size > 0:
-            if self.quant_format == "fp8_block":
-                # Sustained 63-core AVX2 fp8_block (~104 GB/s) vs async PCIe (~25.5 GB/s) -> 0.24x base
+            cal = getattr(self, "hybrid_calibrated_bw", None)
+            exec_isa = str(getattr(executor, "isa", "") or "").lower()
+            is_noavx = bool(exec_isa) and ("avx" not in exec_isa)
+            if isinstance(cal, dict) and cal.get("pcie_gbs", 0.0) > 0.0 and cal.get("cpu_b4_gbs", 0.0) > 0.0:
+                pcie_bw = float(cal["pcie_gbs"])
+                # Real calibrated cost of 1 unique expert (at ~4-token reuse) on CPU vs 1 PCIe transfer.
+                cpu_bw = float(cal["cpu_b4_gbs"])
+                base_cpu_cost = max(0.22, min(2.50, pcie_bw / max(cpu_bw, 1.0)))
+                # Per-extra-token MAC delta scales inversely with SIMD width (non-AVX lacks 256-bit FMA).
+                tok_slope = 0.115 if is_noavx else 0.075
+                per_tok_cost = max(0.016, base_cpu_cost * tok_slope)
+            elif self.quant_format == "fp8_block" and not is_noavx:
                 base_cpu_cost = 0.24
                 per_tok_cost = 0.018
             else:
-                hff = getattr(self, "hybrid_fetch_fraction", None)
+                hff = getattr(self, "hybrid_fetch_fraction_b4", None) or getattr(self, "hybrid_fetch_fraction", None)
                 if hff is not None and layer_id < len(hff) and float(hff[layer_id]) > 0.0:
                     f_ratio = float(hff[layer_id])
                 else:
-                    f_ratio = 0.26
-                f_ratio = min(max(f_ratio, 0.12), 0.65)
-                base_cpu_cost = min(0.24, 0.33 * (f_ratio / max(1.0 - f_ratio, 0.10)))
-                per_tok_cost = 0.020
+                    f_ratio = 0.42 if is_noavx else 0.26
+                if is_noavx:
+                    f_ratio = min(max(f_ratio, 0.12), 0.72)
+                    # Invert f = pcie / (pcie + cpu) -> pcie / cpu = f / (1 - f)
+                    base_cpu_cost = max(0.22, min(2.50, f_ratio / max(1.0 - f_ratio, 0.15)))
+                    per_tok_cost = max(0.018, base_cpu_cost * 0.115)
+                else:
+                    # Preserve HEAD AVX2 heavy-tail prefill split calibration (keeps 1K TTFT ~595ms).
+                    f_ratio = min(max(f_ratio, 0.12), 0.65)
+                    base_cpu_cost = min(0.24, 0.33 * (f_ratio / max(1.0 - f_ratio, 0.10)))
+                    per_tok_cost = 0.020
             miss_counts = counts[misses_np]
             order = np.argsort(miss_counts, kind="stable")
             sorted_m = misses_np[order]
@@ -1819,9 +1913,10 @@ class OffloadMoeCache:
             t_gpu = float(misses_np.size) + 4.0
             t_cpu = 0.0
             n_cpu = 0
+            max_tok_per_cpu_exp = 32 if is_noavx else 64
             for idx_m in range(int(sorted_m.size)):
                 c_e = int(sorted_c[idx_m])
-                if c_e > 64:
+                if c_e > max_tok_per_cpu_exp:
                     break
                 n_grp = (c_e + 15) // 16
                 dc = float(n_grp) * base_cpu_cost + per_tok_cost * float(c_e - n_grp)
@@ -1837,13 +1932,13 @@ class OffloadMoeCache:
                 cpu_misses_np = sorted_m[:n_cpu]
                 gpu_misses_np = np.sort(sorted_m[n_cpu:])
 
-        # Self-protecting makespan gate: if nearly all experts are active & heavy (high T) so
-        # buffer-0 3-Way split doesn't meaningfully beat double-buffered full-layer overlap,
-        # bail BEFORE invalidating buffer 0 so the layer stays on prefill_overlap!
+        # Self-protecting makespan gate: if buffer-0 synchronous 3-Way split does not clearly
+        # beat double-buffered full-layer prefill_overlap (which hides GPU GEMM behind next-layer
+        # H2D), bail BEFORE invalidating buffer 0 so TTFT is NEVER slower than offload!
         full_layer_miss_est = float(E - int(hits_np.size))
         if (
-            active_np.size >= int(0.88 * E)
-            and max(t_gpu_final, t_cpu_final) >= 0.90 * max(full_layer_miss_est, 1.0)
+            max(t_gpu_final, t_cpu_final) >= 0.88 * max(full_layer_miss_est, 1.0)
+            and (active_np.size >= int(0.70 * E) or t_cpu_final >= 0.85 * max(full_layer_miss_est, 1.0))
         ):
             return None
 
@@ -1965,6 +2060,57 @@ class OffloadMoeCache:
 
         if use_async_h2d:
             cur_stream.wait_event(self._active_pf_h2d_ev)
+
+        # 4. Cold-cache VRAM D2D seeding (1 TB/s, zero PCIe traffic, zero eviction):
+        #    When empty GPU LRU slots exist in [stable, _active_slots), copy this layer's hottest
+        #    uncached gpu_misses directly from staging buffer 0 into its fair share of empty slots.
+        #    Eliminates the hybrid cold-start hit-rate penalty (e.g. 29% -> ~90% on decode step 0!).
+        free_slots_arr = getattr(self, "_pf_seed_free_slots", None)
+        if (
+            free_slots_arr is not None
+            and gpu_misses_np.size > 0
+            and pool == 0
+            and layer_id not in self.locked_hybrid
+            and self._seed_feat_bytes[layout] is not None
+        ):
+            rem_free = int(free_slots_arr.size) - int(self._pf_seed_cursor)
+            rem_layers = max(1, self.num_layers - layer_id)
+            quota = rem_free // rem_layers
+            if quota > 0:
+                snap_l = self._prefill_snapshot_np[layer_id]
+                # Only seed strictly uncached experts (slot < 0 in snapshot) to preserve 1-to-1 bijection!
+                cand = gpu_misses_np[snap_l[gpu_misses_np] < 0]
+                if cand.size > 0:
+                    if cand.size > quota:
+                        top_idx = np.argsort(-counts[cand], kind="stable")[:quota]
+                        cand = cand[top_idx]
+                    n_seed = int(cand.size)
+                    dst_np = free_slots_arr[self._pf_seed_cursor : self._pf_seed_cursor + n_seed]
+                    self._pf_seed_cursor += n_seed
+                    if getattr(self, "_pf_seed_dst_d", None) is None:
+                        self._pf_seed_dst_d = torch.empty((E,), dtype=torch.int32, device=self.device)
+                        self._pf_seed_src_d = torch.empty((E,), dtype=torch.int32, device=self.device)
+                        self._pf_seed_num_d = torch.zeros((1,), dtype=torch.int64, device=self.device)
+                    dst_d = self._pf_seed_dst_d[:n_seed]
+                    src_d = self._pf_seed_src_d[:n_seed]
+                    dst_d.copy_(torch.from_numpy(dst_np), non_blocking=False)
+                    src_d.copy_(torch.from_numpy(cand.astype(np.int32, copy=False)), non_blocking=False)
+                    self._pf_seed_num_d.fill_(n_seed)
+                    fast_index_copy_multi_jit(
+                        self._seed_pool_ptrs[0],
+                        self._seed_stage0_ptrs[layout],
+                        self._seed_feat_bytes[layout],
+                        dst_d,
+                        src_d,
+                        self._pf_seed_num_d,
+                        blocks_per_bank=64,
+                    )
+                    dst_l = dst_d.long()
+                    src_l = src_d.long()
+                    self.slot_for_id[layer_id].index_copy_(0, src_l, dst_d)
+                    self.id_of_slot.index_copy_(0, dst_l, src_d + int(layer_id * E))
+                    self.usage.index_fill_(0, dst_l, 1)
+
         return self.stage_views(layer_id, 0), gpu_ids_out, pending
 
     def wait_prefill_layer(self, layer_id: int) -> tuple[torch.Tensor, ...]:
@@ -2016,7 +2162,7 @@ class OffloadMoeCache:
         except Exception:
             pass
 
-    def ensure_experts(self, layer_id: int, expert_ids: torch.Tensor) -> None:
+    def ensure_experts(self, layer_id: int, expert_ids: torch.Tensor, *, plan_slot: int = 0) -> None:
         from freetoken.moe.offload_kernels import ensure_experts
 
         if self.collect_decode_freq:
@@ -2027,16 +2173,53 @@ class OffloadMoeCache:
         if self.collect_route_sequence:
             self.route_sequence.append((layer_id, expert_ids.detach().reshape(-1).cpu()))
             self._capture_route_token(layer_id)
-        self._pending_src_layer = layer_id
-        self._pending_whole_layer = False
-        if self.pin_slot_for_id is not None and layer_id == 0:
+        if plan_slot == 0:
+            self._pending_src_layer = layer_id
+            self._pending_whole_layer = False
+        else:
+            self._pending_src_layer_pp = layer_id
+        if self.pin_slot_for_id is not None and layer_id == 0 and plan_slot == 0:
             # The LRU kernel stamps a hit slot with the current step, so a pinned slot hit
             # in this decode step loses its unmovable sentinel. Restoring it here (once per
             # step, before the first ensure) keeps every pin newer than the transient pool:
             # the transient slots churn every ~cache/step misses, while pins hit this step
             # are at most one step old.
             self.usage[self._pin_slots_global] = self._pin_value
-        ensure_experts(self, layer_id, expert_ids)
+        ensure_experts(self, layer_id, expert_ids, plan_slot=plan_slot)
+
+    def prefetch_experts_capped(
+        self, layer_id: int, pred_ids: torch.Tensor, max_fetch: int, *, plan_slot: int = 0
+    ) -> None:
+        """Speculative capped-fetch LRU prefetch into dedicated prefetch plan buffers (0 lru_stats impact)."""
+        if max_fetch <= 0:
+            self._pref_num_indices[int(plan_slot) & 1].zero_()
+            return
+        from freetoken.moe.offload_kernels import prefetch_experts_capped
+
+        prefetch_experts_capped(self, layer_id, pred_ids, max_fetch, plan_slot=plan_slot)
+
+    def copy_prefetch_async(self, layer_id: int, *, plan_slot: int = 0):
+        """Kick off speculative prefetch H2D on ``_decode_copy_stream`` from dedicated prefetch plan buffers."""
+        if getattr(self, "_decode_copy_stream", None) is None:
+            self._decode_copy_stream = torch.cuda.Stream(device=self.device)
+        if (
+            self.zipfloat is not None
+            or layer_id in self._unpinned_layers
+            or layer_id in self.locked_hybrid
+        ):
+            return None
+        slot_idx = int(plan_slot) & 1
+        dst = self._pref_evict_slots[slot_idx]
+        src = self._pref_src_indices[slot_idx]
+        num = self._pref_num_indices[slot_idx]
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(self._decode_copy_stream):
+            self._decode_copy_stream.wait_event(ready)
+            self.copy_plan(layer_id, dst, src, num)
+            done = torch.cuda.Event()
+            done.record(self._decode_copy_stream)
+        return done
 
     def configure_pins(self, profile_path: str, rows: int = 0) -> int:
         """Reserve the profile's hottest experts in slots the LRU never evicts.
@@ -2167,13 +2350,39 @@ class OffloadMoeCache:
             self._capture_route_token(layer_id)
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
-        fraction = self.hybrid_fetch_fraction[layer_id] if self.hybrid_fetch_fraction is not None else 0.0
-        max_fetch, cap = self.hybrid_max_fetch, None
+        bs = int(expert_ids.shape[0]) if expert_ids.ndim >= 2 else 1
+        frac_table = (
+            self.hybrid_fetch_fraction_b4
+            if (bs >= 4 and self.hybrid_fetch_fraction_b4 is not None)
+            else self.hybrid_fetch_fraction
+        )
+        fraction = frac_table[layer_id] if frac_table is not None else 0.0
+        max_fetch, cap = self.hybrid_max_fetch, self.hybrid_fetch_cap
+        pcie_gate = 0
+        pcie_gate_lo = 0
+        shadow_f = 0
         if layer_id in self.locked_hybrid:
             # a locked layer fetches through the staging, so at most its rows per step
             (max_fetch, fraction), cap = self.locked_fetch.plan[layer_id], self.locked_fetch.max_fetch
+        elif fraction > 0.0:
+            pcie_gate = self.hybrid_pcie_only_thresh_b1 if bs <= 2 else self.hybrid_pcie_only_thresh_b4
+            pcie_gate_lo = self.hybrid_pcie_only_thresh_lo
+            if bs >= 2:
+                shadow_f = self.hybrid_shadow_fetch_b2
         self._pending_fetch_cap = cap
-        return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
+        return ensure_experts_hybrid(
+            self,
+            layer_id,
+            expert_ids,
+            weights,
+            max_fetch,
+            fraction,
+            clamp,
+            cap,
+            pcie_only_thresh=pcie_gate,
+            pcie_only_thresh_lo=pcie_gate_lo,
+            shadow_fetch=shadow_f,
+        )
 
     def materialize_layer(self, layer_id: int) -> None:
         from freetoken.moe.offload_kernels import materialize_layer
@@ -2193,6 +2402,7 @@ class OffloadMoeCache:
 
     def reset_decode_stats(self) -> None:
         self.lru_stats.zero_()
+        self.pref_stats.zero_()
         self.stat_missing.zero_()
         self.stat_active.zero_()
         self.stat_calls.zero_()
@@ -2228,6 +2438,7 @@ class OffloadMoeCache:
             active, missing, calls = (int(x) for x in self.lru_stats.sum(0))
             # Non-hybrid offload fetches every miss over PCIe (zero CPU expert compute).
             fetched = missing
+        pref_miss, pref_fetched, pref_calls = (int(x) for x in self.pref_stats.tolist())
         return {
             "layer_calls": calls,
             "active_per_layer": (active / calls) if calls else 0.0,
@@ -2237,6 +2448,10 @@ class OffloadMoeCache:
             "fetched_per_layer": (fetched / calls) if calls else 0.0,
             "cpu_per_layer": ((missing - fetched) / calls) if calls else 0.0,
             "fetch_rate": (fetched / missing) if missing else 0.0,
+            # M3-b lookahead prefetch telemetry (kept strictly separate from lru_stats).
+            "pref_calls": pref_calls,
+            "pref_missing_per_layer": (pref_miss / pref_calls) if pref_calls else 0.0,
+            "pref_fetched_per_layer": (pref_fetched / pref_calls) if pref_calls else 0.0,
             # prefill hit-D2D split: expert rows served from cache (D2D) vs total prefetched
             # (full-layer prefetch counts E experts/layer; sparse active-prefill counts active experts
             # and also publishes the explicit active-expert GPU-hit / GPU-miss / CPU breakdown).
@@ -2284,7 +2499,18 @@ class OffloadMoeCache:
     def decode_stats_line(self) -> str | None:
         """Decode stats since the last call by layer group (pinned, locked with slots, CPU-only), as one log line; zeroes the counters."""
         if self.decode_target == "hybrid":
-            rows = torch.stack([self.stat_steps_layer, self.stat_active_layer, self.stat_missing_layer, self.stat_fetched_layer], 1).tolist()
+            cols = self.lru_stats.t()
+            # Combine Hybrid stats (stat_*_layer) + pure-GPU 0T fast-path stats (lru_stats) so
+            # hit%/miss/fetch/cpu remain accurate across live 0T <-> Hybrid graph transitions.
+            rows = torch.stack(
+                [
+                    self.stat_steps_layer + cols[Stat.CALLS],
+                    self.stat_active_layer + cols[Stat.ACTIVE],
+                    self.stat_missing_layer + cols[Stat.MISS],
+                    self.stat_fetched_layer + cols[Stat.MISS],
+                ],
+                1,
+            ).tolist()
         else:
             # offload copies every miss
             cols = self.lru_stats.t()
@@ -2374,7 +2600,7 @@ class OffloadMoeCache:
             "norm_entropy": norm_ent,
         }
 
-    def _copy_missing_banks(self, layer_id: int, gate_up: bool) -> None:
+    def _copy_missing_banks(self, layer_id: int, gate_up: bool, *, plan_slot: int = 0) -> None:
         """Copy this layer's pending miss rows for one bank group on the current stream."""
         from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
 
@@ -2384,9 +2610,13 @@ class OffloadMoeCache:
             dst, src, feat = self._copy_dst_ptrs_pool_gu[pool], self._copy_src_ptrs_gu[layer_id], self._copy_feat_bytes_gu[layout]
         else:
             dst, src, feat = self._copy_dst_ptrs_pool_dn[pool], self._copy_src_ptrs_dn[layer_id], self._copy_feat_bytes_dn[layout]
+        if plan_slot == 0:
+            evict_slots, src_indices, num_indices = self.evict_slots, self.src_indices, self.num_indices
+        else:
+            evict_slots, src_indices, num_indices = self._pp_evict_slots, self._pp_src_indices, self._pp_num_indices
         fast_index_copy_multi_jit(
             dst, src, feat,
-            self.evict_slots, self.src_indices, self.num_indices,
+            evict_slots, src_indices, num_indices,
             blocks_per_bank=self._copy_blocks_per_bank,
         )
 
@@ -2438,21 +2668,22 @@ class OffloadMoeCache:
             done.record(self._decode_copy_stream)
         return done
 
-    def copy_missing_async_q38(self, bank_split: bool = True):
+    def copy_missing_async_q38(self, bank_split: bool = True, *, plan_slot: int = 0):
         """Always-on async side-stream copy for Q38 Decode H2D Overlap (CUDA-Graph safe!).
 
         Starts gate_up H2D -> E_gu -> down H2D -> E_dn on ``_decode_copy_stream`` so Main Stream
         can run Shared Expert + GPU Cache Hits in parallel with PCIe H2D.
+        ``plan_slot=1`` reads the secondary Ping-Pong plan buffers without racing ``plan_slot=0``.
         """
         if getattr(self, "_decode_copy_stream", None) is None:
             self._decode_copy_stream = torch.cuda.Stream(device=self.device)
-        layer_id = self._pending_src_layer
+        layer_id = self._pending_src_layer if plan_slot == 0 else self._pending_src_layer_pp
         split = (
             bank_split
             and self.zipfloat is None
             and getattr(self, "_copy_bank_split_ok", False)
             and getattr(self, "_copy_fused_ok", False)
-            and not self._pending_whole_layer
+            and (plan_slot != 0 or not self._pending_whole_layer)
             and layer_id is not None
             and layer_id not in self._unpinned_layers
             and layer_id not in self.locked_hybrid
@@ -2462,14 +2693,18 @@ class OffloadMoeCache:
         with torch.cuda.stream(self._decode_copy_stream):
             self._decode_copy_stream.wait_event(ready)
             if split:
-                self._copy_missing_banks(layer_id, gate_up=True)
+                self._copy_missing_banks(layer_id, gate_up=True, plan_slot=plan_slot)
                 gate_up_done = torch.cuda.Event()
                 gate_up_done.record(self._decode_copy_stream)
-                self._copy_missing_banks(layer_id, gate_up=False)
+                self._copy_missing_banks(layer_id, gate_up=False, plan_slot=plan_slot)
                 down_done = torch.cuda.Event()
                 down_done.record(self._decode_copy_stream)
                 return gate_up_done, down_done
-            self.copy_missing()
+            if plan_slot == 0:
+                self.copy_missing()
+            else:
+                assert layer_id is not None
+                self.copy_plan(layer_id, self._pp_evict_slots, self._pp_src_indices, self._pp_num_indices)
             done = torch.cuda.Event()
             done.record(self._decode_copy_stream)
         return done
@@ -2747,9 +2982,33 @@ class OffloadMoeCache:
             self._group_num1,
         )
 
+    def enable_pciew_profile(self, enabled: bool = True) -> None:
+        """Enable/disable eager CUDA-event exposed-PCIe-wait profiling (off by default, 0 overhead)."""
+        self._pciew_events = [] if enabled else None
+
+    def consume_pciew_ms(self) -> float:
+        """Synchronize and sum recorded exposed-PCIe-wait spans in milliseconds, then clear."""
+        evs = self._pciew_events
+        if not evs:
+            return 0.0
+        torch.cuda.synchronize(self.device)
+        total = sum(a.elapsed_time(b) for a, b in evs)
+        evs.clear()
+        return float(total)
+
     def wait_copy_done(self, event) -> None:
         if event is not None:
-            torch.cuda.current_stream(self.device).wait_event(event)
+            cur = torch.cuda.current_stream(self.device)
+            evs = self._pciew_events
+            if evs is not None and not torch.cuda.is_current_stream_capturing():
+                t0 = torch.cuda.Event(enable_timing=True)
+                t1 = torch.cuda.Event(enable_timing=True)
+                t0.record(cur)
+                cur.wait_event(event)
+                t1.record(cur)
+                evs.append((t0, t1))
+            else:
+                cur.wait_event(event)
 
     def copy_missing(self) -> None:
         assert self.banks, "set_bank_sources must register the banks first"

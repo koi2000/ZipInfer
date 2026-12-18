@@ -564,6 +564,8 @@ class OffloadMoELayer(MoELayer):
         router_logits: torch.Tensor,
         shared_fn,
         prefetch_ev=None,
+        post_h2d_hook=None,
+        prefetch_shared_plan: bool = False,
     ) -> torch.Tensor:
         """P0 Full-Overlap Decode MoE (100% CUDA-Graph capturable, 100% lossless bit-exact!):
 
@@ -572,7 +574,9 @@ class OffloadMoELayer(MoELayer):
           2. Kick off Side Copy Stream (bank_split: gate_up -> E_gu -> down -> E_dn) IMMEDIATELY!
           3. Device-side split_hit_miss_routes(gpu_slots -> hit_slots, miss_slots) (~1.5 us)
           4. (Hybrid) Submit CPU 40T overflow misses in parallel!
-          5. Main Stream (ZERO PCIe wait!): Shared Expert (GU+Gate+Down) + ALL GPU Cache Hit Experts!
+             (Offload Full-Layer Lookahead) Optional ``post_h2d_hook()`` queues L+1 prefetch H2D right behind L!
+          5. Main Stream (ZERO PCIe wait!): Shared Expert (GU+Gate+Down), then wait(prefetch_ev) if any,
+             then ALL GPU Cache Hit Experts!
           6. Wait E_gu -> Miss gate_up + SiLU (overlapped with Copy down!)
           7. Wait E_dn -> Miss down + fold/accumulate into routed output!
           8. (Hybrid) Sync + add CPU overflow output!
@@ -590,12 +594,16 @@ class OffloadMoELayer(MoELayer):
         )
         is_zip_bf16 = getattr(cache, "_zip_bf16_blob_mode", False)
         is_fp8 = (cache.quant_format == "fp8_block")
-        is_hybrid = (cache.decode_target == "hybrid")
+        force_0t = bool(getattr(get_global_ctx(), "_graph_force_offload_0t", False))
+        is_hybrid = (cache.decode_target == "hybrid") and (not force_0t)
 
         # Fallback for raw BF16 hybrid/offload where kernel doesn't skip slot<0:
         # still overlap shared_fn() with side-stream H2D (+ CPU 40T in hybrid)!
         if not (is_zip_bf16 or is_fp8):
             if is_hybrid:
+                if prefetch_shared_plan and prefetch_ev is not None:
+                    cache.wait_copy_done(prefetch_ev)
+                    prefetch_ev = None
                 executor = cache.cpu_executor
                 assert executor is not None
                 clamp = not self.skips_inactive_slots
@@ -605,16 +613,27 @@ class OffloadMoELayer(MoELayer):
                 done = cache.copy_missing_async_q38(bank_split=False)
                 pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
                 shared_fn()
+                if prefetch_ev is not None:
+                    cache.wait_copy_done(prefetch_ev)
                 cache.wait_copy_done(done)
                 gpu_routed = self._expert_gemm(
                     cache, hidden_states, gpu_w, gpu_slots,
                     views=cache.pool_bank_views(self.layer_id),
                     n=None, alphas=cache.alphas_for_slots(self.layer_id), is_prefill=False,
                 )
+                if post_h2d_hook is not None:
+                    post_h2d_hook()
                 return executor.decode_sync(pending, add_to=gpu_routed)
+            if prefetch_shared_plan and prefetch_ev is not None:
+                cache.wait_copy_done(prefetch_ev)
+                prefetch_ev = None
             cache.ensure_experts(self.layer_id, topk_ids)
             done = cache.copy_missing_async_q38(bank_split=False)
+            if post_h2d_hook is not None:
+                post_h2d_hook()
             shared_fn()
+            if prefetch_ev is not None:
+                cache.wait_copy_done(prefetch_ev)
             cache.wait_copy_done(done)
             return self._expert_gemm(
                 cache, hidden_states, topk_weights, topk_ids,
@@ -643,30 +662,47 @@ class OffloadMoELayer(MoELayer):
             hm_map[(M_tok, topk)] = hm
         hit_slots, miss_slots = hm
 
-        # P3-B3: if speculative pre-attention prefetch ran on _decode_copy_stream during GDN/QSA,
-        # fence BEFORE true ensure_experts overwrites cache.evict_slots / src_ids / num_indices!
-        if prefetch_ev is not None:
-            cache.wait_copy_done(prefetch_ev)
-
         pending = None
         if is_hybrid:
+            if prefetch_shared_plan and prefetch_ev is not None:
+                cache.wait_copy_done(prefetch_ev)
+                prefetch_ev = None
             executor = cache.cpu_executor
             assert executor is not None
             gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(
                 self.layer_id, topk_ids, topk_weights, clamp=False
             )
-            # Fire PCIe H2D FIRST, then wake CPU 40T IMMEDIATELY (before split_hit_miss) so CPU critical path starts 2 us earlier!
+            # Fire PCIe H2D FIRST, then wake CPU IMMEDIATELY (before split_hit_miss) so CPU critical path starts 2 us earlier!
             done = cache.copy_missing_async_q38(bank_split=True)
             pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
             ext.split_hit_miss_routes(gpu_slots, cache.evict_slots, cache.num_indices, hit_slots, miss_slots)
+            if post_h2d_hook is not None:
+                # Launch Layer L+1 prefetch immediately after L's ensure+H2D_true+CPU submit:
+                # L's slots hold max LRU timestamp so prefetch(L+1) cannot evict them, predictor
+                # (~24us) hides inside CPU_GEMV(L), and H2D_pref(L+1) gets the full Shared+Hit+Miss+CPU+Attn window!
+                post_h2d_hook()
+            shared_fn()
+            if prefetch_ev is not None:
+                # Guarantee prefetched slots (disjoint _pref_* buffers) landed before Hit_MoE reads them.
+                cache.wait_copy_done(prefetch_ev)
         else:
+            if prefetch_shared_plan and prefetch_ev is not None:
+                # Legacy shared-plan path must fence before ensure_experts overwrites cache.evict_slots.
+                cache.wait_copy_done(prefetch_ev)
+                prefetch_ev = None
+            # Prefetch uses dedicated _pref_* plan buffers disjoint from evict_slots/src_indices/num_indices,
+            # so ensure_experts + back-to-back H2D_true + shared_fn() execute BEFORE waiting on prefetch_ev!
             cache.ensure_experts(self.layer_id, topk_ids)
             done = cache.copy_missing_async_q38(bank_split=True)
             ext.split_hit_miss_routes(topk_ids, cache.evict_slots, cache.num_indices, hit_slots, miss_slots)
             gpu_w = topk_weights
-
-        # 1. Main Compute Stream: Shared Expert (GU + Gate + Down) runs completely under PCIe H2D!
-        shared_fn()
+            if post_h2d_hook is not None:
+                post_h2d_hook()
+            # 1. Main Compute Stream: Shared Expert runs completely under H2D_pref tail / H2D_true!
+            shared_fn()
+            if prefetch_ev is not None:
+                # Guarantee all prefetched expert slots have landed before Hit_MoE reads them.
+                cache.wait_copy_done(prefetch_ev)
 
         views = cache.pool_bank_views(self.layer_id)
         if is_zip_bf16:
@@ -888,6 +924,176 @@ class OffloadMoELayer(MoELayer):
         if is_hybrid:
             return cache.cpu_executor.decode_sync(pending, add_to=gpu_routed)
         return gpu_routed
+
+    def can_pingpong_routed(self, m_sub: int) -> bool:
+        """True when this layer supports pure-GPU 0T dual-microbatch Ping-Pong (ZipBF16 / FP8 TC16/32)."""
+        cache = self.offload_cache
+        if cache is None or cache.decode_target == "hybrid" or cache.is_cpu_layer(self.layer_id):
+            return False
+        if not (getattr(cache, "_zip_bf16_blob_mode", False) or cache.quant_format == "fp8_block"):
+            return False
+        if m_sub < 2 or m_sub > 32 or (m_sub * self.top_k) > 512:
+            return False
+        from freetoken.models.qwen4_exp.zip_mega_q38 import tc16_moe_enabled
+
+        return bool(tc16_moe_enabled() and self.activation == "silu" and float(self.alpha) == 1.0)
+
+    def begin_pingpong_routed(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        *,
+        mb_slot: int,
+    ):
+        """Phase 1 of M3-c Ping-Pong: true router top-k + LRU ensure + async bank-split H2D into ``mb_slot``."""
+        from freetoken.models.qwen4_exp.zip_mega_q38 import load_zip_mega_ext
+
+        cache = self.offload_cache
+        assert cache is not None
+        ext = load_zip_mega_ext()
+        topk_weights, topk_ids = fused_topk(
+            hidden_states=hidden_states,
+            gating_output=router_logits,
+            topk=self.top_k,
+            renormalize=self.renormalize,
+        )
+        dev = hidden_states.device
+        M_tok = int(hidden_states.shape[0])
+        topk = int(topk_ids.shape[1])
+        slot = int(mb_slot) & 1
+
+        hm_map = getattr(cache, "_pp_hit_miss_map", None)
+        if hm_map is None:
+            hm_map = {}
+            cache._pp_hit_miss_map = hm_map
+        hm = hm_map.get((M_tok, topk, slot))
+        if hm is None:
+            hm = (
+                torch.empty((M_tok, topk), dtype=torch.int32, device=dev),
+                torch.empty((M_tok, topk), dtype=torch.int32, device=dev),
+            )
+            hm_map[(M_tok, topk, slot)] = hm
+        hit_slots, miss_slots = hm
+
+        cache.ensure_experts(self.layer_id, topk_ids, plan_slot=slot)
+        done = cache.copy_missing_async_q38(bank_split=True, plan_slot=slot)
+        ev_slots = cache.evict_slots if slot == 0 else cache._pp_evict_slots
+        num_idx = cache.num_indices if slot == 0 else cache._pp_num_indices
+        ext.split_hit_miss_routes(topk_ids, ev_slots, num_idx, hit_slots, miss_slots)
+        return (hidden_states, topk_weights, hit_slots, miss_slots, done, slot)
+
+    def run_pingpong_hits(self, state):
+        """Phase 2 of M3-c Ping-Pong: compute all resident Hit experts for ``mb_slot`` under in-flight H2D."""
+        from freetoken.models.qwen4_exp.zip_mega_q38 import load_zip_mega_ext
+
+        hidden_states, gpu_w, hit_slots, miss_slots, done, slot = state
+        cache = self.offload_cache
+        assert cache is not None
+        ext = load_zip_mega_ext()
+        dev = hidden_states.device
+        M_tok = int(hidden_states.shape[0])
+        topk = int(hit_slots.shape[1])
+        map_cols = 16 if M_tok <= 16 else 32
+        pack_fn = ext.pack_unique_slots_tc16 if map_cols == 16 else ext.pack_unique_slots_tc32
+        views = cache.pool_bank_views(self.layer_id)
+        x_c = hidden_states.contiguous()
+        w_c = gpu_w.contiguous()
+
+        if getattr(cache, "_zip_bf16_blob_mode", False):
+            gu_blobs, dn_blobs = views[0], views[1]
+            H_dim = int(hidden_states.shape[1])
+            I_dim = 512 if H_dim == 2048 else 640
+            tsc_map = getattr(cache, "_pp_zip_bf16_tc16_scratch", None)
+            if tsc_map is None:
+                tsc_map = {}
+                cache._pp_zip_bf16_tc16_scratch = tsc_map
+            tkey = (M_tok, topk, H_dim, I_dim, slot)
+            sc_tc = tsc_map.get(tkey)
+            if sc_tc is None:
+                sc_tc = (
+                    torch.empty((M_tok * topk,), dtype=torch.int32, device=dev),
+                    torch.empty((M_tok * topk, map_cols), dtype=torch.int16, device=dev),
+                    torch.empty((M_tok * topk,), dtype=torch.int32, device=dev),
+                    torch.empty((M_tok * topk, map_cols), dtype=torch.int16, device=dev),
+                    torch.empty((M_tok * topk, I_dim), dtype=torch.bfloat16, device=dev),
+                    torch.empty((M_tok, topk, H_dim), dtype=torch.bfloat16, device=dev),
+                    torch.empty((M_tok, H_dim), dtype=torch.bfloat16, device=dev),
+                )
+                tsc_map[tkey] = sc_tc
+            u_hit, map_hit, u_miss, map_miss, ic2, ic3, out_buf = sc_tc
+            ic3.zero_()
+            pack_fn(hit_slots, u_hit, map_hit)
+            pack_fn(miss_slots, u_miss, map_miss)
+            ext.zip_bf16_tc16_moe_gu_silu(x_c, gu_blobs, u_hit, map_hit, ic2)
+            ext.zip_bf16_tc16_moe_down(ic2, dn_blobs, w_c, u_hit, map_hit, ic3)
+            return ("zip_bf16", x_c, w_c, gu_blobs, dn_blobs, u_miss, map_miss, ic2, ic3, out_buf, done)
+
+        from freetoken.moe.legacy_format import canonical_role
+
+        t = {canonical_role(name): v for name, v in zip(cache.bank_schema, views)}
+        gu, gu_s, dn, dn_s = t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"]
+        inter = gu.shape[1] // 2
+        H = hidden_states.shape[1]
+        dt = hidden_states.dtype
+        ftc_map = getattr(cache, "_pp_fp8_tc16_scratch", None)
+        if ftc_map is None:
+            ftc_map = {}
+            cache._pp_fp8_tc16_scratch = ftc_map
+        fkey = (M_tok, topk, inter, H, slot)
+        fsc_tc = ftc_map.get(fkey)
+        if fsc_tc is None:
+            fsc_tc = (
+                torch.empty((M_tok * topk,), dtype=torch.int32, device=dev),
+                torch.empty((M_tok * topk, map_cols), dtype=torch.int16, device=dev),
+                torch.empty((M_tok * topk,), dtype=torch.int32, device=dev),
+                torch.empty((M_tok * topk, map_cols), dtype=torch.int16, device=dev),
+                torch.empty((M_tok * topk, inter), device=dev, dtype=dt),
+                torch.empty((M_tok, topk, H), device=dev, dtype=dt),
+                torch.empty((M_tok, H), device=dev, dtype=dt),
+            )
+            ftc_map[fkey] = fsc_tc
+        u_hit, map_hit, u_miss, map_miss, ic2, ic3, out_buf = fsc_tc
+        ic3.zero_()
+        pack_fn(hit_slots, u_hit, map_hit)
+        pack_fn(miss_slots, u_miss, map_miss)
+        ext.fp8_tc16_moe_gu_silu(x_c, gu, gu_s, u_hit, map_hit, ic2)
+        ext.fp8_tc16_moe_down(ic2, dn, dn_s, w_c, u_hit, map_hit, ic3)
+        return ("fp8", x_c, w_c, gu, gu_s, dn, dn_s, u_miss, map_miss, ic2, ic3, out_buf, done)
+
+    def finish_pingpong_misses(self, hit_ctx) -> torch.Tensor:
+        """Phase 3 of M3-c Ping-Pong: wait bank-split events, run Miss GU + Miss Down, reduce."""
+        from freetoken.kernel import moe_sum_reduce_triton
+        from freetoken.models.qwen4_exp.zip_mega_q38 import load_zip_mega_ext
+
+        cache = self.offload_cache
+        assert cache is not None
+        ext = load_zip_mega_ext()
+        if hit_ctx[0] == "zip_bf16":
+            _, x_c, w_c, gu_blobs, dn_blobs, u_miss, map_miss, ic2, ic3, out_buf, done = hit_ctx
+            if isinstance(done, tuple):
+                cache.wait_copy_done(done[0])
+                ext.zip_bf16_tc16_moe_gu_silu(x_c, gu_blobs, u_miss, map_miss, ic2)
+                cache.wait_copy_done(done[1])
+                ext.zip_bf16_tc16_moe_down(ic2, dn_blobs, w_c, u_miss, map_miss, ic3)
+            else:
+                cache.wait_copy_done(done)
+                ext.zip_bf16_tc16_moe_gu_silu(x_c, gu_blobs, u_miss, map_miss, ic2)
+                ext.zip_bf16_tc16_moe_down(ic2, dn_blobs, w_c, u_miss, map_miss, ic3)
+            moe_sum_reduce_triton(ic3, out_buf)
+            return out_buf
+
+        _, x_c, w_c, gu, gu_s, dn, dn_s, u_miss, map_miss, ic2, ic3, out_buf, done = hit_ctx
+        if isinstance(done, tuple):
+            cache.wait_copy_done(done[0])
+            ext.fp8_tc16_moe_gu_silu(x_c, gu, gu_s, u_miss, map_miss, ic2)
+            cache.wait_copy_done(done[1])
+            ext.fp8_tc16_moe_down(ic2, dn, dn_s, w_c, u_miss, map_miss, ic3)
+        else:
+            cache.wait_copy_done(done)
+            ext.fp8_tc16_moe_gu_silu(x_c, gu, gu_s, u_miss, map_miss, ic2)
+            ext.fp8_tc16_moe_down(ic2, dn, dn_s, w_c, u_miss, map_miss, ic3)
+        moe_sum_reduce_triton(ic3, out_buf)
+        return out_buf
 
     def _prefill_routed(
         self,

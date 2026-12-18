@@ -33,7 +33,6 @@ from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
 
-_TRUE = {"1", "true", "yes", "on"}
 _EXT = None
 
 
@@ -101,6 +100,91 @@ def xlayer_prefetch_k(
         return 0
 
 
+def resolve_runtime_offload_lookahead(
+    cache,
+    m_tok: int,
+    *,
+    hidden_size: int = 2048,
+    is_linear: bool = True,
+    is_verify: bool = False,
+    gctx=None,
+    residency_override: float | None = None,
+):
+    """Resolve M3-b shadow-bounded lookahead plan for offload (0T) and hybrid (GPU+CPU) across Qwen4 & Qwen3.8."""
+    from freetoken.zip_config import zipinfer_active
+    from freetoken.zip_planner import OffloadLookaheadPlan, solve_offload_lookahead
+
+    if cache is None:
+        return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+    is_hybrid = getattr(cache, "decode_target", "") == "hybrid"
+    raw_hyb = os.getenv("FREETOKEN_HYBRID_LOOKAHEAD", "").strip().lower()
+    raw_off = os.getenv("FREETOKEN_OFFLOAD_LOOKAHEAD", "").strip().lower()
+    if is_hybrid:
+        env_mode = raw_hyb or raw_off or "auto"
+    else:
+        env_mode = raw_off or "auto"
+    if not zipinfer_active() and not (raw_hyb if is_hybrid else raw_off):
+        return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+
+    if env_mode in ("0", "off", "false", "none", "disabled", "legacy"):
+        return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+
+    if gctx is None:
+        from freetoken.core import get_global_ctx
+        gctx = get_global_ctx()
+    cfg = getattr(gctx, "config", None)
+    kv_pool = getattr(gctx, "kv_cache", None)
+    strat = str(
+        getattr(cfg, "moe_strategy", "")
+        or ("hybrid" if is_hybrid else "offload")
+    )
+    if strat not in ("offload", "hybrid"):
+        return OffloadLookaheadPlan("off", 0, 0, fast_pred=False)
+    kv_tier = str(getattr(kv_pool, "tier", getattr(kv_pool, "_tier", "vram_zip")))
+
+    num_layers = max(1, int(getattr(cache, "num_layers", 40)))
+    num_experts = max(1, int(getattr(cache, "num_experts", 256)))
+    total_e = num_layers * num_experts
+    if residency_override is not None:
+        residency_f = float(residency_override)
+    else:
+        act_slots = int(getattr(cache, "active_slots", getattr(cache, "cache_size", 0)))
+        residency_f = float(act_slots) / float(total_e)
+
+    row_bytes_list = getattr(cache, "_row_bytes", None)
+    if row_bytes_list and len(row_bytes_list) > 0:
+        slot_mib = sum(int(x) for x in row_bytes_list[0]) / 1_048_576.0
+    else:
+        slot_mib = 4.6875 if hidden_size >= 2560 else 4.45
+    topk = 10 if num_experts >= 512 else 8
+
+    k_raw = os.getenv("FREETOKEN_OFFLOAD_LOOKAHEAD_K", "").strip()
+    mf_raw = os.getenv("FREETOKEN_OFFLOAD_LOOKAHEAD_MAX_FETCH", "").strip()
+    fast_pred = os.getenv("FREETOKEN_OFFLOAD_LOOKAHEAD_FAST", "0").strip().lower() in ("1", "true", "yes", "on")
+    k_override = int(k_raw) if k_raw.isdigit() else None
+    mf_override = int(mf_raw) if mf_raw.isdigit() else None
+
+    cal_bw = getattr(cache, "hybrid_calibrated_bw", None)
+    cpu_b1_gbs = float(cal_bw["cpu_b1_gbs"]) if isinstance(cal_bw, dict) and "cpu_b1_gbs" in cal_bw else None
+    return solve_offload_lookahead(
+        residency_f=residency_f,
+        num_experts=num_experts,
+        topk=topk,
+        expert_slot_mib=slot_mib,
+        m_tok=int(m_tok),
+        hidden_size=int(hidden_size),
+        is_linear=bool(is_linear),
+        is_verify=bool(is_verify),
+        kv_tier=kv_tier,
+        moe_strategy=strat,
+        env_mode=env_mode,
+        k_override=k_override,
+        max_fetch_override=mf_override,
+        fast_pred=fast_pred,
+        cpu_b1_gbs=cpu_b1_gbs,
+    )
+
+
 def resolve_runtime_prefetch_k(cache, verify_width: int = 1, gctx=None) -> int:
     """Resolve Eq. (9) prefetch depth from live execution-plan config, KV pool, and cache."""
     if gctx is None:
@@ -153,35 +237,21 @@ def resolve_runtime_prefetch_k(cache, verify_width: int = 1, gctx=None) -> int:
     )
 
 
-def load_zip_mega_ext():
+def load_zip_mega_ext(device: torch.device | int | None = None):
     global _EXT
     if _EXT is not None:
         return _EXT
-    from torch.utils.cpp_extension import load
+    from freetoken.kernel._jit import load_cuda_ext
 
-    import tempfile
     pkg_root = Path(__file__).resolve().parents[2]
     csrc = pkg_root / "kernel/csrc/zipmega/zip_q38_megakernel.cu"
-    base_ext = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(
-        os.path.expanduser("~"), ".cache", "freetoken", "torch_extensions"
-    )
-    build_dir = Path(base_ext) / "zip_q38_megakernel_v4"
-    try:
-        build_dir.mkdir(parents=True, exist_ok=True)
-        if not os.access(build_dir, os.W_OK):
-            raise PermissionError("read-only build_dir")
-    except OSError:
-        build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / "zip_q38_megakernel_v4"
-        build_dir.mkdir(parents=True, exist_ok=True)
-    from freetoken.kernel.zipmp import ensure_torch_cuda_home
-
-    ensure_torch_cuda_home()
-    _EXT = load(
+    _EXT = load_cuda_ext(
         name="zip_q38_megakernel_v4_ext",
-        sources=[str(csrc)],
-        build_directory=str(build_dir),
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_89", "-lineinfo", "--ptxas-options=-v"],
-        verbose=False,
+        sources=[csrc],
+        build_subdir="zip_q38_megakernel_sm{sm}_v4",
+        device=device,
+        fast_math=True,
+        lineinfo=True,
     )
     return _EXT
 
@@ -249,7 +319,8 @@ class _ZipScratchPool:
         self.x_final = torch.empty(2560, dtype=dtype, device=device)
         self.logits_1d = torch.empty(248320, dtype=dtype, device=device)
         self.fallback_slot0 = torch.zeros(1, dtype=torch.int32, device=device)
-        # P3-B3 speculative router prediction buffer
+        # P3-B3 speculative router prediction buffers (g_x_pred strictly disjoint from g_x for Full-Layer lookahead!)
+        self.g_x_pred = torch.empty(2560, dtype=dtype, device=device)
         self.g_router_pred = torch.empty(512, dtype=dtype, device=device)
 
     def decode_linear_weight(self, ext, zf: list[torch.Tensor], N: int, K: int, blk: int) -> torch.Tensor:
@@ -487,7 +558,9 @@ def _compress_lm_head(ext, lm_head, scratch: _ZipScratchPool) -> tuple[list[torc
     return zf_lm, raw_bytes, comp_bytes
 
 
-def _attach_layer_decode_megakernel(ext, layer, scratch: _ZipScratchPool, mode: str = "opt") -> None:
+def _attach_layer_decode_megakernel(
+    ext, layer, scratch: _ZipScratchPool, mode: str = "opt", next_layer=None
+) -> None:
     """Hook Qwen4ExpDecoderLayer.forward so M=1 decode executes our Zip-Megakernel!
     mode='opt' (default): Occupancy-Aware Stage-Fused v4 (5-6 CTAs/SM, ~90% DRAM SOL).
     mode='coop': 1-Launch Cooperative Megakernel v3 (for paper ablation).
@@ -539,18 +612,65 @@ def _attach_layer_decode_megakernel(ext, layer, scratch: _ZipScratchPool, mode: 
             R_1d = hidden.view(-1)
             use_overlap = (not use_coop) and decode_overlap_enabled() and hasattr(self.mlp.experts, "forward_decode_overlapped")
             if use_overlap:
-                prefetch_ev = None
+                prefetch_ev = getattr(batch, "_xlayer_pref_ev", None)
+                if prefetch_ev is not None:
+                    batch._xlayer_pref_ev = None
                 cache = getattr(self.mlp.experts, "offload_cache", None)
-                k_pref = resolve_runtime_prefetch_k(cache, verify_width=int(hidden.shape[0]), gctx=get_global_ctx())
-                if k_pref > 0:
-                    if cache is not None and not cache.is_cpu_layer(layer_id):
-                        ext.zip_q38_xlayer_predict_router(
-                            R_1d, mlp_hc_norm, mlp_hc_down, mlp_hc_up, router_zf,
-                            scratch.g_rn, scratch.g_partials, scratch.g_x, scratch.g_router_pred,
+                post_h2d_hook = None
+                prefetch_shared_plan = False
+                la_env = os.getenv("FREETOKEN_OFFLOAD_LOOKAHEAD", "auto").strip().lower()
+                if cache is not None and not cache.is_cpu_layer(layer_id):
+                    if la_env == "legacy":
+                        k_pref = resolve_runtime_prefetch_k(cache, verify_width=int(hidden.shape[0]), gctx=ctx)
+                        if k_pref > 0:
+                            ext.zip_q38_xlayer_predict_router(
+                                R_1d, mlp_hc_norm, mlp_hc_down, mlp_hc_up, router_zf,
+                                scratch.g_rn, scratch.g_partials, scratch.g_x_pred, scratch.g_router_pred,
+                            )
+                            pred_ids = torch.topk(scratch.g_router_pred.view(1, 512), k=k_pref, dim=-1).indices.to(torch.int32)
+                            cache.ensure_experts(layer_id, pred_ids)
+                            prefetch_ev = cache.copy_missing_async_q38(bank_split=False)
+                            prefetch_shared_plan = True
+                    else:
+                        res_ov = getattr(ctx, "_graph_residency_override", None)
+                        plan = resolve_runtime_offload_lookahead(
+                            cache, 1, hidden_size=2560, is_linear=True, is_verify=False,
+                            gctx=ctx, residency_override=res_ov,
                         )
-                        pred_ids = torch.topk(scratch.g_router_pred.view(1, 512), k=k_pref, dim=-1).indices.to(torch.int32)
-                        cache.ensure_experts(layer_id, pred_ids)
-                        prefetch_ev = cache.copy_missing_async_q38(bank_split=False)
+                        if plan.mode == "half" or (plan.mode == "full" and prefetch_ev is None):
+                            ext.zip_q38_xlayer_predict_router(
+                                R_1d, mlp_hc_norm, mlp_hc_down, mlp_hc_up, router_zf,
+                                scratch.g_rn, scratch.g_partials, scratch.g_x_pred, scratch.g_router_pred,
+                            )
+                            pred_ids = torch.topk(scratch.g_router_pred.view(1, 512), k=plan.k_pref, dim=-1).indices.to(torch.int32)
+                            cache.prefetch_experts_capped(layer_id, pred_ids, plan.max_fetch, plan_slot=layer_id & 1)
+                            prefetch_ev = cache.copy_prefetch_async(layer_id, plan_slot=layer_id & 1)
+                        nxt = next_layer
+                        if plan.mode == "full" and nxt is not None and not cache.is_cpu_layer(nxt._layer_id):
+                            nxt_plan = resolve_runtime_offload_lookahead(
+                                cache, 1, hidden_size=2560, is_linear=nxt._is_linear, is_verify=False,
+                                gctx=ctx, residency_override=res_ov,
+                            )
+                            if nxt_plan.mode == "full" and nxt_plan.max_fetch > 0:
+                                nxt_mhc = nxt.mlp_hyper_connection
+                                nxt_norm = nxt_mhc.hc_norm.weight.contiguous()
+                                nxt_down = nxt_mhc.input_mix_weight_down_block_inject._zf
+                                nxt_up = nxt_mhc.input_mix_weight_up._zf
+                                nxt_rtr = nxt.mlp.gate._zf
+                                nxt_lid = nxt._layer_id
+
+                                def _post_h2d_full():
+                                    ext.zip_q38_xlayer_predict_router(
+                                        R_1d, nxt_norm, nxt_down, nxt_up, nxt_rtr,
+                                        scratch.g_rn, scratch.g_partials, scratch.g_x_pred, scratch.g_router_pred,
+                                    )
+                                    p_ids = torch.topk(
+                                        scratch.g_router_pred.view(1, 512), k=nxt_plan.k_pref, dim=-1
+                                    ).indices.to(torch.int32)
+                                    cache.prefetch_experts_capped(nxt_lid, p_ids, nxt_plan.max_fetch, plan_slot=nxt_lid & 1)
+                                    batch._xlayer_pref_ev = cache.copy_prefetch_async(nxt_lid, plan_slot=nxt_lid & 1)
+
+                                post_h2d_hook = _post_h2d_full
                 ext.zip_q38_layer_gdn_opt_router_only(
                     R_1d, attn_hc_norm, attn_hc_down, attn_hc_up,
                     gdn_in_zf, conv_w, A_log, dt_bias, gdn_norm, gdn_out_zf,
@@ -570,7 +690,11 @@ def _attach_layer_decode_megakernel(ext, layer, scratch: _ZipScratchPool, mode: 
                         scratch.g_shared_mid, scratch.g_shared_gate, scratch.g_shared_out,
                     )
 
-                routed = self.mlp.experts.forward_decode_overlapped(x_mlp_2d, router_2d, _run_shared, prefetch_ev=prefetch_ev)
+                routed = self.mlp.experts.forward_decode_overlapped(
+                    x_mlp_2d, router_2d, _run_shared,
+                    prefetch_ev=prefetch_ev, post_h2d_hook=post_h2d_hook,
+                    prefetch_shared_plan=prefetch_shared_plan,
+                )
                 ext.zip_q38_mlp_combine(
                     R_1d, routed.view(-1), scratch.g_shared_out, scratch.g_shared_gate, scratch.g_s_mlp
                 )
@@ -633,19 +757,67 @@ def _attach_layer_decode_megakernel(ext, layer, scratch: _ZipScratchPool, mode: 
             # Use static batch.positions[:1] (int32 device tensor, CUDA-graph safe!)
             pos_1d = batch.positions[:1]
             use_overlap = (not use_coop) and decode_overlap_enabled() and hasattr(self.mlp.experts, "forward_decode_overlapped")
-            prefetch_ev = None
+            prefetch_ev = getattr(batch, "_xlayer_pref_ev", None) if use_overlap else None
+            if prefetch_ev is not None:
+                batch._xlayer_pref_ev = None
+            post_h2d_hook = None
+            prefetch_shared_plan = False
             if use_overlap:
+                ctx = get_global_ctx()
                 cache = getattr(self.mlp.experts, "offload_cache", None)
-                k_pref = resolve_runtime_prefetch_k(cache, verify_width=int(hidden.shape[0]), gctx=get_global_ctx())
-                if k_pref > 0:
-                    if cache is not None and not cache.is_cpu_layer(layer_id):
-                        ext.zip_q38_xlayer_predict_router(
-                            R_1d, mlp_hc_norm, mlp_hc_down, mlp_hc_up, router_zf,
-                            scratch.g_rn, scratch.g_partials, scratch.g_x, scratch.g_router_pred,
+                la_env = os.getenv("FREETOKEN_OFFLOAD_LOOKAHEAD", "auto").strip().lower()
+                if cache is not None and not cache.is_cpu_layer(layer_id):
+                    if la_env == "legacy":
+                        k_pref = resolve_runtime_prefetch_k(cache, verify_width=int(hidden.shape[0]), gctx=ctx)
+                        if k_pref > 0:
+                            ext.zip_q38_xlayer_predict_router(
+                                R_1d, mlp_hc_norm, mlp_hc_down, mlp_hc_up, router_zf,
+                                scratch.g_rn, scratch.g_partials, scratch.g_x_pred, scratch.g_router_pred,
+                            )
+                            pred_ids = torch.topk(scratch.g_router_pred.view(1, 512), k=k_pref, dim=-1).indices.to(torch.int32)
+                            cache.ensure_experts(layer_id, pred_ids)
+                            prefetch_ev = cache.copy_missing_async_q38(bank_split=False)
+                            prefetch_shared_plan = True
+                    else:
+                        res_ov = getattr(ctx, "_graph_residency_override", None)
+                        plan = resolve_runtime_offload_lookahead(
+                            cache, 1, hidden_size=2560, is_linear=False, is_verify=False,
+                            gctx=ctx, residency_override=res_ov,
                         )
-                        pred_ids = torch.topk(scratch.g_router_pred.view(1, 512), k=k_pref, dim=-1).indices.to(torch.int32)
-                        cache.ensure_experts(layer_id, pred_ids)
-                        prefetch_ev = cache.copy_missing_async_q38(bank_split=False)
+                        if plan.mode == "half" or (plan.mode == "full" and prefetch_ev is None):
+                            ext.zip_q38_xlayer_predict_router(
+                                R_1d, mlp_hc_norm, mlp_hc_down, mlp_hc_up, router_zf,
+                                scratch.g_rn, scratch.g_partials, scratch.g_x_pred, scratch.g_router_pred,
+                            )
+                            pred_ids = torch.topk(scratch.g_router_pred.view(1, 512), k=plan.k_pref, dim=-1).indices.to(torch.int32)
+                            cache.prefetch_experts_capped(layer_id, pred_ids, plan.max_fetch, plan_slot=layer_id & 1)
+                            prefetch_ev = cache.copy_prefetch_async(layer_id, plan_slot=layer_id & 1)
+                        nxt = next_layer
+                        if plan.mode == "full" and nxt is not None and not cache.is_cpu_layer(nxt._layer_id):
+                            nxt_plan = resolve_runtime_offload_lookahead(
+                                cache, 1, hidden_size=2560, is_linear=nxt._is_linear, is_verify=False,
+                                gctx=ctx, residency_override=res_ov,
+                            )
+                            if nxt_plan.mode == "full" and nxt_plan.max_fetch > 0:
+                                nxt_mhc = nxt.mlp_hyper_connection
+                                nxt_norm = nxt_mhc.hc_norm.weight.contiguous()
+                                nxt_down = nxt_mhc.input_mix_weight_down_block_inject._zf
+                                nxt_up = nxt_mhc.input_mix_weight_up._zf
+                                nxt_rtr = nxt.mlp.gate._zf
+                                nxt_lid = nxt._layer_id
+
+                                def _post_h2d_full_qsa():
+                                    ext.zip_q38_xlayer_predict_router(
+                                        R_1d, nxt_norm, nxt_down, nxt_up, nxt_rtr,
+                                        scratch.g_rn, scratch.g_partials, scratch.g_x_pred, scratch.g_router_pred,
+                                    )
+                                    p_ids = torch.topk(
+                                        scratch.g_router_pred.view(1, 512), k=nxt_plan.k_pref, dim=-1
+                                    ).indices.to(torch.int32)
+                                    cache.prefetch_experts_capped(nxt_lid, p_ids, nxt_plan.max_fetch, plan_slot=nxt_lid & 1)
+                                    batch._xlayer_pref_ev = cache.copy_prefetch_async(nxt_lid, plan_slot=nxt_lid & 1)
+
+                                post_h2d_hook = _post_h2d_full_qsa
             # 1. Pre-QSA Zip-Megakernel (HC_attn + QKV_Idx_proj + GemmaNorm + mRoPE64!)
             if use_coop:
                 ext.zip_q38_layer_qsa_pre_coop(
@@ -708,7 +880,11 @@ def _attach_layer_decode_megakernel(ext, layer, scratch: _ZipScratchPool, mode: 
                         scratch.g_shared_mid, scratch.g_shared_gate, scratch.g_shared_out,
                     )
 
-                routed = self.mlp.experts.forward_decode_overlapped(x_mlp_2d, router_2d, _run_shared_qsa, prefetch_ev=prefetch_ev)
+                routed = self.mlp.experts.forward_decode_overlapped(
+                    x_mlp_2d, router_2d, _run_shared_qsa,
+                    prefetch_ev=prefetch_ev, post_h2d_hook=post_h2d_hook,
+                    prefetch_shared_plan=prefetch_shared_plan,
+                )
                 ext.zip_q38_mlp_combine(
                     R_1d, routed.view(-1), scratch.g_shared_out, scratch.g_shared_gate, scratch.g_s_mlp
                 )
@@ -768,7 +944,8 @@ def attach_q38_zip_mega(model, config, device: torch.device) -> dict[str, Any]:
     raw_total = 0
     comp_total = 0
 
-    for layer in lm.model.layers.op_list:
+    all_layers = lm.model.layers.op_list
+    for l_idx, layer in enumerate(all_layers):
         for hc in (layer.attn_hyper_connection, layer.mlp_hyper_connection):
             _, rb, cb = _compress_linear_op(ext, hc.input_mix_weight_down_block_inject, scratch)
             raw_total += rb; comp_total += cb
@@ -796,8 +973,10 @@ def attach_q38_zip_mega(model, config, device: torch.device) -> dict[str, Any]:
         _, rb, cb = _compress_linear_op(ext, layer.mlp.shared_expert.down_proj, scratch)
         raw_total += rb; comp_total += cb
 
-        if is_q38_mega:
-            _attach_layer_decode_megakernel(ext, layer, scratch, mode=mode)
+    if is_q38_mega:
+        for l_idx, layer in enumerate(all_layers):
+            nxt_layer = all_layers[l_idx + 1] if (l_idx + 1) < len(all_layers) else None
+            _attach_layer_decode_megakernel(ext, layer, scratch, mode=mode, next_layer=nxt_layer)
 
     # Final hyper_connection_mixer (use_combine=False)
     fhc = lm.model.hyper_connection_mixer

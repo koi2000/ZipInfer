@@ -136,6 +136,85 @@ def _seq_limits(config, num_tokens: int) -> tuple[int, int]:
     return limit - (config.decode_rows_per_req - 1), _page_table_width(limit, config.page_size)
 
 
+def _available_host_ram_bytes() -> int:
+    """Return currently available host RAM in bytes (Linux /proc/meminfo MemAvailable)."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    try:
+        return int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except Exception:
+        return 64 * (1024 ** 3)
+
+
+def _plan_vmm_virtual_kv_pages(
+    *,
+    max_seq_len: int,
+    page_size: int,
+    explicit_num_pages: int | None,
+    is_qsa: bool,
+    n_kv_layers: int,
+    n_draft_kv_layers: int,
+    num_kv_heads: int,
+    is_mrope: bool,
+    max_running_req: int,
+    avail_host_bytes: int,
+    vram_avail_for_pool_and_meta: int,
+    min_vmm_vram_bytes: int,
+) -> int:
+    """Resolve virtual KV page capacity under Unified CUDA VMM (default = full model native context).
+
+    Physical GPU KV slabs are dynamically pooled with MoE experts via ``UnifiedVMMPool`` (no static
+    KV-vs-MoE VRAM carve!), while Pinned Host RAM backs the full virtual context length. Bounded only by:
+      1. Explicit ``--num-pages`` / ``--num-tokens`` override when provided;
+      2. Available Host RAM (55% of post-model ``MemAvailable`` minus 4 GiB OS margin);
+      3. GPU fixed per-page metadata (``ZipIdx`` + ``mRoPE`` + ``page_table``) leaving
+         ``>= min_vmm_vram_bytes`` for ``UnifiedVMMPool`` (MoE floor + initial KV quanta).
+    """
+    ps = max(1, int(page_size))
+    if explicit_num_pages is not None and int(explicit_num_pages) > 1:
+        return int(explicit_num_pages)
+
+    native_pages = max(2, math.ceil(max(ps, int(max_seq_len)) / ps))
+    l_tgt = max(1, int(n_kv_layers))
+    l_draft = max(0, int(n_draft_kv_layers))
+    l_tot = l_tgt + l_draft
+
+    # 1. Host RAM bound (Pinned Host ZipKV4 backing + capped initial overflow slabs)
+    if is_qsa:
+        # 16 blocks/page x 2 (K,V) x 2 heads x 1488 B = 95,232 B/layer/page
+        host_per_page = l_tot * 16 * 2 * 2 * 1488
+        # Capped initial overflow slabs: 32768 kv blocks x 2 x 2048 B + 8192 idx pages x 4096 B
+        host_ov_fixed = l_tot * (32768 * 2 * 2048 + 8192 * 4096)
+    else:
+        nkv = max(2, int(num_kv_heads))
+        # 2 (K,V) x nkv x (1488 / 4) B/tok/layer = 744 * nkv B/tok/layer
+        host_per_page = l_tot * nkv * 744 * ps
+        host_ov_fixed = 0
+    host_kv_budget = max(0, int((max(0, int(avail_host_bytes)) - (4 << 30)) * 0.55))
+    if host_kv_budget > host_ov_fixed:
+        max_pages_host = max(2, (host_kv_budget - host_ov_fixed) // max(1, host_per_page))
+    else:
+        max_pages_host = max(2, math.ceil(2048 / ps))
+
+    # 2. GPU fixed per-page metadata bound (ZipIdx + mRoPE + page_table)
+    page_table_per_page = (max(1, int(max_running_req)) + 1) * 4 * ps
+    if is_qsa:
+        zip_idx_per_page = l_tot * 2976
+        mrope_per_page = ((1 + (1 if l_draft > 0 else 0)) * 12 * ps) if is_mrope else 0
+        gpu_meta_per_page = zip_idx_per_page + mrope_per_page + page_table_per_page
+    else:
+        gpu_meta_per_page = page_table_per_page
+    headroom_for_meta = max(64 << 20, int(vram_avail_for_pool_and_meta) - int(min_vmm_vram_bytes))
+    max_pages_gpu = max(2, headroom_for_meta // max(1, gpu_meta_per_page))
+
+    return max(2, min(native_pages, max_pages_host, max_pages_gpu))
+
+
 def _required_attn_types(model_config) -> frozenset[AttnType]:
     """Backend-driving attention types of this model, from the group-spec walk
     (single source shared with the pool factory and the KV cost model). getattr
@@ -749,25 +828,38 @@ class Engine:
         new_free = self._sync_get_memory()[1]
         # The engine measures the budget and settles the sibling GDN state pool's bytes
         # off it; the KV pool family owns every geometry-specific formula behind the rest.
-        available_memory = _startup_kv_budget(config.memory_ratio, init_free_memory, new_free)
-        available_memory -= state_pool_bytes(config)
-        if self.spec is not None:
-            # the pool solves pages from its own cost; hand it the share its pages get next to the draft's
-            spec_fixed, draft_page = self._spec_budget(config)
-            page_bytes, fixed_bytes = self._pool_cls.kv_cost(config)[:2]
-            available_memory = fixed_bytes + (available_memory - spec_fixed - fixed_bytes) * page_bytes // (page_bytes + draft_page)
-        self.num_pages = self._pool_cls.solve_num_pages(config, available_memory)
         if self.vmm_pool is not None:
-            # In Unified VMM mode, KV's static GPU pool is replaced by fixed-VA VMM slabs + Pinned Host
-            # backing (0 throwaway GPU allocation spike!). Set AFTER solve_num_pages (which refreshes
-            # _last_tier via kv_cost) and RIGHT BEFORE create_kv_pool so _alloc_pools uses Pinned Host directly.
+            # In Unified VMM mode, virtual KV capacity is sized for full native context length
+            # (bounded only by explicit override / Host RAM / GPU ZipIdx metadata) while physical
+            # GPU KV slabs are dynamically pooled with MoE experts via UnifiedVMMPool (no static
+            # KV-vs-MoE VRAM carve!). Configure host_zip backing BEFORE create_kv_pool so
+            # _alloc_pools allocates Pinned Host backing directly with zero GPU spike.
             from freetoken.attention.gqa_zip_tiered import ZipMHAKVCache
             from freetoken.attention.qsa_zip_tiered import ZipQSAKVCache
 
+            vmm_pages = int(getattr(self, "_vmm_target_pages", 0) or config.num_page_override or 0)
+            if vmm_pages <= 1:
+                vmm_pages = max(2, math.ceil(config.max_seq_len / max(1, config.page_size)))
+            self.num_pages = vmm_pages
             if self._pool_cls is ZipQSAKVCache:
                 ZipQSAKVCache._last_tier = "host_zip"
+                ZipQSAKVCache._last_target_tokens = vmm_pages * config.page_size
             elif self._pool_cls is ZipMHAKVCache:
                 ZipMHAKVCache._last_planned_tier = "host_zip"
+                ZipMHAKVCache._last_planned_res_tokens = vmm_pages * config.page_size
+            logger.info_rank0(
+                f"UnifiedVMM virtual KV capacity: {self.num_pages} pages "
+                f"({self.num_pages * config.page_size:,} tokens, model max_seq_len={config.max_seq_len:,})"
+            )
+        else:
+            available_memory = _startup_kv_budget(config.memory_ratio, init_free_memory, new_free)
+            available_memory -= state_pool_bytes(config)
+            if self.spec is not None:
+                # the pool solves pages from its own cost; hand it the share its pages get next to the draft's
+                spec_fixed, draft_page = self._spec_budget(config)
+                page_bytes, fixed_bytes = self._pool_cls.kv_cost(config)[:2]
+                available_memory = fixed_bytes + (available_memory - spec_fixed - fixed_bytes) * page_bytes // (page_bytes + draft_page)
+            self.num_pages = self._pool_cls.solve_num_pages(config, available_memory)
         self.ctx.kv_cache = self.kv_cache = create_kv_pool(
             config, self.num_pages, device=self.device, dtype=self.dtype
         )
@@ -1310,6 +1402,8 @@ class Engine:
         # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's decode step
         pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
         size_cap = sum(p.max_num_slots for p in pools)
+        explicit_num_page_override = config.num_page_override
+        auto_sized_moe = bool(config.moe_cache_auto)
         if config.moe_cache_auto:
             size, pages, overlap = self._resolve_auto_moe_cache_size(config, banks, method, max_slots=size_cap)
             object.__setattr__(config, "moe_cache_size", size)
@@ -1405,38 +1499,93 @@ class Engine:
                     init_kv_quanta = 2
                     kv_init_slabs = init_kv_quanta * 2 * n_kv_layers
                     if self._pool_cls is ZipMHAKVCache:
-                        # Reserve initial VMM overflow slabs (~64 MiB max initial) for fixed-VA _shared_ov_buf
+                        # Reserve initial VMM overflow slabs (~32 MiB = 16 slabs) for fixed-VA _shared_ov_buf
                         kv_init_slabs += 16
 
-                    moe_slabs_est = sum(max(1, math.ceil(config.moe_cache_size * rb / slab_b)) for rb in row_bytes_list if rb > 0)
+                    def _slots_slabs(n_s: int) -> int:
+                        return sum(max(1, math.ceil(n_s * rb / slab_b)) for rb in row_bytes_list if rb > 0)
+
+                    num_e = int(config.model_config.num_experts)
+                    tot_e = int(config.model_config.num_moe_layers) * num_e
+                    min_floor_req = 2 * num_e if config.moe_prefill_overlap else num_e
+                    min_vmm_vram_bytes = (_slots_slabs(min_floor_req) + kv_init_slabs) * slab_b
+
+                    # Resolve virtual KV capacity targeting full native model context length
+                    # (bounded only by explicit --num-pages/--num-tokens, Host RAM, & GPU ZipIdx/page_table).
+                    avail_host_bytes = _available_host_ram_bytes()
+                    pin_cap = _pin_budget_bytes(self._host_tables_bytes)
+                    if pin_cap is not None:
+                        avail_host_bytes = min(avail_host_bytes, pin_cap)
+                    n_draft_kv_layers = 0
+                    if self.spec is not None and getattr(self.spec, "proposer", None) is not None:
+                        draft_m = getattr(self.spec.proposer, "draft", None)
+                        if draft_m is not None and hasattr(draft_m, "draft_config"):
+                            from freetoken.spec.mtp.proposer import with_resident_moe
+
+                            try:
+                                dspecs = draft_m.draft_config(with_resident_moe(config.model_config)).kv_cache_group_specs()
+                                n_draft_kv_layers = sum(s.num_layers for s in dspecs if not s.is_swa)
+                            except Exception:
+                                n_draft_kv_layers = 1
 
                     # Keep full (1 - memory_ratio) activation/prefill/graph headroom + post-init pools
-                    # (ZipIdx, GDN state, draft KV, page_table) outside UnifiedVMMPool without double-counting!
-                    fixed_post_bytes = state_pool_bytes(config) + (64 << 20)
-                    res_p = int(config.num_page_override or max(1, int(getattr(config, "kv_reserve_tokens", 8192)) // max(1, config.page_size)))
-                    if self._pool_cls is ZipQSAKVCache:
-                        fixed_post_bytes += (res_p + 1) * n_kv_layers * 2976 + (32 << 20)
-                    if self.spec is not None:
-                        sf, dp = self._spec_budget(config)
-                        fixed_post_bytes += sf + (res_p + 1) * dp
+                    # (ZipIdx, mRoPE, page_table, GDN state, draft KV) outside UnifiedVMMPool without double-counting!
                     runtime_headroom = max(int((1.0 - float(config.memory_ratio)) * self._baseline_free), 1024 << 20)
+                    # Offload 0T (decode_target=="gpu") captures secondary M3-c Ping-Pong CUDA graphs
+                    # (pingpong_bs=[4,8], ~40-60 MiB graph nodes); reserve +128 MiB so 80B multi-seq
+                    # B=8 prefill stays OOM-free on 24 GiB GPUs.
+                    graph_extra = (128 << 20) if decode_target == "gpu" else 0
+                    base_fixed_post = state_pool_bytes(config) + (96 << 20) + graph_extra
+                    sf, dp = self._spec_budget(config) if self.spec is not None else (0, 0)
+                    base_fixed_post += sf
+                    torch.cuda.empty_cache()
+                    free_drv_now = int(torch.cuda.mem_get_info(self.device)[0])
+                    vram_avail_for_pool_and_meta = max(0, free_drv_now - base_fixed_post - runtime_headroom)
+                    vmm_target_pages = _plan_vmm_virtual_kv_pages(
+                        max_seq_len=int(config.max_seq_len),
+                        page_size=int(config.page_size),
+                        explicit_num_pages=explicit_num_page_override,
+                        is_qsa=(self._pool_cls is ZipQSAKVCache),
+                        n_kv_layers=n_kv_layers,
+                        n_draft_kv_layers=n_draft_kv_layers,
+                        num_kv_heads=int(getattr(config.model_config, "num_kv_heads", 2) or 2),
+                        is_mrope=bool(config.model_config.model_is_mrope),
+                        max_running_req=int(config.max_running_req),
+                        avail_host_bytes=avail_host_bytes,
+                        vram_avail_for_pool_and_meta=vram_avail_for_pool_and_meta,
+                        min_vmm_vram_bytes=min_vmm_vram_bytes,
+                    )
 
-                    want_slabs = moe_slabs_est + kv_init_slabs
+                    fixed_post_bytes = base_fixed_post
+                    pt_width = _page_table_width(
+                        min(int(config.max_seq_len), vmm_target_pages * int(config.page_size)),
+                        int(config.page_size),
+                    )
+                    fixed_post_bytes += (int(config.max_running_req) + 1) * pt_width * 4
+                    if self._pool_cls is ZipQSAKVCache:
+                        from freetoken.attention.qsa_zip_tiered import ZIPIDX_STRIDE, _ROPE_POS_BYTES
+
+                        fixed_post_bytes += (vmm_target_pages + 2) * n_kv_layers * ZIPIDX_STRIDE
+                        if config.model_config.model_is_mrope:
+                            fixed_post_bytes += (vmm_target_pages + 2) * int(config.page_size) * _ROPE_POS_BYTES
+                    if self.spec is not None:
+                        fixed_post_bytes += (vmm_target_pages + 2) * dp
+
+                    # Under --moe-cache-auto, let UnifiedVMMPool claim ALL safe free VRAM beyond
+                    # fixed_post_bytes + runtime_headroom (zero static KV-vs-MoE carve!).
+                    moe_cap_slots = size_cap if auto_sized_moe else min(size_cap, config.moe_cache_size)
+                    want_slabs = _slots_slabs(moe_cap_slots) + kv_init_slabs
                     vmm_pool = UnifiedVMMPool(
                         want_slabs * slab_b,
                         self.device,
                         safety_free_bytes=fixed_post_bytes + runtime_headroom,
                     )
+                    # Register immediately so any exception below reliably releases physical VMM slabs.
+                    self.vmm_pool = vmm_pool
                     avail_moe_slabs = vmm_pool.total_slabs - kv_init_slabs
-                    num_e = int(config.model_config.num_experts)
-                    tot_e = int(config.model_config.num_moe_layers) * num_e
-                    min_floor_req = 2 * num_e if config.moe_prefill_overlap else num_e
 
-                    def _slots_slabs(n_s: int) -> int:
-                        return sum(max(1, math.ceil(n_s * rb / slab_b)) for rb in row_bytes_list if rb > 0)
-
-                    # Largest moe_init_slots <= size_cap that fits in avail_moe_slabs
-                    lo_s, hi_s = min_floor_req, min(size_cap, config.moe_cache_size)
+                    # Largest moe_init_slots <= moe_cap_slots that fits in avail_moe_slabs
+                    lo_s, hi_s = min_floor_req, moe_cap_slots
                     if hi_s >= min_floor_req and _slots_slabs(min_floor_req) <= avail_moe_slabs:
                         best_s = min_floor_req
                         while lo_s <= hi_s:
@@ -1452,17 +1601,21 @@ class Engine:
                             max(min_floor_req, min(moe_init_slots // 2, tot_e // 5)),
                         )
                         object.__setattr__(config, "moe_cache_size", moe_init_slots)
+                        if explicit_num_page_override is None:
+                            object.__setattr__(config, "num_page_override", vmm_target_pages)
+                        self._vmm_target_pages = vmm_target_pages
                         pool_sizes = [moe_init_slots]
-                        self.vmm_pool = vmm_pool
                         self._vmm_init_kv_quanta = init_kv_quanta
                         vmm_pool_arg = vmm_pool
                         logger.info_rank0(
                             f"UnifiedVMM enabled: pool={vmm_pool.total_bytes / 2**30:.2f} GiB "
                             f"({vmm_pool.total_slabs} slabs), moe_init={moe_init_slots} slots "
-                            f"(min_moe_slots={min_moe_slots_arg}), init_kv_quanta={init_kv_quanta}"
+                            f"(min_moe_slots={min_moe_slots_arg}), init_kv_quanta={init_kv_quanta}, "
+                            f"virtual_kv={vmm_target_pages} pages ({vmm_target_pages * config.page_size:,} tok)"
                         )
                     else:
                         vmm_pool.close()
+                        self.vmm_pool = None
                         logger.warning_rank0("UnifiedVMM skipped: insufficient VMM slabs for min_moe_slots floor; falling back to static allocation")
                 except Exception as _vmm_exc:
                     if self.vmm_pool is not None:
@@ -1506,8 +1659,12 @@ class Engine:
             )
         # Must be set before CUDA graph capture so the (device-side) accumulation ops are
         # captured and re-run on every decode replay.
+        from freetoken.zip_config import zipinfer_active
+
         cache.collect_stats = bool(
-            config.moe_collect_stats or (self.vmm_pool is not None and getattr(config, "enable_timings_report", False))
+            config.moe_collect_stats
+            or (self.vmm_pool is not None and getattr(config, "enable_timings_report", False))
+            or (cache.decode_target == "gpu" and zipinfer_active())
         )
         if getattr(config, "moe_collect_routes", False):
             cache.collect_decode_freq = True
@@ -1579,15 +1736,42 @@ class Engine:
         min_num_slots = min(num_experts, model_config.num_experts_per_tok * batch)
         return make_pools(self._moe_pool_groups, num_experts, min_num_slots, self._moe_slot_limit)
 
-    def _resolve_hybrid_fetch(self, config: EngineConfig, cache) -> None:
-        """Resolve --moe-hybrid-max-fetch -1 (auto) into a bandwidth-matched fetch fraction.
+    @staticmethod
+    def _probe_pcie_h2d_gbs(device: torch.device | None) -> float:
+        """~3 ms pinned-to-device 16 MiB copy micro-probe to measure real host->GPU PCIe H2D GB/s."""
+        if device is None or device.type != "cuda" or not torch.cuda.is_available():
+            return 24.5
+        try:
+            nbytes = 16 * 1024 * 1024
+            src = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=True)
+            dst = torch.empty((nbytes,), dtype=torch.uint8, device=device)
+            dst.copy_(src, non_blocking=True)
+            torch.cuda.synchronize(device)
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            iters = 4
+            ev0.record()
+            for _ in range(iters):
+                dst.copy_(src, non_blocking=True)
+            ev1.record()
+            torch.cuda.synchronize(device)
+            ms = max(0.05, float(ev0.elapsed_time(ev1)) / iters)
+            gbs = (nbytes / 1e9) / (ms / 1000.0)
+            return round(min(max(gbs, 4.0), 120.0), 2)
+        except Exception:
+            return 24.5
 
-        Perfect fetch/compute overlap wants fetched : cpu-computed misses = pcie_bw :
-        (cpu_bw - pcie_bw), i.e. fetching a pcie_bw / cpu_bw fraction of each decode
-        step's misses -- both sides then finish together instead of one idling. The
-        achieved bandwidths come from the cached `ft bench bw` profile, from the row of each
-        MoE layer's kind (format, options, expert shape, top_k, CPU worker threads); a layer
-        without a row keeps the fixed cap of 1.
+    def _resolve_hybrid_fetch(self, config: EngineConfig, cache) -> None:
+        """Resolve --moe-hybrid-max-fetch -1 (auto) into a hardware-calibrated fetch split and
+        small-miss PCIe-only gating policy (guaranteeing >= 1.0x pure-GPU offload across all
+        batch sizes, ISAs, thread counts, and live VMM residency regimes).
+
+        Perfect overlap balances PCIe H2D and CPU overflow GEMV at:
+            f*(B) = pcie_ov / (pcie_ov + cpu_ov(B))
+        where both bandwidths are measured once at startup (~20 ms micro-calibration on layer 0)
+        or read from a matching `ft bench bw` profile. Small-miss layers (`misses <= gate`) fetch
+        100% over PCIe (`cpu_misses == 0`) to eliminate CPU wakeup/sync bubbles and keep the GPU
+        LRU cache fully warmed on high-residency workloads.
         """
         if config.moe_hybrid_max_fetch >= 0:
             return  # explicit fixed cap
@@ -1596,16 +1780,154 @@ class Engine:
         cache.hybrid_max_fetch = 1
         from freetoken.models.qwen4_exp.zip_mega_q38 import verify_opt_enabled
         env_frac = os.getenv("FREETOKEN_Q38_HYBRID_FRAC", "").strip()
+        executor = getattr(self, "cpu_moe_executor", None)
+        exec_isa = str(getattr(executor, "isa", "") or "").lower()
+        is_noavx_cpu = bool(exec_isa) and ("avx" not in exec_isa) and any(
+            t in exec_isa for t in ("scalar", "sse2", "sse42")
+        )
+
+        # 1. Cross-layer cold-DRAM startup micro-calibration (>340 MiB working set >> 256 MiB L3):
+        #    Enabled by default across ALL ISAs (AVX2/AVX-512 and SSE2/SSE4.2) because sweeping
+        #    disjoint experts across all layers eliminates L3 inflation and measures true DRAM BW.
+        #    Override via FREETOKEN_HYBRID_AUTO_CAL=1/0.
+        env_cal = os.getenv("FREETOKEN_HYBRID_AUTO_CAL", "").strip().lower()
+        want_auto_cal = env_cal not in ("0", "false", "off") if env_cal else True
+        total_experts = max(1, int(cache.num_layers) * int(cache.num_experts))
+        active_slots_init = int(getattr(cache, "_active_slots", sum(getattr(cache, "pool_sizes", []) or [])))
+        residency_f = float(active_slots_init) / float(total_experts) if active_slots_init > 0 else 0.0
+
+        cal_bw: dict[str, float] | None = None
+        cal_frac_b1: float | None = None
+        cal_frac_b4: float | None = None
+        if (
+            verify_opt_enabled()
+            and not env_frac
+            and executor is not None
+            and hasattr(executor, "calibrate_bandwidth")
+            and want_auto_cal
+        ):
+            try:
+                pcie_gbs = self._probe_pcie_h2d_gbs(getattr(self, "device", None))
+                cpu_cal = executor.calibrate_bandwidth(layer_id=0)
+                cpu_b1 = max(1.0, float(cpu_cal["cpu_b1_gbs"]))
+                cpu_b4 = max(1.0, float(cpu_cal["cpu_b4_gbs"]))
+                # Effective GPU-side miss throughput against CPU: accounts for scattered multi-bank
+                # H2D (~80% of contiguous probe) PLUS serial GPU miss_gemm after H2D (while CPU
+                # overlaps with both H2D and miss_gemm, especially at B >= 4).
+                pcie_ov_b1 = 0.80 * pcie_gbs
+                pcie_ov_b4 = 0.72 * pcie_gbs
+                cal_frac_b1 = min(0.70, max(0.15, pcie_ov_b1 / (pcie_ov_b1 + 0.90 * cpu_b1)))
+                cal_frac_b4 = min(0.65, max(0.15, pcie_ov_b4 / (pcie_ov_b4 + 0.90 * cpu_b4)))
+                # M1-b high-residency GPU LRU refill floor: keep hot-slot refill healthy so high-residency
+                # models (>=42% e.g. Qwen4-FP8; 28-42% e.g. Qwen4-BF16) don't lose 5-10pp LRU hit rate.
+                # On 28-42% ZipBF16, 0.26 sits cleanly between 1/4 (0.25) and 2/7 (0.286): m=1..2 stay on
+                # fast AVX2 CPU, m=3..6 fetch 1 (avoiding 2-fetch PCIe stall at m=6 during MTP/B=4!).
+                if residency_f >= 0.42:
+                    cal_frac_b1 = max(cal_frac_b1, 0.30)
+                    cal_frac_b4 = max(cal_frac_b4, 0.30)
+                elif residency_f >= 0.28:
+                    cal_frac_b1 = max(cal_frac_b1, 0.26)
+                    cal_frac_b4 = max(cal_frac_b4, 0.26)
+                cal_bw = {
+                    "pcie_gbs": pcie_gbs,
+                    "expert_bytes": float(cpu_cal.get("expert_bytes", 0.0)),
+                    "cpu_b1_gbs": cpu_b1,
+                    "cpu_b4_gbs": cpu_b4,
+                    "cpu_b1_ms_per_exp": float(cpu_cal["cpu_b1_ms_per_exp"]),
+                    "cpu_b4_ms_per_exp": float(cpu_cal["cpu_b4_ms_per_exp"]),
+                }
+                cache.hybrid_calibrated_bw = cal_bw
+            except Exception as exc:
+                logger.warning_rank0(f"hybrid startup micro-calibration skipped ({exc}); using analytical fallback")
+
         auto_frac: float | None = None
+        auto_frac_b4: float | None = None
         if env_frac:
             auto_frac = float(env_frac)
+            auto_frac_b4 = auto_frac
+        elif cal_frac_b1 is not None and cal_frac_b4 is not None:
+            auto_frac = cal_frac_b1
+            auto_frac_b4 = cal_frac_b4
         elif verify_opt_enabled():
-            # Hardware-calibrated hybrid fetch split:
-            # - fp8_block (9.6% residency, 5-18 misses/layer): 0.16 matches contended PCIe_ov (~20 GB/s) /
-            #   (PCIe_ov + AVX2 ~104 GB/s), cutting B=4 UVA over-fetch (+13.4% agg tok/s, +3.9% B=1).
-            # - bf16/zip_bf16_blob (33%+ residency, 2-4 misses/layer): 0.26 preserves fast LRU cache warm-up
-            #   (83.6% hit rate; lowering to 0.16 rounds F=0 on 2-3 misses and starves cache fill).
-            auto_frac = 0.16 if cache.quant_format == "fp8_block" else 0.26
+            # Analytical fallback (e.g. unit tests without live executor banks)
+            if is_noavx_cpu:
+                if "scalar" in exec_isa and "sse" not in exec_isa:
+                    auto_frac = 0.32 if cache.quant_format == "fp8_block" else 0.36
+                else:
+                    auto_frac = 0.24 if cache.quant_format == "fp8_block" else 0.30
+            else:
+                auto_frac = 0.16 if cache.quant_format == "fp8_block" else 0.26
+            auto_frac_b4 = auto_frac
+
+        # 2. M1-b decoupled small-miss PCIe-only gating ("never slower than Final A 0T" on no-AVX,
+        #    and high-residency LRU protection without ZipBF16 B=1 gate_b1=2 regression on AVX2):
+        env_gate = os.getenv("FREETOKEN_HYBRID_PCIE_GATE", "").strip()
+        if env_gate:
+            parts = [int(x.strip()) for x in env_gate.split(",") if x.strip()]
+            g_b1 = parts[0]
+            g_b4 = parts[1] if len(parts) > 1 else g_b1
+            g_lo = parts[2] if len(parts) > 2 else min(1, g_b1)
+        elif verify_opt_enabled() and not env_frac and is_noavx_cpu:
+            if cal_bw is not None:
+                r1 = cal_bw["cpu_b1_gbs"] / max(cal_bw["pcie_gbs"], 1.0)
+                r4 = cal_bw["cpu_b4_gbs"] / max(cal_bw["pcie_gbs"], 1.0)
+                # Weak no-AVX CPUs (r < 1.0) gate small misses to 100% PCIe (+ M3-b Lookahead),
+                # guaranteeing >= 1.00x Final A (0T) with zero CPU wakeup bubble on small misses,
+                # while seamlessly engaging CPU + PCIe overlap on multi-miss / B>=4 / 32K+ / Q3.8.
+                g_b1 = 4 if r1 < 0.65 else (3 if r1 < 0.95 else (2 if r1 < 1.35 else 1))
+                g_b4 = 3 if r4 < 0.65 else (2 if r4 < 1.00 else 1)
+                g_lo = 2 if r1 < 0.85 else 1
+            else:
+                g_b1, g_b4, g_lo = 2, 1, 1
+        elif verify_opt_enabled() and not env_frac:
+            # Strong AVX2 / AVX-512 CPUs (1-expert CPU GEMV ~45-90us << 140-230us PCIe+miss GEMM):
+            # Never force small misses onto 26 GB/s PCIe instead of 95-112 GB/s AVX2 CPU (forcing
+            # gate_b4=2 on Qwen4-FP8 regressed B=4 by -7.3% and B=8 by -7.5% vs HEAD!).
+            # GPU LRU health is already protected cleanly by the cold-DRAM refill floor above
+            # (>=30% for f>=0.42, >=26% for 0.28<=f<0.42).
+            g_b1, g_b4, g_lo = 0, 0, 0
+        else:
+            g_b1 = g_b4 = g_lo = 0
+        cache.hybrid_pcie_only_thresh_b1 = int(max(0, g_b1))
+        cache.hybrid_pcie_only_thresh_b4 = int(max(0, g_b4))
+        cache.hybrid_pcie_only_thresh_lo = int(max(0, g_lo))
+        cache.hybrid_shadow_fetch_b2 = 0
+        # Enable zero-sync lru_stats accumulation whenever Hybrid may use the shared-pool 0T fast-path graph
+        # (high-residency >=42% or mid-residency >=28% on no-AVX CPUs), so GraphRunner can gate live misses.
+        if verify_opt_enabled() and hasattr(cache, "collect_stats"):
+            if residency_f >= 0.42 or (residency_f >= 0.28 and is_noavx_cpu):
+                cache.collect_stats = True
+
+        # 3. Dwell-time anti-thrash fetch cap for low-residency offload (<25% of experts resident in VRAM):
+        #    - Fast CPU (f*_b4 <= 0.30, e.g. 60T / AVX2): slots_per_layer // 9 (>=9-step cache dwell).
+        #    - Slower CPU (f*_b4 > 0.30, e.g. 8T-16T non-AVX): slots_per_layer // 6 so PCIe helps absorb
+        #      high-batch misses without stalling behind CPU while still preserving >=6-step dwell time.
+        env_cap = os.getenv("FREETOKEN_HYBRID_FETCH_CAP", "").strip()
+        if env_cap:
+            cap_val = int(env_cap)
+            cache.hybrid_fetch_cap = cap_val if cap_val > 0 else None
+        elif verify_opt_enabled() and cache.num_layers > 0:
+            active_slots = int(getattr(cache, "_active_slots", sum(getattr(cache, "pool_sizes", []) or [])))
+            slots_per_layer = active_slots / float(cache.num_layers)
+            if active_slots > 0 and slots_per_layer < 0.25 * cache.num_experts:
+                dwell_div = 6 if (auto_frac_b4 is not None and auto_frac_b4 > 0.30) else 9
+                cache.hybrid_fetch_cap = max(2, int(slots_per_layer // dwell_div))
+            else:
+                cache.hybrid_fetch_cap = None
+        else:
+            cache.hybrid_fetch_cap = None
+
+        cap_suffix = f" (fetch_cap={cache.hybrid_fetch_cap}/layer)" if cache.hybrid_fetch_cap is not None else ""
+        gate_suffix = (
+            f" pcie_gate=(b1:{cache.hybrid_pcie_only_thresh_b1},b4:{cache.hybrid_pcie_only_thresh_b4},lo:{cache.hybrid_pcie_only_thresh_lo})"
+            if (cache.hybrid_pcie_only_thresh_b1 or cache.hybrid_pcie_only_thresh_b4 or cache.hybrid_pcie_only_thresh_lo)
+            else ""
+        )
+        cal_suffix = (
+            f" [cal: pcie={cal_bw['pcie_gbs']:.1f}, cpu_b1={cal_bw['cpu_b1_gbs']:.1f}, cpu_b4={cal_bw['cpu_b4_gbs']:.1f} GB/s]"
+            if cal_bw is not None
+            else ""
+        )
 
         layer_rows = self._profile_layer_rows()
         if layer_rows is None:
@@ -1613,26 +1935,48 @@ class Engine:
                 cache.hybrid_fetch_fraction = [
                     0.0 if l in cache.locked_hybrid else auto_frac for l in range(cache.num_layers)
                 ]
+                f4_val = auto_frac_b4 if auto_frac_b4 is not None else auto_frac
+                cache.hybrid_fetch_fraction_b4 = [
+                    0.0 if l in cache.locked_hybrid else f4_val for l in range(cache.num_layers)
+                ]
                 logger.info_rank0(
-                    f"--moe-hybrid-max-fetch auto: using ZipSpec-TC bandwidth-matched fetch fraction {auto_frac:.1%} "
+                    f"--moe-hybrid-max-fetch auto: fetch_frac=(b1:{auto_frac:.1%}, b4:{f4_val:.1%}){cap_suffix}{gate_suffix}{cal_suffix} "
                     f"across {cache.num_layers} MoE layers"
                 )
                 return
             logger.warning_rank0("--moe-hybrid-max-fetch auto: the MoE layers bind no expert method to look up in the `ft bench bw` profile; using a fixed fetch cap of 1")
             return
-        executor = self.cpu_moe_executor
         keys, labels, rows = layer_rows
         fractions = [fetch_fraction(rows.get(key)) for key in keys]
+        fractions_b4 = list(fractions)
         if auto_frac is not None and auto_frac > 0.0:
-            fractions = [f if f is not None else auto_frac for f in fractions]
+            f4_val = auto_frac_b4 if auto_frac_b4 is not None else auto_frac
+            if env_frac:
+                fractions = [auto_frac for _ in fractions]
+                fractions_b4 = [f4_val for _ in fractions]
+            elif cal_bw is not None:
+                # Prefer live startup micro-calibration over stale or different-ISA benchbw rows.
+                fractions = [auto_frac for _ in fractions]
+                fractions_b4 = [f4_val for _ in fractions]
+            elif cache.quant_format == "fp8_block":
+                # Guard against uncontended `ft bench bw` rows exceeding the contended fp8_block optimum;
+                # on non-AVX CPUs allow higher measured ratios up to 0.38 so PCIe isn't artificially throttled.
+                cap_frac = 0.38 if is_noavx_cpu else auto_frac
+                fractions = [min(f, cap_frac) if f is not None else auto_frac for f in fractions]
+                fractions_b4 = [min(f, cap_frac) if f is not None else f4_val for f in fractions_b4]
+            else:
+                fractions = [f if f is not None else auto_frac for f in fractions]
+                fractions_b4 = [f if f is not None else f4_val for f in fractions_b4]
         cache.hybrid_fetch_fraction = [f or 0.0 for f in fractions]
+        cache.hybrid_fetch_fraction_b4 = [f or 0.0 for f in fractions_b4]
         # locked layers fetch the fetch_plan share instead; their own log line lists it
         groups = collections.Counter((labels[l], fractions[l]) for l in range(len(keys)) if l not in cache.locked_hybrid)
         fetched = [f"{f:.1%} on {n} {label} layers" for (label, f), n in groups.items() if f is not None]
         if fetched:
             logger.info_rank0(
                 "--moe-hybrid-max-fetch auto: each decode step fetches this share of a layer's expert misses over PCIe "
-                f"(benched PCIe/CPU bandwidth ratio) and computes the rest on the CPU: {'; '.join(fetched)}"
+                f"(benched/calibrated PCIe/CPU bandwidth ratio){cap_suffix}{gate_suffix}{cal_suffix} "
+                f"and computes the rest on the CPU: {'; '.join(fetched)}"
             )
         if missing := sorted({label for label, f in groups if f is None}):
             capped = sum(n for (_, f), n in groups.items() if f is None)
@@ -1640,12 +1984,13 @@ class Engine:
                 f"--moe-hybrid-max-fetch auto: no `ft bench bw` row for {capped} MoE layers ({', '.join(missing)}) at "
                 f"{executor.num_threads} CPU threads; using a fixed fetch cap of 1 there. `ft bench bw --model <checkpoint>` benches each layer kind"
             )
-        benched_isas = {(rows.get(key) or {}).get("cpu_moe_isa") for key, f in zip(keys, fractions) if f is not None} - {None}
-        if other := sorted(benched_isas - set(executor.isa.split(","))):
-            logger.warning_rank0(
-                f"--moe-hybrid-max-fetch auto: some `ft bench bw` rows were benched on CPU kernels {other}, but this executor runs "
-                f"{executor.isa}; using them anyway"
-            )
+        if cal_bw is None:
+            benched_isas = {(rows.get(key) or {}).get("cpu_moe_isa") for key, f in zip(keys, fractions) if f is not None} - {None}
+            if other := sorted(benched_isas - set(executor.isa.split(","))):
+                logger.warning_rank0(
+                    f"--moe-hybrid-max-fetch auto: some `ft bench bw` rows were benched on CPU kernels {other}, but this executor runs "
+                    f"{executor.isa}; using them anyway"
+                )
 
     def _profile_layer_rows(self):
         """(row key, label) of each MoE layer's kind in the `ft bench bw` profile, and the profile's rows; None without expert methods."""

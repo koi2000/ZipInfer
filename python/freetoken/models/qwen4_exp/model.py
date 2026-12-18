@@ -15,10 +15,13 @@ immediate combine::
 
 from __future__ import annotations
 
+import copy
+import os
 from typing import TYPE_CHECKING, List
 
 import torch
 from freetoken.core import get_global_ctx
+from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add, shared_gate_sigmoid
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, VocabParallelEmbedding
 from freetoken.models.blocks import BaseLLMModel
 from freetoken.utils import nvtx_annotate
@@ -75,6 +78,16 @@ class Qwen4ExpDecoderLayer(BaseOP):
             PLELayer(config, layer_id, prefix=f"{prefix}.ple") if layer_id in config.qwen4_args.ple_layer_ids else None
         )
 
+    def _predict_router_logits(self, hidden: torch.Tensor, *, fast_pred: bool = False) -> torch.Tensor:
+        """Predict this layer's MoE router logits from residual state ``hidden`` (for M3-b lookahead)."""
+        mhc = self.mlp_hyper_connection
+        if fast_pred:
+            rn = mhc.hc_norm.forward(hidden)
+            x_pred = rn.view(hidden.shape[0], mhc.hc_count, mhc.hidden_size).mean(dim=1)
+        else:
+            x_pred, _ = mhc.mix(hidden)
+        return self.mlp.gate.forward(x_pred)
+
     def _forward_impl(
         self,
         hidden: torch.Tensor,
@@ -83,10 +96,31 @@ class Qwen4ExpDecoderLayer(BaseOP):
         attn_rn: torch.Tensor | None = None,
         next_norm: GroupedPlusOneRMSNorm | None = None,
         use_fusion: bool = True,
+        prefetch_ev=None,
+        lookahead_plan=None,
+        next_layer: Qwen4ExpDecoderLayer | None = None,
+        next_lookahead_plan=None,
+        out_next_pref: list | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.ple is not None:
             hidden = hidden + self.ple.forward(hidden, batch)
             attn_rn = None
+
+        cache = getattr(self.mlp.experts, "offload_cache", None)
+        if (
+            lookahead_plan is not None
+            and cache is not None
+            and not cache.is_cpu_layer(self._layer_id)
+            and (lookahead_plan.mode == "half" or (lookahead_plan.mode == "full" and prefetch_ev is None))
+            and lookahead_plan.max_fetch > 0
+        ):
+            pred_logits = self._predict_router_logits(hidden, fast_pred=lookahead_plan.fast_pred)
+            pred_ids = torch.topk(pred_logits, k=lookahead_plan.k_pref, dim=-1).indices.to(torch.int32)
+            cache.prefetch_experts_capped(
+                self._layer_id, pred_ids, lookahead_plan.max_fetch, plan_slot=self._layer_id & 1
+            )
+            prefetch_ev = cache.copy_prefetch_async(self._layer_id, plan_slot=self._layer_id & 1)
+
         if attn_rn is not None:
             block_input, inject = self.attn_hyper_connection.mix_from_normed(attn_rn)
         else:
@@ -103,7 +137,34 @@ class Qwen4ExpDecoderLayer(BaseOP):
         else:
             hidden = self.attn_hyper_connection.combine(hidden, block_output, inject)
             block_input, inject = self.mlp_hyper_connection.mix(hidden)
-        mlp_output = self.mlp.forward(block_input)
+
+        post_h2d_hook = None
+        if (
+            next_layer is not None
+            and next_lookahead_plan is not None
+            and next_lookahead_plan.mode == "full"
+            and next_lookahead_plan.max_fetch > 0
+            and cache is not None
+            and not cache.is_cpu_layer(next_layer._layer_id)
+            and out_next_pref is not None
+        ):
+            r_post_attn = hidden
+            nxt_lid = next_layer._layer_id
+
+            def _post_h2d_full():
+                p_logits = next_layer._predict_router_logits(r_post_attn, fast_pred=next_lookahead_plan.fast_pred)
+                p_ids = torch.topk(p_logits, k=next_lookahead_plan.k_pref, dim=-1).indices.to(torch.int32)
+                cache.prefetch_experts_capped(
+                    nxt_lid, p_ids, next_lookahead_plan.max_fetch, plan_slot=nxt_lid & 1
+                )
+                out_next_pref[0] = cache.copy_prefetch_async(nxt_lid, plan_slot=nxt_lid & 1)
+
+            post_h2d_hook = _post_h2d_full
+
+        if prefetch_ev is not None or post_h2d_hook is not None:
+            mlp_output = self.mlp.forward(block_input, prefetch_ev=prefetch_ev, post_h2d_hook=post_h2d_hook)
+        else:
+            mlp_output = self.mlp.forward(block_input)
         if use_fusion and next_norm is not None:
             return self.mlp_hyper_connection.combine_and_rmsnorm(hidden, mlp_output, inject, next_norm)
         return self.mlp_hyper_connection.combine(hidden, mlp_output, inject), None
@@ -122,11 +183,25 @@ class Qwen4ExpDecoderLayer(BaseOP):
         *,
         attn_rn: torch.Tensor | None = None,
         next_norm: GroupedPlusOneRMSNorm | None = None,
+        prefetch_ev=None,
+        lookahead_plan=None,
+        next_layer: Qwen4ExpDecoderLayer | None = None,
+        next_lookahead_plan=None,
+        out_next_pref: list | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run one decoder layer with fused combine+RMSNorm, optionally reusing ``attn_rn``
         from the previous layer and pre-normalizing for ``next_norm``."""
         return self._forward_impl(
-            hidden, batch, attn_rn=attn_rn, next_norm=next_norm, use_fusion=True
+            hidden,
+            batch,
+            attn_rn=attn_rn,
+            next_norm=next_norm,
+            use_fusion=True,
+            prefetch_ev=prefetch_ev,
+            lookahead_plan=lookahead_plan,
+            next_layer=next_layer,
+            next_lookahead_plan=next_lookahead_plan,
+            out_next_pref=out_next_pref,
         )
 
 
@@ -156,6 +231,7 @@ class Qwen4ExpModel(BaseOP):
                 for layer_id in range(config.num_layers)
             ]
         )
+        self._hidden_size = int(config.hidden_size)
         self.hyper_connection_mixer = GatedResidual(config, use_combine=False, prefix=f"{prefix}.hyper_connection_mixer")
         # plain tuple (not an OP child), so it never shows up in the state dict
         self._ple = tuple(layer.ple for layer in self.layers.op_list if layer.ple is not None)
@@ -164,6 +240,223 @@ class Qwen4ExpModel(BaseOP):
     def ple_layers(self) -> List[PLELayer]:
         """The PLE layers in decoder order -- the seam the loader attaches table backends to."""
         return list(self._ple)
+
+    def _should_use_pingpong_0t(self, hidden: torch.Tensor, batch: Batch, ctx) -> bool:
+        """Gate for M3-c pure-GPU 0T dual-microbatch Ping-Pong (B >= 4, even B, decode)."""
+        if not hidden.is_cuda or getattr(batch, "phase", None) != "decode":
+            return False
+        if int(getattr(batch, "rows_per_req", 1) or 1) != 1:
+            return False
+        B = int(hidden.shape[0])
+        if B < 4 or (B & 1) != 0 or B > 64:
+            return False
+        pp_env = os.getenv("FREETOKEN_OFFLOAD_PINGPONG", "auto").strip().lower()
+        if pp_env in ("0", "off", "false", "none", "disabled"):
+            return False
+        if not zipinfer_active() and pp_env not in ("1", "on", "true", "force"):
+            return False
+        layers = self.layers.op_list
+        if not layers:
+            return False
+        cache = getattr(layers[0].mlp.experts, "offload_cache", None)
+        if cache is None or cache.decode_target == "hybrid":
+            return False
+        m_sub = B // 2
+        if not all(
+            hasattr(l.mlp.experts, "can_pingpong_routed") and l.mlp.experts.can_pingpong_routed(m_sub)
+            for l in layers
+        ):
+            return False
+        if getattr(batch, "attn_metadata", None) is None:
+            return False
+        # GraphRunner sets explicit _graph_pingpong_override during capture of normal vs PP graphs.
+        pp_ov = getattr(ctx, "_graph_pingpong_override", None)
+        if pp_ov is not None:
+            return bool(pp_ov)
+        if pp_env in ("1", "on", "true", "force"):
+            return True
+        total_e = max(1, int(cache.num_layers) * int(cache.num_experts))
+        f_live = float(cache.active_slots) / float(total_e)
+        return f_live < 0.20
+
+    @staticmethod
+    def _slice_decode_batch(batch: Batch, b0: int, b1: int, fla_full, qsa_md_full):
+        """Build a 100% static-slice decode sub-batch for microbatch [b0:b1] (CUDA-Graph safe)."""
+        from freetoken.attention.linear import FLAMetadata
+        from freetoken.attention.qsa_sparse import QSASparseMetadata
+
+        T_sub = b1 - b0
+        sub = copy.copy(batch)
+        reqs_src = getattr(batch, "padded_reqs", None) or batch.reqs
+        sub.reqs = reqs_src[b0:b1]
+        sub.padded_reqs = reqs_src[b0:b1]
+        sub.input_ids = batch.input_ids[b0:b1]
+        sub.positions = batch.positions[b0:b1]
+        sub.mrope_positions = batch.mrope_positions[:, b0:b1] if batch.mrope_positions is not None else None
+        sub.out_loc = batch.out_loc[b0:b1] if batch.out_loc is not None else None
+        if fla_full is not None:
+            sub.fla_metadata = FLAMetadata(
+                cu_seqlens=fla_full.cu_seqlens[: T_sub + 1],
+                cache_indices=fla_full.cache_indices[b0:b1],
+            )
+        if qsa_md_full is not None and isinstance(qsa_md_full, QSASparseMetadata):
+            sub.attn_metadata = QSASparseMetadata(
+                is_decode=True,
+                last_indices=qsa_md_full.last_indices[b0:b1],
+                qo_indptr_cpu=qsa_md_full.qo_indptr_cpu[: T_sub + 1],
+                kv_len_cpu=qsa_md_full.kv_len_cpu[b0:b1],
+                block_table=qsa_md_full.block_table[b0:b1],
+                seq_lens=qsa_md_full.seq_lens[b0:b1],
+                ring_slots=qsa_md_full.ring_slots[b0:b1],
+                token_to_req=qsa_md_full.token_to_req[:T_sub],
+                cu_seqlens=qsa_md_full.cu_seqlens[: T_sub + 1],
+            )
+        return sub
+
+    def _forward_pingpong_0t(
+        self,
+        hidden: torch.Tensor,
+        batch: Batch,
+        ctx,
+        *,
+        wanted,
+        features,
+        fuse_final_mixer: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """M3-c Dual-Microbatch Ping-Pong (MB0/MB1) for pure-GPU 0T decode (B >= 4, even B).
+
+        Overlaps H2D(L, MB0) with Attn/GDN(L, MB1) + Shared(L, MB0) + Hit(L, MB0) + Miss(L-1, MB1),
+        and H2D(L, MB1) with Miss(L, MB0) + Shared(L, MB1) + Hit(L, MB1) + Attn/GDN(L+1, MB0),
+        using 100% true router decisions (zero speculation, zero accuracy drift, CUDA-graph safe).
+        """
+        from freetoken.attention.linear import build_fla_metadata
+        from freetoken.attention.qsa_sparse import QSASparseMetadata
+
+        layers = self.layers.op_list
+        num_layers = len(layers)
+        fhc = self.hyper_connection_mixer
+        B = int(hidden.shape[0])
+        B0 = B // 2
+
+        # Signal GraphRunner that Ping-Pong actually executed during capture warmup.
+        ctx._graph_pingpong_used = True
+
+        # Ensure full-batch GDN & QSA decode metadata are materialized before slicing.
+        fla_full = batch.fla_metadata
+        if fla_full is None and getattr(ctx, "linear_state_pool", None) is not None:
+            fla_full = build_fla_metadata(batch, hidden.device, ctx.linear_state_pool)
+            batch.fla_metadata = fla_full
+        qsa_md_full = getattr(batch, "attn_metadata", None)
+        if isinstance(qsa_md_full, QSASparseMetadata) and qsa_md_full.block_table is None:
+            ctx.attn_backend._snapshot_decode(qsa_md_full, batch)
+
+        sub0 = self._slice_decode_batch(batch, 0, B0, fla_full, qsa_md_full)
+        sub1 = self._slice_decode_batch(batch, B0, B, fla_full, qsa_md_full)
+
+        # Handle any leading PLE layer (layer 1 on Qwen3.8; none on Qwen4) on full hidden before splitting.
+        start_l = 0
+        for idx, lyr in enumerate(layers):
+            if lyr.ple is not None:
+                start_l = idx
+        next_rn: torch.Tensor | None = None
+        if start_l > 0:
+            for i in range(start_l):
+                lyr = layers[i]
+                nxt_n = layers[i + 1].attn_hyper_connection.hc_norm if layers[i + 1].ple is None else None
+                hidden, next_rn = lyr.forward_fused(hidden, batch, attn_rn=next_rn, next_norm=nxt_n)
+                if i in wanted:
+                    features.layer_output(i, hidden, num_streams=self.hc_count)
+            if layers[start_l].ple is not None:
+                hidden = hidden + layers[start_l].ple.forward(hidden, batch)
+                next_rn = None
+
+        R0 = hidden[:B0].contiguous()
+        R1 = hidden[B0:].contiguous()
+        rn0 = next_rn[:B0].contiguous() if next_rn is not None else None
+        rn1 = next_rn[B0:].contiguous() if next_rn is not None else None
+
+        def _run_attn_and_mlp_pre(layer: Qwen4ExpDecoderLayer, R: torch.Tensor, rn_in: torch.Tensor | None, sub_b):
+            prev_b = ctx._batch
+            ctx._batch = sub_b
+            try:
+                if rn_in is not None:
+                    x_attn, s_attn = layer.attn_hyper_connection.mix_from_normed(rn_in)
+                else:
+                    x_attn, s_attn = layer.attn_hyper_connection.mix(R)
+                if layer._is_linear:
+                    y_attn = layer.linear_attn.forward(x_attn)
+                else:
+                    y_attn = layer.self_attn.forward(x_attn, sub_b)
+                R_mid, mlp_rn = layer.attn_hyper_connection.combine_and_rmsnorm(
+                    R, y_attn, s_attn, layer.mlp_hyper_connection.hc_norm
+                )
+                x_mlp, s_mlp = layer.mlp_hyper_connection.mix_from_normed(mlp_rn)
+                rtr = layer.mlp.gate.forward(x_mlp)
+                return R_mid, x_mlp, s_mlp, rtr
+            finally:
+                ctx._batch = prev_b
+
+        def _run_shared(layer: Qwen4ExpDecoderLayer, x_mlp: torch.Tensor):
+            sh = layer.mlp.shared_expert.forward(x_mlp)
+            gt = shared_gate_sigmoid(x_mlp, layer.mlp.shared_expert_gate.weight.view(-1))
+            return sh, gt
+
+        def _finish_combine(layer: Qwen4ExpDecoderLayer, R_mid, s_mlp, routed, sh, gt, nxt_norm):
+            mlp_out = shared_gate_mul_add(routed, sh, gt).view(R_mid.shape[0], -1)
+            if nxt_norm is not None:
+                return layer.mlp_hyper_connection.combine_and_rmsnorm(R_mid, mlp_out, s_mlp, nxt_norm)
+            return layer.mlp_hyper_connection.combine(R_mid, mlp_out, s_mlp), None
+
+        # Prologue: launch Layer start_l MB0 Attn + H2D(start_l, MB0) + Shared/Hit(start_l, MB0).
+        first_layer = layers[start_l]
+        R0_mid, x0, s0, rtr0 = _run_attn_and_mlp_pre(first_layer, R0, rn0, sub0)
+        st0 = first_layer.mlp.experts.begin_pingpong_routed(x0, rtr0, mb_slot=0)
+        sh0, gt0 = _run_shared(first_layer, x0)
+        hctx0 = first_layer.mlp.experts.run_pingpong_hits(st0)
+
+        for i in range(start_l, num_layers):
+            layer = layers[i]
+            if i + 1 < num_layers:
+                next_norm = layers[i + 1].attn_hyper_connection.hc_norm
+            elif fuse_final_mixer:
+                next_norm = fhc.hc_norm
+            else:
+                next_norm = None
+
+            # 1. Attn/GDN(i, MB1) runs overlapped with H2D(i, MB0).
+            R1_mid, x1, s1, rtr1 = _run_attn_and_mlp_pre(layer, R1, rn1, sub1)
+            # 2. Enqueue H2D(i, MB1) back-to-back after H2D(i, MB0) on _decode_copy_stream.
+            st1 = layer.mlp.experts.begin_pingpong_routed(x1, rtr1, mb_slot=1)
+            # 3. Finish Miss(i, MB0) & Combine(i, MB0) under H2D(i, MB1); also fences E_dn(i, MB0)
+            #    so any Layer-i expert shared by MB0 & MB1 is 100% resident before Hit(i, MB1).
+            routed0 = layer.mlp.experts.finish_pingpong_misses(hctx0)
+            R0, rn0 = _finish_combine(layer, R0_mid, s0, routed0, sh0, gt0, next_norm)
+            # 4. Shared(i, MB1) + Hit(i, MB1) under H2D(i, MB1).
+            sh1, gt1 = _run_shared(layer, x1)
+            hctx1 = layer.mlp.experts.run_pingpong_hits(st1)
+
+            if i + 1 < num_layers:
+                nxt = layers[i + 1]
+                # 5. Attn/GDN(i+1, MB0) runs overlapped with H2D(i, MB1).
+                R0_mid, x0, s0, rtr0 = _run_attn_and_mlp_pre(nxt, R0, rn0, sub0)
+                # 6. Enqueue H2D(i+1, MB0) back-to-back after H2D(i, MB1).
+                st0 = nxt.mlp.experts.begin_pingpong_routed(x0, rtr0, mb_slot=0)
+
+            # 7. Finish Miss(i, MB1) & Combine(i, MB1) under H2D(i+1, MB0).
+            routed1 = layer.mlp.experts.finish_pingpong_misses(hctx1)
+            R1, rn1 = _finish_combine(layer, R1_mid, s1, routed1, sh1, gt1, next_norm)
+
+            if i in wanted:
+                features.layer_output(i, torch.cat([R0, R1], dim=0), num_streams=self.hc_count)
+
+            if i + 1 < num_layers:
+                # 8. Shared(i+1, MB0) + Hit(i+1, MB0) under H2D(i+1, MB0).
+                sh0, gt0 = _run_shared(nxt, x0)
+                hctx0 = nxt.mlp.experts.run_pingpong_hits(st0)
+
+        out_hidden = torch.cat([R0, R1], dim=0)
+        out_rn = torch.cat([rn0, rn1], dim=0) if (rn0 is not None and rn1 is not None) else None
+        return out_hidden, out_rn
 
     def forward(self, input_ids: torch.Tensor, batch: Batch) -> torch.Tensor:
         hidden = embed_input_ids(self.embed_tokens, input_ids, batch)
@@ -183,25 +476,80 @@ class Qwen4ExpModel(BaseOP):
         fhc = self.hyper_connection_mixer
         fhc_patched = getattr(fhc.mix, "__func__", None) is not GatedResidual.mix
         fuse_final_mixer = use_gr_fusion and not (fhc_patched and hidden.shape[0] == 1)
+        ctx = get_global_ctx()
 
         next_rn: torch.Tensor | None = None
-        for i, layer in enumerate(layers):
-            if use_gr_fusion and _can_use_fused_layer(layer, hidden, batch):
-                next_norm: GroupedPlusOneRMSNorm | None = None
-                if i + 1 < num_layers:
-                    nxt = layers[i + 1]
-                    if nxt.ple is None and _can_use_fused_layer(nxt, hidden, batch):
-                        next_norm = nxt.attn_hyper_connection.hc_norm
-                elif fuse_final_mixer:
-                    next_norm = fhc.hc_norm
-                hidden, next_rn = layer.forward_fused(
-                    hidden, batch, attn_rn=next_rn, next_norm=next_norm
-                )
-            else:
-                hidden = layer.forward(hidden, batch)
-                next_rn = None
-            if i in wanted:
-                features.layer_output(i, hidden, num_streams=self.hc_count)
+        if self._should_use_pingpong_0t(hidden, batch, ctx):
+            hidden, next_rn = self._forward_pingpong_0t(
+                hidden, batch, ctx, wanted=wanted, features=features, fuse_final_mixer=fuse_final_mixer
+            )
+        else:
+            # Resolve M3-b lookahead plans for offload (0T) and hybrid (GPU+CPU) non-prefill (decode B>=1 & Verify).
+            m_tok = int(hidden.shape[0])
+            is_non_prefill = not getattr(batch, "is_prefill", False)
+            is_verify = getattr(batch, "phase", None) == "verify"
+            la_plans = None
+            if hidden.is_cuda and is_non_prefill and 1 <= m_tok <= 64 and layers:
+                cache0 = getattr(layers[0].mlp.experts, "offload_cache", None)
+                force_0t = bool(getattr(ctx, "_graph_force_offload_0t", False))
+                if cache0 is not None and cache0.decode_target in ("offload", "hybrid") and (not force_0t):
+                    from .zip_mega_q38 import resolve_runtime_offload_lookahead
+
+                    res_ov = getattr(ctx, "_graph_residency_override", None)
+                    p_lin = resolve_runtime_offload_lookahead(
+                        cache0, m_tok, hidden_size=self._hidden_size, is_linear=True,
+                        is_verify=is_verify, gctx=ctx, residency_override=res_ov,
+                    )
+                    p_qsa = resolve_runtime_offload_lookahead(
+                        cache0, m_tok, hidden_size=self._hidden_size, is_linear=False,
+                        is_verify=is_verify, gctx=ctx, residency_override=res_ov,
+                    )
+                    if p_lin.mode != "off" or p_qsa.mode != "off":
+                        la_plans = (p_lin, p_qsa)
+
+            if hasattr(batch, "_xlayer_pref_ev"):
+                batch._xlayer_pref_ev = None
+            carry_pref_ev = None
+            for i, layer in enumerate(layers):
+                if use_gr_fusion and _can_use_fused_layer(layer, hidden, batch):
+                    next_norm: GroupedPlusOneRMSNorm | None = None
+                    if i + 1 < num_layers:
+                        nxt = layers[i + 1]
+                        if nxt.ple is None and _can_use_fused_layer(nxt, hidden, batch):
+                            next_norm = nxt.attn_hyper_connection.hc_norm
+                    elif fuse_final_mixer:
+                        next_norm = fhc.hc_norm
+
+                    l_plan = None
+                    nxt_layer = None
+                    nxt_plan = None
+                    out_next_pref = None
+                    if la_plans is not None:
+                        l_plan = la_plans[0] if layer._is_linear else la_plans[1]
+                        if l_plan.mode == "full" and i + 1 < num_layers:
+                            nxt_layer = layers[i + 1]
+                            nxt_plan = la_plans[0] if nxt_layer._is_linear else la_plans[1]
+                            out_next_pref = [None]
+                    hidden, next_rn = layer.forward_fused(
+                        hidden,
+                        batch,
+                        attn_rn=next_rn,
+                        next_norm=next_norm,
+                        prefetch_ev=carry_pref_ev,
+                        lookahead_plan=l_plan,
+                        next_layer=nxt_layer,
+                        next_lookahead_plan=nxt_plan,
+                        out_next_pref=out_next_pref,
+                    )
+                    carry_pref_ev = out_next_pref[0] if out_next_pref is not None else None
+                else:
+                    hidden = layer.forward(hidden, batch)
+                    next_rn = None
+                    carry_pref_ev = None
+                if i in wanted:
+                    features.layer_output(i, hidden, num_streams=self.hc_count)
+            if hasattr(batch, "_xlayer_pref_ev"):
+                batch._xlayer_pref_ev = None
         if meta is not None and meta.is_verify:
             # the commit rolls the context by the accepted rows only
             get_global_ctx().linear_state_pool.verify_handler(PLE_NGRAM_STATE).stash(meta)
