@@ -15,7 +15,7 @@ import heapq
 import math
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Sequence
+from typing import TYPE_CHECKING, List, Sequence
 
 import torch
 from freetoken.core import Batch, get_global_ctx
@@ -176,8 +176,16 @@ class ZipMHAKVCache(BaseKVCachePool):
                 num_kv_heads=nkv,
             )
         num_blks = max(64, (total_tokens + 15) // 4 + 64)
-        # Cross-layer pooled VRAM overflow slab: 12.5% pooled K+V capacity scaled by nkv/2.
-        global_max_ov = max(16384, (L * num_blks * nkv) // 4)
+        # Under Unified CUDA VMM, attach_vmm_pool() immediately moves _shared_ov_buf into a
+        # fixed-VA VMM region (kv.gqa_ov, 16 initial slabs = 32 MiB = 16,384 slots) that grows
+        # in-place with 0 CUDA Graph recaptures; avoid a huge pre-VMM GPU overflow spike at 256K-1M.
+        from freetoken.zip_config import unified_vmm_enabled
+
+        if self.tier == "host_zip" and unified_vmm_enabled():
+            global_max_ov = 16384
+        else:
+            # Cross-layer pooled VRAM overflow slab: 12.5% pooled K+V capacity scaled by nkv/2.
+            global_max_ov = max(16384, (L * num_blks * nkv) // 4)
         self._global_max_ov = global_max_ov
         self._safe_ov_headroom = int(global_max_ov * 0.75)
 

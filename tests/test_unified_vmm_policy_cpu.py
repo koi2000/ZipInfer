@@ -345,3 +345,79 @@ def test_elastic_moe_borrow_min_floor_host_spill_and_reclaim():
     assert st["graph_recapture_count"] == 0
     assert st["active_moe_slots"] == 100
     assert st["host_kv_pages"] == 0
+
+
+def test_vmm_full_context_virtual_kv_page_planning():
+    """Verify Unified VMM unlocks full native model context (256K / 1M) without static KV carving,
+    while safely bounding virtual host backing on constrained-RAM hosts and honoring explicit overrides."""
+    from freetoken.engine.engine import _plan_vmm_virtual_kv_pages
+
+    GiB = 1024 ** 3
+
+    # 1. Qwen4-35B-A3B (1M native, 10 QSA layers, RTX 4090 24 GiB, 440 GiB available RAM)
+    pages_q4 = _plan_vmm_virtual_kv_pages(
+        max_seq_len=1_048_576,
+        page_size=64,
+        explicit_num_pages=None,
+        is_qsa=True,
+        n_kv_layers=10,
+        n_draft_kv_layers=1,
+        num_kv_heads=2,
+        is_mrope=True,
+        max_running_req=4,
+        avail_host_bytes=440 * GiB,
+        vram_avail_for_pool_and_meta=15 * GiB,
+        min_vmm_vram_bytes=3 * GiB,
+    )
+    assert pages_q4 == 16_384, f"Expected full 1M context (16384 pages), got {pages_q4}"
+
+    # 2. Qwen3.8-Flash-Next-FP8 (256K native, 12 QSA layers, RTX 4090 24 GiB, 370 GiB available RAM)
+    pages_q38 = _plan_vmm_virtual_kv_pages(
+        max_seq_len=262_144,
+        page_size=64,
+        explicit_num_pages=None,
+        is_qsa=True,
+        n_kv_layers=12,
+        n_draft_kv_layers=1,
+        num_kv_heads=2,
+        is_mrope=True,
+        max_running_req=4,
+        avail_host_bytes=370 * GiB,
+        vram_avail_for_pool_and_meta=14 * GiB,
+        min_vmm_vram_bytes=5 * GiB,
+    )
+    assert pages_q38 == 4_096, f"Expected full 256K context (4096 pages), got {pages_q38}"
+
+    # 3. Tight 64 GiB laptop RAM (14 GiB MemAvailable after 47 GiB MoE): safely bounded below Host OOM
+    pages_tight = _plan_vmm_virtual_kv_pages(
+        max_seq_len=1_048_576,
+        page_size=64,
+        explicit_num_pages=None,
+        is_qsa=True,
+        n_kv_layers=10,
+        n_draft_kv_layers=0,
+        num_kv_heads=2,
+        is_mrope=True,
+        max_running_req=4,
+        avail_host_bytes=14 * GiB,
+        vram_avail_for_pool_and_meta=15 * GiB,
+        min_vmm_vram_bytes=3 * GiB,
+    )
+    assert 2_048 <= pages_tight < 16_384, f"Expected safe tight-RAM bound, got {pages_tight}"
+
+    # 4. Explicit --num-pages override is always honored verbatim
+    pages_ov = _plan_vmm_virtual_kv_pages(
+        max_seq_len=1_048_576,
+        page_size=64,
+        explicit_num_pages=512,
+        is_qsa=True,
+        n_kv_layers=10,
+        n_draft_kv_layers=0,
+        num_kv_heads=2,
+        is_mrope=True,
+        max_running_req=4,
+        avail_host_bytes=440 * GiB,
+        vram_avail_for_pool_and_meta=15 * GiB,
+        min_vmm_vram_bytes=3 * GiB,
+    )
+    assert pages_ov == 512

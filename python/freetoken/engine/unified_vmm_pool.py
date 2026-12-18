@@ -264,7 +264,12 @@ class UnifiedVMMPool:
         torch.cuda.empty_cache()
         free_drv, _ = torch.cuda.mem_get_info(self.device)
         safe_cap_slabs = max(0, int(free_drv - safety_free_bytes) // self.slab_bytes)
-        alloc_slabs = min(target_slabs, safe_cap_slabs) if safe_cap_slabs > 0 else target_slabs
+        if safe_cap_slabs <= 0:
+            raise RuntimeError(
+                f"UnifiedVMMPool: insufficient free VRAM ({free_drv / 2**30:.2f} GiB) "
+                f"beyond safety_free_bytes ({safety_free_bytes / 2**30:.2f} GiB)"
+            )
+        alloc_slabs = min(target_slabs, safe_cap_slabs)
         try:
             for _ in range(alloc_slabs):
                 h = ctypes.c_uint64(0)
@@ -484,7 +489,15 @@ class UnifiedVMMController:
             return set()
         try:
             return set(self._protected_pages_fn())
-        except Exception:
+        except Exception as exc:
+            logger.warning_rank0(
+                f"UnifiedVMM protected-pages callback failed ({exc!r}); "
+                "protecting all mapped VRAM pages for this step to avoid evicting live KV"
+            )
+            kv = self.kv_cache
+            page_to_slot = getattr(kv, "_vmm_page_to_slot", None)
+            if isinstance(page_to_slot, dict):
+                return set(int(p) for p in page_to_slot.keys())
             return set()
 
     def on_kv_pages_allocated(self, page_ids: Sequence[int] | torch.Tensor) -> None:

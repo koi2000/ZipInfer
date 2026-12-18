@@ -32,7 +32,6 @@ _EXT = None
 ZIPKV4_STRIDE = 1488   # 4 tokens x 256 bf16 (2048 B) -> 1488 B (1.376x lossless)
 ZIPIDX_STRIDE = 2976   # 16 index keys x 128 bf16 (4096 B) -> 2976 B (1.376x lossless)
 _ROPE_POS_BYTES = 12   # 3 x int32 per token (for mRoPE models)
-_AUTO_HOST_THRESH_ENV = os.getenv("FREETOKEN_Q38_ZIP_KV_HOST_THRESH", "").strip()
 
 
 def zip_kv_mode() -> str:
@@ -198,35 +197,21 @@ def resolve_zip_kv_tier(
     return tier
 
 
-def load_zip_kv_ext():
+def load_zip_kv_ext(device: torch.device | int | None = None):
     global _EXT
     if _EXT is not None:
         return _EXT
-    from torch.utils.cpp_extension import load
+    from freetoken.kernel._jit import load_cuda_ext
 
-    import tempfile
     pkg_root = Path(__file__).resolve().parents[1]
     csrc = pkg_root / "kernel/csrc/zipmega/zip_kv_qsa.cu"
-    base_ext = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(
-        os.path.expanduser("~"), ".cache", "freetoken", "torch_extensions"
-    )
-    build_dir = Path(base_ext) / "zip_kv_qsa_v3"
-    try:
-        build_dir.mkdir(parents=True, exist_ok=True)
-        if not os.access(build_dir, os.W_OK):
-            raise PermissionError("read-only build_dir")
-    except OSError:
-        build_dir = Path(tempfile.gettempdir()) / "freetoken_jit" / "zip_kv_qsa_v3"
-        build_dir.mkdir(parents=True, exist_ok=True)
-    from freetoken.kernel.zipmp import ensure_torch_cuda_home
-
-    ensure_torch_cuda_home()
-    _EXT = load(
+    _EXT = load_cuda_ext(
         name="zip_kv_qsa_v3_ext",
-        sources=[str(csrc)],
-        build_directory=str(build_dir),
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_89"],
-        verbose=False,
+        sources=[csrc],
+        build_subdir="zip_kv_qsa_sm{sm}_v3",
+        device=device,
+        fast_math=True,
+        lineinfo=False,
     )
     return _EXT
 
@@ -429,9 +414,11 @@ class ZipQSAKVCache(BaseKVCachePool):
                 self._stage_v_zip = None
 
             # Overflow fallback buffers in Pinned Host RAM (0.00 GiB GPU VRAM; generous upfront headroom
-            # prevents spurious slab reallocation from invalidating captured decode CUDA graphs!)
-            self._max_kv_ov = max(8192, phys_blocks)
-            self._max_idx_ov = max(2048, phys_pages)
+            # prevents spurious slab reallocation from invalidating captured decode CUDA graphs, while
+            # capping initial slabs avoids >10 GiB unused pinned host RAM at 1M context since outliers
+            # are <0.5% and expand_overflow_pools() grows dynamically if ever needed).
+            self._max_kv_ov = min(max(8192, phys_blocks), 32768)
+            self._max_idx_ov = min(max(2048, phys_pages), 8192)
             self._safe_kv_headroom = int(self._max_kv_ov * 0.75)
             self._safe_idx_headroom = int(self._max_idx_ov * 0.75)
             self.k_ov_buf = torch.empty((L, self._max_kv_ov, 1024), dtype=torch.uint16, pin_memory=True)
@@ -1612,6 +1599,7 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
             and getattr(self, "_v_bcap", 0) >= B
             and getattr(self, "_v_rslots_i64", None) is not None
             and getattr(self, "_v_unique_qmask", None) is not None
+            and getattr(self, "_v_batched_u_cnt", None) is not None
         ):
             return
         self._v_cap = t_cap
@@ -1642,6 +1630,10 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
         self._v_unique_phys = torch.empty((t_cap * self.block_topk,), dtype=torch.int32, device=self.device)
         self._v_unique_qmask = torch.empty((t_cap * self.block_topk,), dtype=torch.uint16, device=self.device)
         self._v_u_cnt = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        max_u_per_req = 16 * self.block_topk
+        self._v_batched_u_phys = torch.empty((b_cap, max_u_per_req), dtype=torch.int32, device=self.device)
+        self._v_batched_u_qmask = torch.empty((b_cap, max_u_per_req), dtype=torch.uint16, device=self.device)
+        self._v_batched_u_cnt = torch.zeros((b_cap,), dtype=torch.int32, device=self.device)
         self._v_rslots_i64 = torch.zeros((b_cap,), dtype=torch.int64, device=self.device)
         self._v_seq_lens_all = torch.zeros((t_cap,), dtype=torch.int32, device=self.device)
         if not hasattr(self, "_last_verify_T"):
@@ -1758,6 +1750,16 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
         use_vopt = verify_opt_enabled()
         hk, hv, pvs = kv.hybrid_args(slot)
 
+        first_ki = (spans[0][1] - spans[0][0]) if spans else 0
+        can_batch_union = (
+            use_vopt
+            and len(spans) > 1
+            and 2 <= first_ki <= 16
+            and all((r1 - r0) == first_ki and r0 == bi * first_ki for bi, (r0, r1, _) in enumerate(spans))
+            and not (kv.tier in ("host_zip", "vmm_hybrid") and first_ki > 8)
+            and hasattr(ext, "zip_qsa_sparse_attend_union_batched")
+        )
+
         for bi, (t0, t1, _) in enumerate(spans):
             Ki = t1 - t0
             if Ki <= 0:
@@ -1776,6 +1778,9 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
                     q_idx_bi, kv.zip_idx_pool[slot], kv.idx_ov_buf[slot],
                     bt_bi, seq_bi, logits_k,
                 )
+                tk_dst = self._v_tail_k_all[t0:t1] if can_batch_union else self._v_tail_k_all[:Ki]
+                tv_dst = self._v_tail_v_all[t0:t1] if can_batch_union else self._v_tail_v_all[:Ki]
+                tl_dst = self._v_tail_len_all[t0:t1] if can_batch_union else self._v_tail_len_all[:Ki]
                 for r in range(Ki):
                     t = t0 + r
                     loc_t = batch.out_loc[t : t + 1]
@@ -1797,43 +1802,49 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
                         logits_k[r], visible_k, rslot_bi,
                         kv.open_page_raw[slot],
                         kv.tail_k[slot], kv.tail_v[slot], kv.tail_len[slot],
-                        self._v_tail_k_all[:Ki], self._v_tail_v_all[:Ki], self._v_tail_len_all[:Ki],
+                        tk_dst, tv_dst, tl_dst,
                     )
                 self._top_blocks(logits_k, visible_k, blocks_k)
                 # Conservative Exact Union-TopK Query Blocking (100% lossless, deterministic, CUDA-graph safe!):
                 # Deduplicates [Ki, block_topk] -> unique physical blocks u_phys[U] + 16-bit membership mask u_qmask[U].
-                ext.zip_qsa_dedup_verify_union(
-                    blocks_k, bt_bi,
-                    self._v_unique_phys, self._v_unique_qmask, self._v_u_cnt,
-                )
-                if kv.tier in ("host_zip", "vmm_hybrid") and Ki > 8:
-                    # For Ki in 9..16 (2 Q-groups), stage unique blocks ONCE over PCIe into VRAM before cp.async attend
-                    ext.zip_qsa_stage_unique_kv(
-                        self._v_unique_phys, self._v_u_cnt,
-                        hk if kv._vmm_hybrid_active else kv.k_zip_pool[slot],
-                        hv if kv._vmm_hybrid_active else kv.v_zip_pool[slot],
-                        kv._stage_k_zip, kv._stage_v_zip,
-                        kv.k_zip_pool[slot] if kv._vmm_hybrid_active else None,
-                        kv.v_zip_pool[slot] if kv._vmm_hybrid_active else None,
-                        pvs, 4,
-                    )
-                    ext.zip_qsa_sparse_attend_union_multi(
-                        q_bi, None, self._v_unique_qmask, self._v_u_cnt,
-                        kv._stage_k_zip.view(-1, 2, ZIPKV4_STRIDE),
-                        kv._stage_v_zip.view(-1, 2, ZIPKV4_STRIDE),
-                        kv.k_ov_buf[slot], kv.v_ov_buf[slot],
-                        self._v_tail_k_all[:Ki], self._v_tail_v_all[:Ki], self._v_tail_len_all[:Ki],
-                        self._v_partial_out, self._v_partial_lse, self._verify_out[t0:t1],
+                if can_batch_union:
+                    ext.zip_qsa_dedup_verify_union(
+                        blocks_k, bt_bi,
+                        self._v_batched_u_phys[bi], self._v_batched_u_qmask[bi], self._v_batched_u_cnt[bi : bi + 1],
                     )
                 else:
-                    ext.zip_qsa_sparse_attend_union_multi(
-                        q_bi, self._v_unique_phys, self._v_unique_qmask, self._v_u_cnt,
-                        kv.k_zip_pool[slot], kv.v_zip_pool[slot],
-                        kv.k_ov_buf[slot], kv.v_ov_buf[slot],
-                        self._v_tail_k_all[:Ki], self._v_tail_v_all[:Ki], self._v_tail_len_all[:Ki],
-                        self._v_partial_out, self._v_partial_lse, self._verify_out[t0:t1],
-                        hk, hv, pvs, 4,
+                    ext.zip_qsa_dedup_verify_union(
+                        blocks_k, bt_bi,
+                        self._v_unique_phys, self._v_unique_qmask, self._v_u_cnt,
                     )
+                    if kv.tier in ("host_zip", "vmm_hybrid") and Ki > 8:
+                        # For Ki in 9..16 (2 Q-groups), stage unique blocks ONCE over PCIe into VRAM before cp.async attend
+                        ext.zip_qsa_stage_unique_kv(
+                            self._v_unique_phys, self._v_u_cnt,
+                            hk if kv._vmm_hybrid_active else kv.k_zip_pool[slot],
+                            hv if kv._vmm_hybrid_active else kv.v_zip_pool[slot],
+                            kv._stage_k_zip, kv._stage_v_zip,
+                            kv.k_zip_pool[slot] if kv._vmm_hybrid_active else None,
+                            kv.v_zip_pool[slot] if kv._vmm_hybrid_active else None,
+                            pvs, 4,
+                        )
+                        ext.zip_qsa_sparse_attend_union_multi(
+                            q_bi, None, self._v_unique_qmask, self._v_u_cnt,
+                            kv._stage_k_zip.view(-1, 2, ZIPKV4_STRIDE),
+                            kv._stage_v_zip.view(-1, 2, ZIPKV4_STRIDE),
+                            kv.k_ov_buf[slot], kv.v_ov_buf[slot],
+                            tk_dst, tv_dst, tl_dst,
+                            self._v_partial_out, self._v_partial_lse, self._verify_out[t0:t1],
+                        )
+                    else:
+                        ext.zip_qsa_sparse_attend_union_multi(
+                            q_bi, self._v_unique_phys, self._v_unique_qmask, self._v_u_cnt,
+                            kv.k_zip_pool[slot], kv.v_zip_pool[slot],
+                            kv.k_ov_buf[slot], kv.v_ov_buf[slot],
+                            tk_dst, tv_dst, tl_dst,
+                            self._v_partial_out, self._v_partial_lse, self._verify_out[t0:t1],
+                            hk, hv, pvs, 4,
+                        )
             else:
                 logits_1 = self._scratch("logits", 1, columns, dtype=torch.float32)
                 visible_1 = self._scratch("visible", 1, dtype=torch.int32)
@@ -1868,6 +1879,23 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
                         kv.tail_k[slot], kv.tail_v[slot], kv.tail_len[slot],
                         hk, hv, pvs, 4,
                     )
+        if can_batch_union:
+            B_u = len(spans)
+            T_u = B_u * first_ki
+            ext.zip_qsa_sparse_attend_union_batched(
+                q_3d[:T_u].view(B_u, first_ki, self.num_qo_heads, 256),
+                self._v_batched_u_phys[:B_u],
+                self._v_batched_u_qmask[:B_u],
+                self._v_batched_u_cnt[:B_u],
+                kv.k_zip_pool[slot], kv.v_zip_pool[slot],
+                kv.k_ov_buf[slot], kv.v_ov_buf[slot],
+                self._v_tail_k_all[:T_u].view(B_u, first_ki, 3, 2, 256),
+                self._v_tail_v_all[:T_u].view(B_u, first_ki, 3, 2, 256),
+                self._v_tail_len_all[:T_u].view(B_u, first_ki),
+                self._v_partial_out, self._v_partial_lse,
+                self._verify_out[:T_u].view(B_u, first_ki, self.num_qo_heads, 256),
+                hk, hv, pvs, 4,
+            )
         return self._verify_out[:T]
 
     def commit_verify(self, reqs, counts) -> None:
@@ -1885,7 +1913,49 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
             int(c) >= (r1 - r0) for c, (r0, r1, _) in zip(counts, spans)
         )
         if all_full:
-            if not torch.cuda.is_current_stream_capturing():
+            if not torch.cuda.is_current_stream_capturing() and not kv.has_safe_decode_headroom(T):
+                kv.check_overflow_bounds()
+            return
+
+        # Fast path: fused multi-layer CUDA rollback + accepted-prefix replay (2 launches across all L layers!).
+        if (
+            hasattr(ext, "zip_qsa_commit_verify_multilayer")
+            and len(spans) <= 64
+            and kv.k_zip_pool is not None
+            and self.index_head_dim == 128
+        ):
+            snap_rslots = [int(s[2]) for s in spans]
+            replay_r0s: list[int] = []
+            replay_ns: list[int] = []
+            replay_rslots: list[int] = []
+            for bi, (req, cnt) in enumerate(zip(reqs, counts)):
+                if bi >= len(spans):
+                    break
+                r0, r1, snap_rslot = spans[bi]
+                rslot = int(req.table_idx) if req is not None else int(snap_rslot)
+                n = max(0, min(int(cnt), r1 - r0))
+                replay_r0s.append(int(r0))
+                replay_ns.append(int(n))
+                replay_rslots.append(int(rslot))
+            hk_all = kv.host_k_zip_pool if kv._vmm_hybrid_active else None
+            hv_all = kv.host_v_zip_pool if kv._vmm_hybrid_active else None
+            pvs_all = kv.page_vram_slot if kv._vmm_hybrid_active else None
+            ext.zip_qsa_commit_verify_multilayer(
+                snap_rslots, replay_r0s, replay_ns, replay_rslots,
+                kv.k_ov_cnt, kv.v_ov_cnt, kv.idx_ov_cnt,
+                self._vsnap_k_ov_cnt, self._vsnap_v_ov_cnt, self._vsnap_idx_ov_cnt,
+                kv.tail_k, kv.tail_v, kv.tail_len,
+                kv.open_page_raw, kv._pending_ring,
+                self._vsnap_tail_k, self._vsnap_tail_v, self._vsnap_tail_len,
+                self._vsnap_open, self._vsnap_ring,
+                self._vsave_k, self._vsave_v, self._vsave_cmp,
+                self._vsave_idx_k, self._vsave_pos, self._vsave_loc,
+                kv.k_zip_pool, kv.v_zip_pool,
+                kv.k_ov_buf, kv.v_ov_buf,
+                kv.zip_idx_pool, kv.idx_ov_buf,
+                hk_all, hv_all, pvs_all, 4,
+            )
+            if not torch.cuda.is_current_stream_capturing() and not kv.has_safe_decode_headroom(T):
                 kv.check_overflow_bounds()
             return
 
@@ -1928,7 +1998,7 @@ class ZipQSASparseAttnBackend(QSASparseAttnBackend):
                     t_s = max(r0, r0 + n - self.ring_capacity)
                     ring_idx = self._vsave_pos[slot, t_s : r0 + n].to(torch.int64) % self.ring_capacity
                     ring[rslot].index_copy_(0, ring_idx, self._vsave_idx_k[slot, t_s : r0 + n])
-        if not torch.cuda.is_current_stream_capturing():
+        if not torch.cuda.is_current_stream_capturing() and not kv.has_safe_decode_headroom(T):
             kv.check_overflow_bounds()
 
     def begin_layer_first_qsa(self, layer_id: int, total_tokens: int) -> None:
