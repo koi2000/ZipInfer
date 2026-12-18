@@ -20,30 +20,31 @@
 
 ## 核心特性
 
-- **Zip 压缩缓解显存与 PCIe 带宽不足**：通过 `OS-ZipFloat` / `ZipKV` 将权重与 KV 体积压掉约 28% 到 30%，不做 4-bit 权重量化；CPU 混合侧直接在 AVX2 寄存器里边解边算。
+- **双终版引擎（纯 GPU 无 CPU `offload 0T` & 全指令集自适配 `hybrid`）**：无 CPU 终版集成跨层无损 Lookahead 预取（`M3-b`）与高 miss 动态 `B>=4` 双微批 Ping-Pong（`M3-c`）；Hybrid 终版支持启动冷 DRAM 带宽自动标定、零寄存器溢出 AVX2 与 **零 `SIGILL` SSE2/SSE4.2** 向量化 CPU MoE，并在小 miss 场景无缝回落零气泡 `0T` CUDA Graph 快路径，确保老旧无 AVX CPU 全场景不弱于纯 GPU `offload`。
+- **Zip 压缩缓解显存与 PCIe 带宽不足**：通过 `OS-ZipFloat` / `ZipKV` 将权重与 KV 体积压掉约 28% 到 30%，不做 4-bit 权重量化；CPU 混合侧直接在 AVX2 / SSE 寄存器里边解边算。
 - **多精度 Tensor Core 拉高 Prefill 算力**：按块 2 的幂次平移进入 4090 满速 FP16 累加单元（`ZipScale-FP16` / `ZipScale-FP8` / `ZipMP-4Pipe`），防溢出并尽量保留精度。
-- **动态 CUDA VMM 显存池与按层长文本扫描**：KV 缓存、MoE 槽位与 Layer-First 残差动态共享 2 MiB 物理页（0 次 CUDA Graph 重录），避免默认 Chunk-First 通过 PCIe 反复加载权重。
+- **动态 CUDA VMM 显存池与虚拟全上下文**：KV 缓存、MoE 槽位与 Layer-First 残差动态共享 2 MiB 物理页（0 次 CUDA Graph 跳过），自动支持模型全上下文容量，避免默认 Chunk-First 通过 PCIe 反复加载权重。
 - **投机解码全链路 Verify CUDA Graph**：原生支持 `MTP` 与 `DFlash2` 验证阶段录图，零回退 eager。
 - **开箱即用 Agent 与多模态**：完整兼容 OpenAI（`/v1/chat/completions`, `/v1/responses`）与 Anthropic（`/v1/messages`）接口，Radix 缓存增量预填充 + 视觉流式编码，实机支持 Claude Code 与 Codex CLI。
 - **零碎片配置**：统一由单一总开关 `ZIPINFER_MODE=auto | deterministic | off` 控制。
 
-## 与原生 FreeToken 对比（1× RTX 4090 24 GiB）
+## 双终版核心性能（1× RTX 4090 24 GiB）
 
-> **模式说明**：`hybrid` 模式会把显存装不下的冷专家交给主机多核 CPU 一起算（以下数据测于 4090 + 64 核 CPU，速度与 CPU 核数和内存带宽相关）。普通桌面 CPU 可走不依赖多核 CPU 的纯 GPU Offload（`0T`），下面分开列出。生成速度均按纯 Decode 阶段统计。
+> **双终版说明**：**终版 A（无 CPU 纯 GPU `0T`）** 使用 `--moe-strategy offload`，不占用主机 CPU 算力；**终版 B（Hybrid 全栈协同）** 使用 `--moe-strategy hybrid`，启动自动识别宿主 AVX2/AVX-512 或无 AVX（SSE2/SSE4.2）与核心数（以下数据测于 1× RTX 4090 + Threadripper PRO 5995WX，54 组实测全程 `graph_skips = 0`）。完整双基线矩阵（`HEAD`、`0T`、`AVX2`、`SSE4.2 60T/16T/8T`、`SSE2 16T/8T`、`32K/54.5K`、`MTP k=1`、`DFlash2` 与 248K 词表精度）见 [性能与精度总表](docs/BENCHMARKS.md) 与 [`results/zipinfer_dual_final_matrix_202612.json`](results/zipinfer_dual_final_matrix_202612.json)。
 
-| 场景 | 模型 | FreeToken (`off`) | **ZipInfer (`auto`)** |
-| :--- | :--- | :--- | :--- |
-| **`hybrid` · 单并发 (`B=1`)** | `Qwen4-35B-A3B` (106G BF16) | 56.6 tok/s | **87.2 tok/s**（开 MTP **109.9**） |
-| **`hybrid` · 4 并发聚合 (`B=4`)** | `Qwen4-35B-A3B` (106G BF16) | 103.7 tok/s *(仅 3 路)* | **220.2 tok/s**（开 MTP **238.3**） |
-| **`hybrid` · 单并发 / 4 并发** | `Qwen3.8-Flash-Next-FP8` (129G) | 37.9 / 77.9 tok/s *(3 路)* | **46.4 / 112~134 tok/s**（MTP **49.6**） |
-| **`hybrid` · 12K Agent 缓存增量 TTFT** | `Qwen4-35B` / `Qwen3.8-FP8` | 2.59 秒 / 4.40 秒 | **0.25 秒 / 0.34 秒** |
-| **`hybrid` · 128K 长上下文预填充** | `Qwen4-35B` / `Qwen3.8-FP8` | 24.1 秒 / 68.0 秒 *(分块)* | **9.97 秒 / 14.70 秒**（支持至 1M） |
-| **纯 GPU `0T` · `B=1 / B=4 / B=8`** | `Qwen4-35B-A3B` (106G BF16) | 18.2 / 46.4 / 47.3 tok/s | **19.6**（MTP **36.1**）/ **71.0 / 118.6 tok/s** |
-| **纯 GPU `0T` · 64K 预填充** | `Qwen4-35B-A3B` (106G BF16) | 42.1 秒 | **11.8 秒** |
-| **稠密换层 · 4K 首字 / 主机内存** | `Qwen3.8-27B` (52G BF16) | 2.74 秒 / 90.0 GiB | **1.35 秒 / 41.8 GiB**（`B=4` MTP `14.9` tok/s） |
-| **12~16G 小显存上限 / 64G 内存** | `Qwen4-35B-A3B` (106G BF16) | 启动即 OOM | **0 OOM**（峰值内存 `57.9 GiB`，`B=4` `35.9~57.3`） |
+| 场景（`1× RTX 4090`） | 模型 | 无 CPU 终版 `0T`（终版 A） | **Hybrid AVX2（终版 B）** | 无 AVX `SSE4.2 16T / SSE2 8T` |
+| :--- | :--- | :--- | :--- | :--- |
+| **纯解码 `B=1 / B=4 / B=8`** | `Qwen4-35B-A3B` (BF16) | `67.9 / 143.0 / 183.6` tok/s | **`86.4 / 239.0 / 392.1`** tok/s | `65.6–69.0 / 171–218 / 288–306` |
+| **投机解码 `MTP k=1` (`B=1 / B=4`)** | `Qwen4-35B-A3B` (BF16) | `78.2 / 167.8` tok/s | **`114.4 / 311.8`** tok/s（`54.5K` `92.8`） | `91.4 / 259.1` · `83.8 / 247.7` |
+| **投机解码 `DFlash2` (`B=1 / B=4`)** | `Qwen4-35B-A3B` (BF16) | `65.2 / 56.0` tok/s | **`147.6 / 269.1`** tok/s（较上代 `+50%`） | `99.2 / 176.8` · `85.0 / 131.0` |
+| **纯解码 `B=1 / B=4 / B=8`** | `Qwen4-35B-A3B-FP8` | `90.9 / 265.9 / 411.0` tok/s | **`96.4 / 289.4 / 489.2`** tok/s | `93.1 / 265.6 / 461.4` · `93.2 / 263.9 / 423.4` |
+| **投机解码 `MTP / DFlash2` (`B=1 / B=4`)** | `Qwen4-35B-A3B-FP8` | `118.0 / 344.4` · `118.6 / 205.0` | **`128.8 / 374.8`** · **`155.0 / 366.0`** | `122.5–145.7` (`B1`) · `285–388` (`B4`) |
+| **纯解码 `B=1 / B=4 / B=8`** | `Qwen3.8-Flash-Next-FP8` (80B) | `20.3 / 61.8 / 52.0` tok/s | **`44.0 / 143.3 / 159.5`** tok/s | `38.7 / 95.8 / 101.5` · `32.6 / 71.5 / 72.3` |
+| **投机解码 `MTP / DFlash2` (`B=1 / B=4`)** | `Qwen3.8-Flash-Next-FP8` (80B) | `18.0 / 28.4` · `9.4 / 19.1` | **`55.0 / 164.8`** · **`67.2 / 135.0`** | `41.8–41.9` (`B1`) · `59.6–90.4` (`B4`) |
+| **长上下文 `54.5K` / `128K` 预填充** | `Qwen4-35B` / `Qwen3.8-FP8` | `4.51 秒` / `9.38 秒`（`54.5K`） | **`9.97 秒 / 14.70 秒`**（`128K`，支持至 `1M`） | `0` 图跳过，虚拟全上下文 |
+| **12K Agent 缓存增量 TTFT** | `Qwen4-35B` / `Qwen3.8-FP8` | — | **`0.25 秒 / 0.34 秒`**（较冷启提速 `10×–13×`） | — |
 
-实机 Agent 验收（`benchmarks/zipinfer/bench_real_agent_eval.py --run-cli`）：`Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next-FP8` 在 BFCL（`12/12`）、SWE `pytest`（`3/3`）、多模态（`8/8`）及实机 **Claude Code** / **Codex CLI** 上均 **100% 通过**。完整对比（含 vLLM/SGLang、1M 上下文、248K 词表精度与 [MiniMax-H3 音视频插件](docs/DIFFUSION_H3.md)）见 [性能与精度总表](docs/BENCHMARKS.md)。
+实机 Agent 验收（`benchmarks/zipinfer/bench_real_agent_eval.py --run-cli`）：`Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next-FP8` 在 BFCL（`12/12`）、SWE `pytest`（`3/3`）、多模态（`8/8`）及实机 **Claude Code** / **Codex CLI** 上均 **100% 通过**。完整对比（含 vLLM/SGLang、1M 上下文、248K 词表精度、零 `SIGILL` 审计与 [MiniMax-H3 音视频插件](docs/DIFFUSION_H3.md)）见 [性能与精度总表](docs/BENCHMARKS.md)。
 
 ## 快速开始
 
@@ -55,12 +56,17 @@ cd ZipInfer
 uv venv && source .venv/bin/activate
 uv pip install -e ".[accel,dev]"
 
-# 按本机显存、内存与目标并发自动规划并启动
+# 按本机显存、CPU ISA/核数、内存与目标并发自动规划并启动
 python scripts/zipinfer_launch.py \
   --model /path/to/Qwen4-35B-A3B \
   --ctx 131072 --concurrency 4
 
-# 可选：开启 MTP 投机解码（全链路 Verify CUDA Graph）
+# 终版 A：无 CPU 纯 GPU 版（0T，不依赖主机多核 CPU，内置 M3-b 跨层预取 + M3-c 双微批 Ping-Pong）
+python -m freetoken \
+  --model-path /path/to/Qwen4-35B-A3B \
+  --moe-strategy offload --moe-cache-auto --num-tokens 131072
+
+# 终版 B：Hybrid 全栈协同版（自动适配 AVX2 / SSE4.2 / SSE2 + 启动冷 DRAM 标定 + MTP k=1）
 python -m freetoken \
   --model-path /path/to/Qwen4-35B-A3B \
   --moe-strategy hybrid --moe-cache-auto --num-tokens 131072 \

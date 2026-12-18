@@ -232,6 +232,7 @@ benchmarks/cross_framework
 !/results/zipinfer_h3_*.json
 !/results/zipinfer_reprofile_*.json
 !/results/zipinfer_spec_matrix_*.json
+!/results/zipinfer_dual_final_*.json
 
 # Benchmark outputs, local JIT caches, and RSI dev hot-reload artifacts
 .cache/

@@ -20,28 +20,29 @@
 
 ## Highlights
 
-- **Compact weight & KV encoding (`OS-ZipFloat` / `ZipKV`)**: Cuts VRAM, host RAM, and PCIe traffic by ~28–30% without 4-bit weight quantization, with register-fused AVX2 decoding for host CPU MoE.
+- **Dual Final Editions (`offload` Pure-GPU `0T` & `hybrid` AVX2 / No-AVX SSE2·SSE4.2)**: Pure-GPU `0T` pairs lossless cross-layer Lookahead prefetch (`M3-b`) with live-gated `B>=4` Ping-Pong (`M3-c`); `hybrid` auto-calibrates cold-DRAM vs. PCIe bandwidth at startup, uses zero-spill AVX2 or **zero-`SIGILL` SSE2/SSE4.2** vectorized CPU MoE kernels, and drops to a zero-bubble `0T` CUDA Graph fast path on small-miss bursts so non-AVX CPUs never run slower than `offload`.
+- **Compact weight & KV encoding (`OS-ZipFloat` / `ZipKV`)**: Cuts VRAM, host RAM, and PCIe traffic by ~28–30% without 4-bit weight quantization, with register-fused AVX2 & SSE2/SSE4.2 decoding for host CPU MoE.
 - **Multi-precision Tensor Core prefill**: Unlocks full-rate SM89 FP16-accumulated Tensor Cores (`ZipScale-FP16` / `ZipScale-FP8` / `ZipMP-4Pipe`) with per-block exponent scaling to prevent overflow.
-- **Dynamic CUDA VMM pool & single-pass long context**: Shares 2 MiB physical slabs across KV cache, MoE slots, and Layer-First prefill residuals with zero CUDA Graph recaptures, avoiding repeated weight loads over PCIe.
+- **Dynamic CUDA VMM pool & virtual full-context**: Shares 2 MiB physical slabs across KV cache, MoE slots, and Layer-First prefill residuals with automatic virtual full-context planning and `0` CUDA Graph skips.
 - **Full-chain speculative Verify CUDA Graphs**: Native CUDA Graph capture for both `MTP` and `DFlash2` verification (`0` eager fallbacks).
 - **Agent & multimodal ready**: OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) APIs, Radix prefix caching with fast sparse delta prefill, host-streamed ViT, and out-of-the-box Claude Code & Codex CLI support.
 - **Zero-config default**: Controlled by a single knob (`ZIPINFER_MODE=auto | deterministic | off`).
 
-## Performance vs. FreeToken (1× RTX 4090 24 GiB)
+## Performance Summary (1× RTX 4090 24 GiB)
 
-> **Mode note**: `hybrid` runs hot experts on GPU and cold misses on the host multi-core CPU (measured with a 64-core Threadripper CPU; speed scales with CPU cores and DRAM bandwidth). On standard desktop CPUs, use pure GPU offload (`0T`), shown separately below. Generation throughput is pure decode speed.
+> **Dual Editions**: **`Final A: Pure-GPU (0T)`** (`--moe-strategy offload`) needs zero CPU compute and fits any host CPU; **`Final B: Hybrid`** (`--moe-strategy hybrid`) automatically adapts to AVX2/AVX-512 and non-AVX SSE2/SSE4.2 CPUs (measured on a 64C Threadripper PRO 5995WX; `0` CUDA Graph skips across all 54 runs). Full dual-baseline tables (`HEAD`, `0T`, `AVX2`, `SSE4.2 60T/16T/8T`, `SSE2 16T/8T`, `MTP k=1`, `DFlash2`, `32K/54.5K`) live in [Benchmarks & Accuracy](docs/BENCHMARKS.md) and [`results/zipinfer_dual_final_matrix_202612.json`](results/zipinfer_dual_final_matrix_202612.json).
 
-| Scenario | Model | FreeToken (`off`) | **ZipInfer (`auto`)** |
-| :--- | :--- | :--- | :--- |
-| **`hybrid` · Single stream (`B=1`)** | `Qwen4-35B-A3B` (106G BF16) | 56.6 tok/s | **87.2 tok/s** (`109.9` w/ MTP) |
-| **`hybrid` · 4 concurrent (`B=4` agg)** | `Qwen4-35B-A3B` (106G BF16) | 103.7 tok/s *(3-req cap)* | **220.2 tok/s** (`238.3` w/ MTP) |
-| **`hybrid` · Single / 4-conc (`B=1 / B=4`)** | `Qwen3.8-Flash-Next-FP8` (129G) | 37.9 / 77.9 tok/s *(3-req)* | **46.4 / 112–134 tok/s** (`49.6` MTP) |
-| **`hybrid` · 12K Agent cached delta TTFT** | `Qwen4-35B` / `Qwen3.8-FP8` | 2.59 s / 4.40 s | **0.25 s / 0.34 s** |
-| **`hybrid` · 128K long-context prefill** | `Qwen4-35B` / `Qwen3.8-FP8` | 24.1 s / 68.0 s *(chunked)* | **9.97 s / 14.70 s** *(up to 1M ctx)* |
-| **Pure GPU `0T` · `B=1 / B=4 / B=8`** | `Qwen4-35B-A3B` (106G BF16) | 18.2 / 46.4 / 47.3 tok/s | **19.6** (`36.1` MTP) / **71.0 / 118.6 tok/s** |
-| **Pure GPU `0T` · 64K prefill** | `Qwen4-35B-A3B` (106G BF16) | 42.1 s | **11.8 s** |
-| **Dense swap · 4K TTFT / Host RAM** | `Qwen3.8-27B` (52G BF16) | 2.74 s / 90.0 GiB | **1.35 s / 41.8 GiB** (`14.9` tok/s `B=4` MTP) |
-| **12–16 GiB VRAM cap / 64 GiB RAM** | `Qwen4-35B-A3B` (106G BF16) | OOM on startup | **0 OOM** (`57.9 GiB` RAM, `35.9–57.3` `B=4`) |
+| Scenario (`1× RTX 4090`) | Model | Pure-GPU `0T` (`Final A`) | **Hybrid AVX2 (`Final B`)** | No-AVX `SSE4.2 16T / SSE2 8T` |
+| :--- | :--- | :--- | :--- | :--- |
+| **Pure Decode `B=1 / B=4 / B=8`** | `Qwen4-35B-A3B` (BF16) | `67.9 / 143.0 / 183.6` tok/s | **`86.4 / 239.0 / 392.1`** tok/s | `65.6–69.0 / 171–218 / 288–306` |
+| **Speculative `MTP k=1` (`B=1 / B=4`)** | `Qwen4-35B-A3B` (BF16) | `78.2 / 167.8` tok/s | **`114.4 / 311.8`** tok/s (`92.8` @ 54.5K) | `91.4 / 259.1` · `83.8 / 247.7` |
+| **Speculative `DFlash2` (`B=1 / B=4`)** | `Qwen4-35B-A3B` (BF16) | `65.2 / 56.0` tok/s | **`147.6 / 269.1`** tok/s (`+50%` vs prev) | `99.2 / 176.8` · `85.0 / 131.0` |
+| **Pure Decode `B=1 / B=4 / B=8`** | `Qwen4-35B-A3B-FP8` | `90.9 / 265.9 / 411.0` tok/s | **`96.4 / 289.4 / 489.2`** tok/s | `93.1 / 265.6 / 461.4` · `93.2 / 263.9 / 423.4` |
+| **Speculative `MTP / DFlash2` (`B=1 / B=4`)** | `Qwen4-35B-A3B-FP8` | `118.0 / 344.4` · `118.6 / 205.0` | **`128.8 / 374.8`** · **`155.0 / 366.0`** | `122.5–145.7` (`B1`) · `285–388` (`B4`) |
+| **Pure Decode `B=1 / B=4 / B=8`** | `Qwen3.8-Flash-Next-FP8` (80B) | `20.3 / 61.8 / 52.0` tok/s | **`44.0 / 143.3 / 159.5`** tok/s | `38.7 / 95.8 / 101.5` · `32.6 / 71.5 / 72.3` |
+| **Speculative `MTP / DFlash2` (`B=1 / B=4`)** | `Qwen3.8-Flash-Next-FP8` (80B) | `18.0 / 28.4` · `9.4 / 19.1` | **`55.0 / 164.8`** · **`67.2 / 135.0`** | `41.8–41.9` (`B1`) · `59.6–90.4` (`B4`) |
+| **Long Context `54.5K` / `128K` Prefill** | `Qwen4-35B` / `Qwen3.8-FP8` | `4.51 s` / `9.38 s` (`54.5K`) | **`9.97 s / 14.70 s`** (`128K`, up to `1M`) | `0` graph skips, virtual full-ctx |
+| **12K Agent Cached Delta TTFT** | `Qwen4-35B` / `Qwen3.8-FP8` | — | **`0.25 s / 0.34 s`** (`10×–13×` vs cold) | — |
 
 Live Agent E2E (`benchmarks/zipinfer/bench_real_agent_eval.py --run-cli`): **100% pass** on both `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next-FP8` across BFCL (`12/12`), SWE `pytest` (`3/3`), Multimodal (`8/8`), and real **Claude Code** + **Codex CLI**. See [Benchmarks & Accuracy](docs/BENCHMARKS.md) for full tables, vLLM/SGLang comparisons, 248K-vocab KL divergence, and [MiniMax-H3 DiT](docs/DIFFUSION_H3.md).
 
@@ -55,12 +56,17 @@ cd ZipInfer
 uv venv && source .venv/bin/activate
 uv pip install -e ".[accel,dev]"
 
-# Auto-configure for your GPU VRAM, host RAM, context length, and concurrency
+# Auto-configure for your GPU VRAM, host CPU ISA/cores, host RAM, and context length
 python scripts/zipinfer_launch.py \
   --model /path/to/Qwen4-35B-A3B \
   --ctx 131072 --concurrency 4
 
-# Optional: enable MTP speculative decoding with full Verify CUDA Graph
+# Final A — Pure-GPU No-CPU edition (0T, works on any CPU, M3-b Lookahead + M3-c Ping-Pong)
+python -m freetoken \
+  --model-path /path/to/Qwen4-35B-A3B \
+  --moe-strategy offload --moe-cache-auto --num-tokens 131072
+
+# Final B — Hybrid edition (auto AVX2 / SSE4.2 / SSE2 + cold-DRAM calibration + MTP k=1)
 python -m freetoken \
   --model-path /path/to/Qwen4-35B-A3B \
   --moe-strategy hybrid --moe-cache-auto --num-tokens 131072 \
