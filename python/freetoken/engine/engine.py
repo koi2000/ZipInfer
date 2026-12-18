@@ -1531,11 +1531,7 @@ class Engine:
                     # Keep full (1 - memory_ratio) activation/prefill/graph headroom + post-init pools
                     # (ZipIdx, mRoPE, page_table, GDN state, draft KV) outside UnifiedVMMPool without double-counting!
                     runtime_headroom = max(int((1.0 - float(config.memory_ratio)) * self._baseline_free), 1024 << 20)
-                    # Offload 0T (decode_target=="gpu") captures secondary M3-c Ping-Pong CUDA graphs
-                    # (pingpong_bs=[4,8], ~40-60 MiB graph nodes); reserve +128 MiB so 80B multi-seq
-                    # B=8 prefill stays OOM-free on 24 GiB GPUs.
-                    graph_extra = (128 << 20) if decode_target == "gpu" else 0
-                    base_fixed_post = state_pool_bytes(config) + (96 << 20) + graph_extra
+                    base_fixed_post = state_pool_bytes(config) + (96 << 20)
                     sf, dp = self._spec_budget(config) if self.spec is not None else (0, 0)
                     base_fixed_post += sf
                     torch.cuda.empty_cache()

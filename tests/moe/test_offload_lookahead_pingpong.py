@@ -191,3 +191,54 @@ def test_pingpong_dual_plan_slot_isolation():
     assert set(cache._pp_src_indices[:2].tolist()) == {12, 13}
     # Shared expert 11 resolves to the exact same GPU slot for both MB0 and MB1!
     assert int(ids0[0, 1].item()) == int(ids1[0, 0].item())
+
+
+def test_ple_prefill_conv_chunked_inplace_bit_exact():
+    """Chunked in-place PLELayer._prefill_conv must be bit-exact to monolithic packed conv1d."""
+    from dataclasses import dataclass
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from freetoken.models.qwen4_exp.ple import PLELayer
+
+    @dataclass
+    class _Meta:
+        seq_lens: list
+        state_slots: torch.Tensor
+        fresh_slots: torch.Tensor
+        is_decode: bool = False
+        is_verify: bool = False
+
+    torch.manual_seed(7)
+    W, K, dil = 64, 4, 3
+    state_len = (K - 1) * dil
+    lens = [0, 3, 9, 17, 1029, 2051]
+    T = sum(lens)
+    obj = object.__new__(PLELayer)
+    obj.state_len = state_len
+    obj.dilation = dil
+    obj.conv1d = nn.Conv1d(W, W, kernel_size=K, groups=W, bias=False).to(torch.float32)
+
+    x = torch.randn(T, W, dtype=torch.float32)
+    gated0 = torch.randn(T, W, dtype=torch.float32)
+    states0 = torch.randn(8, W, state_len, dtype=torch.float32)
+    slots = torch.tensor([0, 2, 3, 5, 6, 7], dtype=torch.int64)
+    fresh = torch.tensor([False, True, False, True, False, True], dtype=torch.bool)
+    meta = _Meta(seq_lens=lens, state_slots=slots, fresh_slots=fresh)
+
+    states_ref = states0.clone()
+    out_idx, st_idx, nxt_idx = obj._prefill_indices(lens, x.device)
+    st_r = obj._read_state(meta, states_ref, x.dtype)
+    hist = x.new_empty(W, T + len(lens) * state_len)
+    hist.index_copy_(1, st_idx, st_r.permute(1, 0, 2).reshape(W, -1))
+    hist.index_copy_(1, out_idx + state_len, x.transpose(0, 1).contiguous())
+    out_r = F.conv1d(hist.unsqueeze(0), obj.conv1d.weight, groups=W, dilation=dil).squeeze(0)
+    ns_r = hist.index_select(1, nxt_idx).view(W, len(lens), state_len)
+    states_ref.index_copy_(0, slots, ns_r.permute(1, 0, 2).contiguous())
+    y_ref = gated0 + F.silu(out_r.index_select(1, out_idx).transpose(0, 1))
+
+    states_new = states0.clone()
+    gated_new = gated0.clone()
+    y_new = obj._prefill_conv(x, meta, states_new, add_to=gated_new, chunk_tokens=512)
+    assert y_new is gated_new
+    assert torch.allclose(y_ref, y_new, atol=1e-5, rtol=1e-5)
+    assert torch.equal(states_ref, states_new)

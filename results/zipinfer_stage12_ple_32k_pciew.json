@@ -1,0 +1,239 @@
+{
+  "stage1_1_ple_prefill_conv_fix": {
+    "description": "Chunked per-request <=1024-tok in-place F.silu + gated.add_ + early dead intermediate del in PLELayer._prefill_conv; reverted 128 MiB graph_extra so 0 Decode MoE slots are lost.",
+    "gpu_unit_test": {
+      "max_diff_y": 0.0,
+      "max_diff_state": 0.0,
+      "conv_peak_vram_mib_before": 703.4,
+      "conv_peak_vram_mib_after": 302.0
+    },
+    "qwen38_fp8_final_a_http_stress": {
+      "startup": {
+        "graph_skips_startup": 0,
+        "vmm_pool": "8.31 GiB (4255 slabs)",
+        "moe_slots": 1793,
+        "min_moe_slots": 1024,
+        "cpu_moe_lines": [
+          "\u001b[1m[2026-12-19|06:53:21|core|rank=0]\u001b[0m \u001b[32mINFO    \u001b[0m Offload/Hybrid live-gated CUDA graphs captured (shared pool): pingpong_bs=[4, 8], lowres_la_bs=[], hybrid_0t_bs=[]"
+        ],
+        "pcie_gate": "none",
+        "fetch_cap": null
+      },
+      "graph_skips": 0,
+      "1K_B8": {
+        "batch_size": 8,
+        "avg_prompt_tokens": 1024.0,
+        "avg_cached_tokens": 0.0,
+        "avg_comp_tokens": 64.0,
+        "avg_ttft_ms": 4567.84,
+        "tpot_ms": 108.025,
+        "tok_s_per_req": 9.26,
+        "agg_tok_s": 74.08,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0,
+        "vmm_hit_pct": 62.48,
+        "text_preview": "We need answer user's request. Need produce final answer. User: \"Benchmark context id=801, target_tokens=1024.\n# block 801_0 ... repeated identical merge_intervals ... Summarize the time and space com"
+      },
+      "32K_B1": {
+        "batch_size": 1,
+        "avg_prompt_tokens": 34148.0,
+        "avg_cached_tokens": 0.0,
+        "avg_comp_tokens": 64.0,
+        "avg_ttft_ms": 5154.22,
+        "tpot_ms": 49.414,
+        "tok_s_per_req": 20.24,
+        "agg_tok_s": 20.24,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0,
+        "vmm_hit_pct": 65.88,
+        "text_preview": "We need answer user's request. User provided a huge repetitive technical trace and asks: \"Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short"
+      },
+      "32K_B4": {
+        "batch_size": 4,
+        "avg_prompt_tokens": 32433.0,
+        "avg_cached_tokens": 0.0,
+        "avg_comp_tokens": 48.0,
+        "avg_ttft_ms": 21921.23,
+        "tpot_ms": 86.753,
+        "tok_s_per_req": 11.53,
+        "agg_tok_s": 46.12,
+        "draft_n": 0,
+        "draft_acc": 0,
+        "al": 1.0,
+        "vmm_hit_pct": 75.08,
+        "text_preview": "We need answer user's request. User provided a huge repetitive trace and asks: \"Write a concise Python function implementing binary search over a sorted list of integers, followed by 3 short bullet po"
+      }
+    }
+  },
+  "stage1_2_32k_exposed_pciew_and_parity": {
+    "qwen4_fp8_head0t": {
+      "model": "Qwen4-35B-A3B-FP8",
+      "active_slots": 4492,
+      "residency_pct": 43.87,
+      "pp_graphs": [],
+      "batches": {
+        "B1": {
+          "bs": 1,
+          "tps_req": 65.63,
+          "tps_agg": 65.63,
+          "tpot_ms": 15.24,
+          "hit_pct": 84.92,
+          "miss_per_layer": 1.206,
+          "pref_fetched_per_layer": 0.0,
+          "pciew_ms_step": 0.47,
+          "std_replays": 24,
+          "pp_replays": 0,
+          "lowres_replays": 0,
+          "graph_skips": 0
+        },
+        "B4": {
+          "bs": 4,
+          "tps_req": 50.61,
+          "tps_agg": 202.43,
+          "tpot_ms": 19.76,
+          "hit_pct": 95.96,
+          "miss_per_layer": 0.935,
+          "pref_fetched_per_layer": 0.0,
+          "pciew_ms_step": 0.38,
+          "std_replays": 24,
+          "pp_replays": 0,
+          "lowres_replays": 0,
+          "graph_skips": 0
+        }
+      }
+    },
+    "qwen4_fp8_finala": {
+      "model": "Qwen4-35B-A3B-FP8",
+      "active_slots": 4492,
+      "residency_pct": 43.87,
+      "pp_graphs": [
+        4,
+        8
+      ],
+      "batches": {
+        "B1": {
+          "bs": 1,
+          "tps_req": 65.95,
+          "tps_agg": 65.95,
+          "tpot_ms": 15.16,
+          "hit_pct": 84.92,
+          "miss_per_layer": 1.206,
+          "pref_fetched_per_layer": 0.0,
+          "pciew_ms_step": 0.46,
+          "std_replays": 7,
+          "pp_replays": 0,
+          "lowres_replays": 17,
+          "graph_skips": 0
+        },
+        "B4": {
+          "bs": 4,
+          "tps_req": 50.52,
+          "tps_agg": 202.09,
+          "tpot_ms": 19.79,
+          "hit_pct": 95.96,
+          "miss_per_layer": 0.935,
+          "pref_fetched_per_layer": 0.0,
+          "pciew_ms_step": 0.31,
+          "std_replays": 15,
+          "pp_replays": 0,
+          "lowres_replays": 9,
+          "graph_skips": 0
+        }
+      }
+    },
+    "qwen4_fp8_parity": {
+      "B1_greedy": "24/24 (100.0%)",
+      "B1_step0_kl": 0.0,
+      "B4_greedy": "96/96 (100.0%)",
+      "B4_step0_kl": 0.0
+    },
+    "qwen38_fp8_head0t": {
+      "model": "Qwen3.8-Flash-Next-FP8",
+      "active_slots": 1736,
+      "residency_pct": 7.06,
+      "pp_graphs": [],
+      "batches": {
+        "B1": {
+          "bs": 1,
+          "tps_req": 13.99,
+          "tps_agg": 13.99,
+          "tpot_ms": 71.46,
+          "hit_pct": 36.38,
+          "miss_per_layer": 6.362,
+          "pref_fetched_per_layer": 0.0,
+          "pciew_ms_step": 50.35,
+          "std_replays": 24,
+          "pp_replays": 0,
+          "lowres_replays": 0,
+          "graph_skips": 0
+        },
+        "B4": {
+          "bs": 4,
+          "tps_req": 3.8,
+          "tps_agg": 15.19,
+          "tpot_ms": 263.3,
+          "hit_pct": 20.54,
+          "miss_per_layer": 26.496,
+          "pref_fetched_per_layer": 0.0,
+          "pciew_ms_step": 267.14,
+          "std_replays": 24,
+          "pp_replays": 0,
+          "lowres_replays": 0,
+          "graph_skips": 0
+        }
+      }
+    },
+    "qwen38_fp8_finala": {
+      "model": "Qwen3.8-Flash-Next-FP8",
+      "active_slots": 1736,
+      "residency_pct": 7.06,
+      "pp_graphs": [
+        4,
+        8
+      ],
+      "batches": {
+        "B1": {
+          "bs": 1,
+          "tps_req": 12.83,
+          "tps_agg": 12.83,
+          "tpot_ms": 77.92,
+          "hit_pct": 42.86,
+          "miss_per_layer": 5.714,
+          "pref_fetched_per_layer": 2.359,
+          "pciew_ms_step": 51.33,
+          "std_replays": 24,
+          "pp_replays": 0,
+          "lowres_replays": 0,
+          "graph_skips": 0
+        },
+        "B4": {
+          "bs": 4,
+          "tps_req": 3.93,
+          "tps_agg": 15.73,
+          "tpot_ms": 254.27,
+          "hit_pct": 28.23,
+          "miss_per_layer": 13.646,
+          "pref_fetched_per_layer": 0.0,
+          "pciew_ms_step": 225.09,
+          "std_replays": 0,
+          "pp_replays": 24,
+          "lowres_replays": 0,
+          "graph_skips": 0
+        }
+      }
+    },
+    "qwen38_fp8_parity": {
+      "B1_greedy": "24/24 (100.0%)",
+      "B1_step0_kl": 0.0,
+      "B4_greedy": "96/96 (100.0%)",
+      "B4_step0_kl": 7.977e-06
+    },
+    "qwen38_nvfp4_status": "BLOCKED_INCOMPLETE_LOCAL_CHECKPOINT (only 5/10 safetensors shards present on disk: 00001, 00004, 00007, 00009, 00010; shards 00002, 00003, 00005, 00006, 00008 missing)"
+  },
+  "stage2_2_split_active_hybrid_gate": {
+    "decision": "HONEST_NO_GO",
+    "evidence": "Real-trace M2/M3 audit: carving 25% VRAM into Warm(GU-only) increases total non-Hot weight-units in 8/9 scenarios (+0.5% to +24.0%, saving only 0.9% on Qwen3.8 32K B4) and serializes CPU Down-Only behind GPU GateUp+SwiGLU+D2H (+3.1 to +3.7 ms/step critical-path bubble), violating cumulative-stacking zero-regression."
+  }
+}

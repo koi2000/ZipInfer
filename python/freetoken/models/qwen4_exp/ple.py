@@ -613,16 +613,24 @@ class PLELayer(BaseOP):
         embeddings = self.ple_embedding.table.lookup(row_ids).to(R.dtype)
         key = self.norm_key.forward(self.key_proj.forward(embeddings))
         value = self.value_proj.forward(embeddings)
+        if not meta.is_decode and not meta.is_verify:
+            del embeddings
         query = self.norm_query.forward(R)
         shape = (-1, self.hc_count, self.hidden_size)
         gate = (key.view(shape) * query.view(shape)).sum(-1, keepdim=True) / math.sqrt(self.hidden_size)
+        if not meta.is_decode and not meta.is_verify:
+            del key, query
         gate = torch.sigmoid(gate.sign() * gate.abs().clamp_min(1e-6).sqrt())
         gated = (gate * value.unsqueeze(-2)).flatten(-2)
+        if not meta.is_decode and not meta.is_verify:
+            del gate, value
         states = conv_states if conv_states is not None else self._conv_state_slab(R)
         x = self.norm_conv.forward(gated)
         fla = getattr(batch, "fla_metadata", None)
         if fla is not None and fla.track_boundary_row is not None:
             self._write_track_snapshot(states, x, fla)
+        if not meta.is_decode and not meta.is_verify:
+            return self._prefill_conv(x, meta, states, add_to=gated)
         return gated + self._short_conv(x, meta, states)
 
     def _write_track_snapshot(self, states: torch.Tensor, x: torch.Tensor, fla) -> None:
@@ -691,30 +699,61 @@ class PLELayer(BaseOP):
         return F.silu(out.to(x.dtype)).transpose(1, 2).reshape(x.shape)
 
     def _prefill_conv(
-        self, x: torch.Tensor, meta: PLEMetadata, states: torch.Tensor
+        self,
+        x: torch.Tensor,
+        meta: PLEMetadata,
+        states: torch.Tensor,
+        *,
+        add_to: torch.Tensor | None = None,
+        chunk_tokens: int = 1024,
     ) -> torch.Tensor:
-        """One conv over every request packed as ``[state_0 | chunk_0 | state_1 | chunk_1 | ...]``.
+        """Chunked, in-place depthwise dilated conv over each request's ``[state_i | x_i]``.
 
-        The blocks abut exactly, so each output window stays inside its own request: request i's
-        first token reads history columns base_i .. base_i+state_len, which is its own state.
+        Mathematically bit-exact to packing all requests into one contiguous history buffer,
+        while capping peak temporary VRAM to ``O(chunk_tokens * width)`` (~40 MiB at 2048 tokens)
+        instead of 5-6 full-batch ``[T, width]`` copies (>700 MiB at T=8192, which previously
+        OOMed 80B Qwen3.8 32K_B4 / B=8 prefill without reducing Decode MoE slots).
         """
         lens = list(meta.seq_lens)
         num_reqs, width = len(lens), x.shape[1]
-        out_index, state_index, next_state_index = self._prefill_indices(lens, x.device)
+        out_buf = add_to if add_to is not None else torch.empty_like(x)
+        if x.shape[0] == 0 or num_reqs == 0:
+            return out_buf
 
-        state = self._read_state(meta, states, x.dtype)
-        history = x.new_empty(width, x.shape[0] + num_reqs * self.state_len)
-        history.index_copy_(1, state_index, state.permute(1, 0, 2).reshape(width, -1))
-        history.index_copy_(1, out_index + self.state_len, x.transpose(0, 1).contiguous())
+        state = self._read_state(meta, states, x.dtype)  # [num_reqs, width, state_len]
+        new_states = torch.empty_like(state)
+        state_len = self.state_len
+        max_c = max(1, int(chunk_tokens))
+        w = self.conv1d.weight
+        dil = self.dilation
 
-        out = F.conv1d(
-            history.unsqueeze(0), self.conv1d.weight, groups=width, dilation=self.dilation
-        ).squeeze(0)
-        new_state = history.index_select(1, next_state_index).view(width, num_reqs, self.state_len)
-        states.index_copy_(
-            0, meta.state_slots, new_state.permute(1, 0, 2).to(states.dtype).contiguous()
-        )
-        return F.silu(out.index_select(1, out_index).transpose(0, 1))
+        off = 0
+        for req_i, seq_len in enumerate(lens):
+            cur_st = state[req_i]  # [width, state_len]
+            if seq_len <= 0:
+                new_states[req_i].copy_(cur_st)
+                continue
+            rem = int(seq_len)
+            while rem > 0:
+                c = rem if rem <= max_c else max_c
+                hist = x.new_empty(width, state_len + c)
+                hist[:, :state_len].copy_(cur_st)
+                hist[:, state_len:].copy_(x[off : off + c].transpose(0, 1))
+                cur_st = hist[:, -state_len:].clone()
+                conv_out = F.conv1d(hist.unsqueeze(0), w, groups=width, dilation=dil).squeeze(0)
+                del hist
+                F.silu(conv_out, inplace=True)
+                if add_to is not None:
+                    out_buf[off : off + c].add_(conv_out.transpose(0, 1))
+                else:
+                    out_buf[off : off + c].copy_(conv_out.transpose(0, 1))
+                del conv_out
+                off += c
+                rem -= c
+            new_states[req_i].copy_(cur_st)
+
+        states.index_copy_(0, meta.state_slots, new_states.to(states.dtype).contiguous())
+        return out_buf
 
     def _prefill_indices(self, lens: List[int], device: torch.device):
         """Columns of the packed history: this forward's outputs, the state block, the next state block."""
