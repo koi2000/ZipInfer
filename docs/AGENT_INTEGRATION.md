@@ -162,7 +162,17 @@ print(mm_resp.choices[0].message.content)
 
 ## 4. Verifying Your Live Deployment
 
-Run the full anti-cheat real Agent + Multimodal + CLI acceptance suite against your live server:
+### Quick 5-Second Wire Compliance Check (Zero Dependencies)
+
+Verify `/v1/models`, OpenAI `/v1/chat/completions` (with tool calling), and Anthropic `/v1/messages` SSE streaming using Python's standard library only:
+
+```bash
+python scripts/check_agent_endpoint.py --base-url http://127.0.0.1:1919
+```
+
+### Full Anti-Cheat Agent + Multimodal + CLI Acceptance Suite
+
+Run the full real Agent + Multimodal + CLI acceptance suite against your live server:
 
 ```bash
 python benchmarks/zipinfer/bench_real_agent_eval.py \

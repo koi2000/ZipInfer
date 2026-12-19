@@ -91,7 +91,8 @@ python -m freetoken \
   --moe-strategy hybrid --moe-cache-auto --num-tokens 131072 \
   --speculative-algorithm mtp --speculative-num-steps 1
 
-# Connect coding agents directly to the local server
+# Connect coding agents directly to the local server (and verify wire compliance in 5s)
+python scripts/check_agent_endpoint.py --base-url http://127.0.0.1:1919
 zipinfer launch claude --server http://127.0.0.1:1919
 zipinfer launch codex  --server http://127.0.0.1:1919
 ```

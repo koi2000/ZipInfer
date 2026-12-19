@@ -91,7 +91,8 @@ python -m freetoken \
   --moe-strategy hybrid --moe-cache-auto --num-tokens 131072 \
   --speculative-algorithm mtp --speculative-num-steps 1
 
-# 一键接入本地 Claude Code 或 Codex CLI
+# 5 秒零依赖协议体检 + 一键接入本地 Claude Code 或 Codex CLI
+python scripts/check_agent_endpoint.py --base-url http://127.0.0.1:1919
 zipinfer launch claude --server http://127.0.0.1:1919
 zipinfer launch codex  --server http://127.0.0.1:1919
 ```
