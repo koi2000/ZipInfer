@@ -43,8 +43,27 @@
 | **投机解码 `MTP / DFlash2` (`B=1 / B=4`)** | `Qwen3.8-Flash-Next-FP8` (80B) | `18.0 / 28.4` · `9.4 / 19.1` | **`55.0 / 164.8`** · **`67.2 / 135.0`** | `41.8–41.9` (`B1`) · `59.6–90.4` (`B4`) |
 | **长上下文 `54.5K` / `128K` 预填充** | `Qwen4-35B` / `Qwen3.8-FP8` | `4.51 秒` / `9.38 秒`（`54.5K`） | **`9.97 秒 / 14.70 秒`**（`128K`，支持至 `1M`） | `0` 图跳过，虚拟全上下文 |
 | **12K Agent 缓存增量 TTFT** | `Qwen4-35B` / `Qwen3.8-FP8` | — | **`0.25 秒 / 0.34 秒`**（较冷启提速 `10×–13×`） | — |
+| **32K 多并发 `B=4`（`PLE` 分块修复）** | `Qwen3.8-Flash-Next-FP8` (80B) | **`46.12`** tok/s（`75.1%` 命中，`0` OOM） | `0` MoE 槽位损失（`1,793` 槽位） | `graph_skips = 0`，`96/96` 贪心一致 |
 
-实机 Agent 验收（`benchmarks/zipinfer/bench_real_agent_eval.py --run-cli`）：`Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next-FP8` 在 BFCL（`12/12`）、SWE `pytest`（`3/3`）、多模态（`8/8`）及实机 **Claude Code** / **Codex CLI** 上均 **100% 通过**。完整对比（含 vLLM/SGLang、1M 上下文、248K 词表精度、零 `SIGILL` 审计与 [MiniMax-H3 音视频插件](docs/DIFFUSION_H3.md)）见 [性能与精度总表](docs/BENCHMARKS.md)。
+### 精度验证与硬门禁（248K 全词表 + 零 `SIGILL`）
+
+- **248,320 全词表对齐（对比 `HEAD 91f3f2d`）**：
+  - `Qwen4-35B-A3B`（ZipBF16）：**`100.0%` Top-1**，`32/32`（`B1`）/ `128/128`（`B4`）贪心全一致，平均 $D_{\text{KL}} = 2.8\times 10^{-4}\text{–}4.6\times 10^{-3}$。
+  - `Qwen4-35B-A3B-FP8`：**`100.0%` Top-1**，`32/32` / `128/128` 贪心全一致，`32K` `Final A` 对比 `HEAD` **`KL = 0.0`**。
+  - `Qwen3.8-Flash-Next-FP8`：**`100.0%` Top-1（`B1`）**，`32K` `Final A` **`24/24`（`B1`, `KL = 0.0`）/ `96/96`（`B4`, `KL = 7.98e-6`）贪心全一致**。
+- **无 AVX 零 `SIGILL` 反汇编审计（`objdump -d`）**：全部 `SSE2` / `SSE4.2` 非 AVX 产物共审计 **252,165 条指令**，**`0` 条 AVX/AVX2/FMA/AVX-512 违规指令**；`pytest` 全量 **`117 passed, 0 failed`**。
+- **实机 Agent 验收（`benchmarks/zipinfer/bench_real_agent_eval.py --run-cli`）**：`Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next-FP8` 在 BFCL（`12/12`）、SWE `pytest`（`3/3`）、多模态（`8/8`）及实机 **Claude Code** / **Codex CLI** 上均 **100% 通过**。
+
+### 测试机器配置与兼容范围
+
+| 组件 | 主评测机器配置 | 兼容与低配扩展 |
+| :--- | :--- | :--- |
+| **GPU** | `1× NVIDIA RTX 4090`（`24,564 MiB` GDDR6X，SM89，`450 W` TDP） | 支持 `12–16 GiB` 显存卡（RTX 3060/4070/4080/5080，SM80–SM120），由 `--moe-cache-auto` + `UnifiedVMMPool` 动态复用 |
+| **主机 CPU** | `AMD Ryzen Threadripper PRO 5995WX`（64 核 128 线程，`256 MiB` L3，AVX2/FMA） | 全 x86-64 兼容：`AVX-512` / `AVX2`（自动 `hybrid`）、无 AVX 老旧 `SSE4.2` / `SSE2`（`0 SIGILL`）、或低核 CPU（纯 GPU `--moe-strategy offload` `0T`） |
+| **PCIe / 主机内存** | PCIe Gen4 x16（pinned H2D `~25 GB/s`），`503 GiB` DDR4 ECC | PCIe Gen3/Gen4/Gen5；35B 模型最低 `64 GiB` 内存（80B FP8 建议 `>= 128 GiB`） |
+| **软件栈** | Linux，NVIDIA 驱动 `580.159.04`，CUDA `13.0 / 13.2`，PyTorch `2.11.0+cu130` | CUDA `12.4+`，Python `3.10–3.12`（详见 [低显存与内存兼容指南](docs/hardware_compatibility.md)） |
+
+完整对比（含 vLLM/SGLang、1M 上下文、248K 词表精度、零 `SIGILL` 审计与 [MiniMax-H3 音视频插件](docs/DIFFUSION_H3.md)）见 [性能与精度总表](docs/BENCHMARKS.md)。
 
 ## 快速开始
 

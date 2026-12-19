@@ -1,6 +1,6 @@
 # Benchmarks, Bottleneck-Shifting Re-Profile &amp; Accuracy Hub
 
-All measurements below were collected on **1× NVIDIA RTX 4090 (24 GiB GDDR6X, SM89, 128 SMs, 450 W TDP)** over PCIe 4.0 x16 (CUDA 13.0–13.2) in **strictly serial, contention-free single-instance runs** on frontier **27B–335.3 GiB** models.
+All measurements below were collected on **1× NVIDIA RTX 4090 (24,564 MiB GDDR6X, SM89, 128 SMs, 450 W TDP)** + **AMD Ryzen Threadripper PRO 5995WX (64C/128T, 256 MiB L3, 503 GiB DDR4 ECC)** over PCIe 4.0 x16 (Driver `580.159.04`, CUDA `13.0/13.2`, PyTorch `2.11.0+cu130`) in **strictly serial, contention-free single-instance runs** on frontier **27B–335.3 GiB** models.
 
 ---
 
@@ -93,6 +93,14 @@ python -m freetoken --model-path /path/to/model --moe-strategy hybrid  --moe-cac
   - `Qwen4-35B-A3B` (ZipBF16): **`100.0%` Top-1** &amp; **`32/32` (`B1`) / `128/128` (`B4`) exact greedy match**, mean $D_{\text{KL}} = 2.8\times 10^{-4}\text{–}4.6\times 10^{-3}$.
   - `Qwen4-35B-A3B-FP8`: **`100.0%` Top-1** &amp; **`32/32` (`B1`) / `128/128` (`B4`) exact greedy match**, mean $D_{\text{KL}} = 4.4\times 10^{-4}\text{–}3.5\times 10^{-3}$.
   - `Qwen3.8-Flash-Next-FP8`: **`100.0%` Top-1 (`B1`)** / **`93.8–98.4%` Top-1 (`B4`)**, live HTTP `B1/B2/B4` 200-char greedy exact match.
+
+### (d) 32K Long-Context `PLELayer` Chunked Prefill Fix & Exposed `pcieW` Audit (`results/zipinfer_stage12_ple_32k_pciew.json`)
+- **Chunked In-Place `PLELayer._prefill_conv` (`ple.py`)**: Cuts transient conv peak VRAM from **`703.4 MiB → 302.0 MiB`** (`max_diff_y = 0.0`, `max_diff_state = 0.0`), eliminating `Qwen3.8-Flash-Next-FP8` `Final A (0T)` `32K_B4` `142 MiB` OOM with **0 MoE slots lost** (`1,793` slots, `graph_skips = 0`):
+  - Live HTTP Stress (`Final A 0T`): `1K_B8 = 74.08 tok/s` (`62.48%` hit), `32K_B1 = 20.24 tok/s` (`65.88%` hit), **`32K_B4 = 46.12 tok/s`** (`75.08%` hit, `graph_skips = 0`).
+- **32K CUDA-Event Exposed `pcieW` & Greedy Parity (`Final A 0T` vs `HEAD 0T`)**:
+  - `Qwen4-35B-A3B-FP8` (`32K`, `43.9%` residency): `B=1` `65.95 tok/s` (`pcieW = 0.46 ms/step`, `24/24` greedy, `KL = 0.0`), `B=4` `202.09 tok/s` (`pcieW: 0.38 → 0.31 ms/step`, `96/96` greedy, `KL = 0.0`).
+  - `Qwen3.8-Flash-Next-FP8` (`32K`, `7.06%` residency): `B=4` `M3-c` Ping-Pong cuts exposed `pcieW` **`267.14 → 225.09 ms/step`** (`hit%: 20.54% → 28.23%`, `96/96` greedy, `KL = 7.98e-6`).
+- **Honest No-Go Disclosure**: `Split-Active Hybrid (Warm GateUp + CPU Down-Only)` rejected — carving 25% VRAM into `Warm` increases total non-Hot weight traffic in `8/9` real scenarios (`+0.5%` to `+24.0%`) and adds `+3.1–3.7 ms/step` serial critical-path bubble.
 
 ---
 

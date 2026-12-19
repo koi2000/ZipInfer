@@ -43,8 +43,27 @@
 | **Speculative `MTP / DFlash2` (`B=1 / B=4`)** | `Qwen3.8-Flash-Next-FP8` (80B) | `18.0 / 28.4` · `9.4 / 19.1` | **`55.0 / 164.8`** · **`67.2 / 135.0`** | `41.8–41.9` (`B1`) · `59.6–90.4` (`B4`) |
 | **Long Context `54.5K` / `128K` Prefill** | `Qwen4-35B` / `Qwen3.8-FP8` | `4.51 s` / `9.38 s` (`54.5K`) | **`9.97 s / 14.70 s`** (`128K`, up to `1M`) | `0` graph skips, virtual full-ctx |
 | **12K Agent Cached Delta TTFT** | `Qwen4-35B` / `Qwen3.8-FP8` | — | **`0.25 s / 0.34 s`** (`10×–13×` vs cold) | — |
+| **32K Multi-Req `B=4` (`PLE` Chunked Fix)** | `Qwen3.8-Flash-Next-FP8` (80B) | **`46.12`** tok/s (`75.1%` hit, `0` OOM) | `0` MoE slots lost (`1,793` slots) | `graph_skips = 0`, `96/96` greedy match |
 
-Live Agent E2E (`benchmarks/zipinfer/bench_real_agent_eval.py --run-cli`): **100% pass** on both `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next-FP8` across BFCL (`12/12`), SWE `pytest` (`3/3`), Multimodal (`8/8`), and real **Claude Code** + **Codex CLI**. See [Benchmarks & Accuracy](docs/BENCHMARKS.md) for full tables, vLLM/SGLang comparisons, 248K-vocab KL divergence, and [MiniMax-H3 DiT](docs/DIFFUSION_H3.md).
+### Accuracy & Verification Gates (248K Full-Vocab + Zero-`SIGILL`)
+
+- **Full 248,320-Vocab Logit Parity vs. `HEAD (91f3f2d)`**:
+  - `Qwen4-35B-A3B` (ZipBF16): **`100.0%` Top-1** & **`32/32` (`B1`) / `128/128` (`B4`) exact greedy match**, mean $D_{\text{KL}} = 2.8\times 10^{-4}\text{–}4.6\times 10^{-3}$.
+  - `Qwen4-35B-A3B-FP8`: **`100.0%` Top-1**, **`32/32` / `128/128` greedy match**, `32K` `Final A` vs `HEAD` **`KL = 0.0`**.
+  - `Qwen3.8-Flash-Next-FP8`: **`100.0%` Top-1 (`B1`)**, `32K` `Final A` **`24/24` (`B1`, `KL = 0.0`) / `96/96` (`B4`, `KL = 7.98e-6`) exact greedy match**.
+- **Zero-`SIGILL` Disassembly Audit (`objdump -d`)**: **`0` AVX/AVX2/FMA/AVX-512 instructions** across **252,165 audited instructions** in all `SSE2` / `SSE4.2` non-AVX binaries; **`117 passed, 0 failed`** `pytest` suite.
+- **Live Agent E2E (`benchmarks/zipinfer/bench_real_agent_eval.py --run-cli`)**: **100% pass** on both `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next-FP8` across BFCL (`12/12`), SWE `pytest` (`3/3`), Multimodal (`8/8`), and real **Claude Code** + **Codex CLI**.
+
+### Reference Testbed & Supported Machine Configurations
+
+| Component | Primary Benchmark Machine | Minimum / Compatible Configurations |
+| :--- | :--- | :--- |
+| **GPU** | `1× NVIDIA RTX 4090` (`24,564 MiB` GDDR6X, SM89, `450 W` TDP) | `12–16 GiB` NVIDIA GPUs (RTX 3060/4070/4080/5080, SM80–SM120) via `--moe-cache-auto` & `UnifiedVMMPool` |
+| **Host CPU** | `AMD Ryzen Threadripper PRO 5995WX` (64C/128T, `256 MiB` L3, AVX2/FMA) | Any x86-64 CPU: `AVX-512` / `AVX2` (auto `hybrid`), legacy `SSE4.2` / `SSE2` (`0 SIGILL`), or low-core CPUs (`--moe-strategy offload` `0T`) |
+| **PCIe / Host RAM** | PCIe Gen4 x16 (`~25 GB/s` pinned H2D), `503 GiB` DDR4 ECC | PCIe Gen3/Gen4/Gen5; `>= 64 GiB` Host RAM for 35B models (`>= 128 GiB` for 80B FP8) |
+| **Software Stack** | Linux, NVIDIA Driver `580.159.04`, CUDA `13.0 / 13.2`, PyTorch `2.11.0+cu130` | CUDA `12.4+`, Python `3.10–3.12` (see [Hardware Compatibility](docs/hardware_compatibility.md)) |
+
+See [Benchmarks & Accuracy](docs/BENCHMARKS.md) for full tables, vLLM/SGLang comparisons, 248K-vocab KL divergence, and [MiniMax-H3 DiT](docs/DIFFUSION_H3.md).
 
 ## Quickstart
 
